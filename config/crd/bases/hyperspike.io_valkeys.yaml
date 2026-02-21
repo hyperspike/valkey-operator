@@ -223,6 +223,11 @@ spec:
                     - Proxy
                     type: string
                 type: object
+              extraConfig:
+                description: |-
+                  ExtraConfig is appended verbatim to the end of valkey.conf.
+                  Use for arbitrary directives like maxmemory, save, appendonly, etc.
+                type: string
               image:
                 description: Image to use
                 type: string
@@ -244,6 +249,24 @@ spec:
                       type: string
                   type: object
                   x-kubernetes-map-type: atomic
+                type: array
+              modules:
+                description: Modules to load at startup via loadmodule directive.
+                items:
+                  description: ModuleConfig defines a Valkey module to load at startup.
+                  properties:
+                    args:
+                      description: Args are optional arguments passed to the module
+                        at load time.
+                      items:
+                        type: string
+                      type: array
+                    path:
+                      description: Path to the module shared library.
+                      type: string
+                  required:
+                  - path
+                  type: object
                 type: array
               nodeSelector:
                 additionalProperties:
