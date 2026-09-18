@@ -44,3 +44,6 @@ while ! check_failover_complete; do
 	echo "Failover in progress, waiting..."
 	sleep 1
 done
+
+echo "Failover complete, waiting for clients to refresh their slot map..."
+sleep 5
