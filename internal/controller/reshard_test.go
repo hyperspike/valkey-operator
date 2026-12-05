@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
@@ -387,4 +388,52 @@ func containsNode(nodes []*valkeyNode, n *valkeyNode) bool {
 		}
 	}
 	return false
+}
+
+func TestPlanReshardWaitsOnSplitView(t *testing.T) {
+	nodes := primariesOwning(3, 2)
+	// Slot 0 belongs on node 0 (3-way split) but nodes 1 and 2 both claim it,
+	// as after a failover the old primary has not learned about yet. Copying
+	// from either could overwrite newer values, so the plan must wait.
+	nodes[0].slots = nil
+	nodes[1].slots = append(nodes[1].slots, slotRange{0, 0})
+	nodes[2].slots = []slotRange{{0, 0}}
+	_, err := planReshard(nodes, nodes)
+	if !errors.Is(err, errClusterNotReady) {
+		t.Fatalf("expected not-ready on a split view, got %v", err)
+	}
+}
+
+func TestSplitOwned(t *testing.T) {
+	dst := &valkeyNode{slots: []slotRange{{5, 7}}}
+	owned, rest := splitOwned(dst, []int{4, 5, 7, 8})
+	if !cmp.Equal(owned, []int{5, 7}) || !cmp.Equal(rest, []int{4, 8}) {
+		t.Fatalf("got owned=%v rest=%v", owned, rest)
+	}
+}
+
+func TestRemovePort(t *testing.T) {
+	for in, want := range map[string]string{
+		"10.0.0.1:6379@16379":         "10.0.0.1",
+		"10.0.0.1:6379@16379,vk-0":    "10.0.0.1",
+		"fd00::1:6379@16379":          "fd00::1",
+		"2001:db8::a:6379@16379,host": "2001:db8::a",
+		"10.0.0.1":                    "10.0.0.1",
+		":0@0":                        "",
+	} {
+		if got := removePort(in); got != want {
+			t.Errorf("removePort(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestMergeLabelsDoesNotMutate(t *testing.T) {
+	shared := map[string]string{"team": "b"}
+	got := mergeLabels(shared, map[string]string{"team": "a", "x": "y"})
+	if shared["team"] != "b" || len(shared) != 1 {
+		t.Fatalf("input was modified: %v", shared)
+	}
+	if got["team"] != "a" || got["x"] != "y" {
+		t.Fatalf("got %v", got)
+	}
 }

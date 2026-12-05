@@ -642,7 +642,11 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 		for _, peer := range connectedNodes {
 			// MEET on an address that is already known still starts a new
 			// handshake (a transient extra node), so only meet strangers.
-			if node == peer || node.knownIPs[peer.ip] {
+			// Match on the node ID: the address a peer is listed under is the
+			// one it announces (a LoadBalancer IP with external access), not
+			// necessarily its pod IP. knownIPs still catches a handshake that
+			// an earlier MEET to the pod IP started and has not finished.
+			if node == peer || node.knownIDs[peer.id] || node.knownIPs[peer.ip] {
 				continue
 			}
 			if err = node.client.Do(ctx,
@@ -764,9 +768,17 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 		err = node.client.Do(ctx, node.client.B().ClusterReplicate().NodeId(master.id).Build()).Error()
 		if err != nil {
 			// A primary that was just drained may still be deleting the
-			// migrated keys; Valkey refuses until it is empty.
-			if msg := strings.ToLower(err.Error()); strings.Contains(msg, "empty") || strings.Contains(msg, "slots") {
-				return notReadyf("%s cannot replicate %s yet: %v", node.name, master.name, err)
+			// migrated keys; Valkey refuses until it is empty. That is only
+			// transient when the node owns no slots: one that still does was
+			// left behind by a migration and needs attention, not a requeue.
+			if strings.Contains(strings.ToLower(err.Error()), "must be empty") {
+				owned, ownErr := ownSlots(ctx, node)
+				if ownErr == nil && len(owned) == 0 {
+					return notReadyf("%s cannot replicate %s yet: %v", node.name, master.name, err)
+				}
+				if ownErr == nil {
+					err = fmt.Errorf("%s still owns %d slot ranges: %w", node.name, len(owned), err)
+				}
 			}
 			logger.Error(err, "failed to cluster replicate")
 			return err
@@ -842,10 +854,12 @@ func (r *ValkeyReconciler) getClusterNodes(ctx context.Context, valkey *hyperv1.
 		node.client = vc
 
 		// fetch node details
+		// A node that accepts the connection but fails its commands stays
+		// unconnected, so initCluster can decide whether it may be left out.
 		info, err := vc.Do(ctx, vc.B().Info().Build()).ToString()
 		if err != nil {
 			logger.Error(err, "failed to fetch node info", "node", node.name)
-			return nil, closer, err
+			continue
 		}
 
 		for _, line := range strings.Split(info, "\n") {
@@ -859,10 +873,10 @@ func (r *ValkeyReconciler) getClusterNodes(ctx context.Context, valkey *hyperv1.
 				node.majorVersion = parseMajorVersion(parts[1])
 			}
 			if parts[0] == "tcp_port" {
-				node.port, err = strconv.Atoi(parts[1])
-				if err != nil {
+				if port, err := strconv.Atoi(parts[1]); err == nil {
+					node.port = port
+				} else {
 					logger.Error(err, "failed to parse tcp port", "node", node.name)
-					return nil, closer, err
 				}
 			}
 		}
@@ -871,7 +885,7 @@ func (r *ValkeyReconciler) getClusterNodes(ctx context.Context, valkey *hyperv1.
 		info, err = vc.Do(ctx, vc.B().ClusterNodes().Build()).ToString()
 		if err != nil {
 			logger.Error(err, "failed to fetch cluster nodes info", "node", node.name)
-			return nil, closer, err
+			continue
 		}
 
 		for _, line := range strings.Split(info, "\n") {
@@ -1851,11 +1865,16 @@ func (r *ValkeyReconciler) upsertServiceAccount(ctx context.Context, valkey *hyp
 	return nil
 }
 
+// removePort returns the IP of a CLUSTER NODES address, ip:port@cport with an
+// optional ,hostname. IPv6 addresses are not bracketed, so the port is
+// whatever follows the last colon.
 func removePort(addr string) string {
-	if strings.Contains(addr, ":") {
-		return strings.Split(addr, ":")[0]
+	addr, _, _ = strings.Cut(addr, ",")
+	addr, _, _ = strings.Cut(addr, "@")
+	if i := strings.LastIndex(addr, ":"); i >= 0 {
+		addr = addr[:i]
 	}
-	return addr
+	return strings.Trim(addr, "[]")
 }
 
 func labelsContains(existing, desired map[string]string) bool {
@@ -1867,14 +1886,13 @@ func labelsContains(existing, desired map[string]string) bool {
 	return true
 }
 
+// mergeLabels returns a new map with desired laid over existing. It never
+// modifies existing, which is often shared with other objects' metadata.
 func mergeLabels(existing, desired map[string]string) map[string]string {
-	if existing == nil {
-		existing = make(map[string]string)
-	}
-	for k, v := range desired {
-		existing[k] = v
-	}
-	return existing
+	out := make(map[string]string, len(existing)+len(desired))
+	maps.Copy(out, existing)
+	maps.Copy(out, desired)
+	return out
 }
 
 func hasValkeyControllerReferences(ownerRefs []metav1.OwnerReference, valkeyRefs []metav1.OwnerReference) bool {

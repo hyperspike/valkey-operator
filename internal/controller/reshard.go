@@ -381,6 +381,18 @@ func planReshard(nodes []*valkeyNode, primaries []*valkeyNode) (reshardPlan, err
 			adds[want] = append(adds[want], s)
 			continue
 		}
+		// Several nodes claiming a slot is either an interrupted handoff to
+		// want (finished below without copying keys, since want claims it) or
+		// a split view, e.g. a former primary that has not yet learned it lost
+		// a failover. Copying from a stale claimant would overwrite newer
+		// values, so wait for gossip unless want is one of the claimants.
+		if len(claims[s]) > 1 && !slices.Contains(claims[s], want) {
+			names := make([]string, 0, len(claims[s]))
+			for _, n := range claims[s] {
+				names = append(names, n.name)
+			}
+			return plan, notReadyf("slot %d is claimed by %v", s, names)
+		}
 		for _, owner := range claims[s] {
 			if owner == want {
 				continue
@@ -491,14 +503,26 @@ func (r *ValkeyReconciler) applyReshard(ctx context.Context, valkey *hyperv1.Val
 
 	deadline := time.Now().Add(legacyMigrationBudget)
 	for _, mv := range plan.moves {
-		ranges := compactSlots(mv.slots)
+		// A slot dst already claims was handed over by an interrupted earlier
+		// run: its keys are on dst, and both IMPORTING and MIGRATESLOTS refuse
+		// a slot the target owns, so only finish the handoff for those.
+		finish, todo := splitOwned(mv.dst, mv.slots)
+		if len(finish) > 0 {
+			logger.Info("finishing slot handoff", "from", mv.src.name, "to", mv.dst.name, "slots", len(finish))
+			if err := setSlotOwner(ctx, mv.src, mv.dst, finish, primaries); err != nil {
+				return fmt.Errorf("finishing handoff from %s to %s: %w", mv.src.name, mv.dst.name, err)
+			}
+		}
+		if len(todo) == 0 {
+			continue
+		}
 		atomic := mv.src.majorVersion >= atomicMigrationMajor && mv.dst.majorVersion >= atomicMigrationMajor
-		logger.Info("migrating slots", "from", mv.src.name, "to", mv.dst.name, "slots", len(mv.slots), "atomic", atomic)
+		logger.Info("migrating slots", "from", mv.src.name, "to", mv.dst.name, "slots", len(todo), "atomic", atomic)
 		var err error
 		if atomic {
-			err = migrateSlotsAtomic(ctx, mv.src, mv.dst, ranges)
+			err = migrateSlotsAtomic(ctx, mv.src, mv.dst, compactSlots(todo))
 		} else {
-			err = migrateSlotsLegacy(ctx, mv.src, mv.dst, mv.slots, password, primaries, deadline)
+			err = migrateSlotsLegacy(ctx, mv.src, mv.dst, todo, password, primaries, deadline)
 		}
 		if err != nil {
 			return fmt.Errorf("migrating slots from %s to %s: %w", mv.src.name, mv.dst.name, err)
@@ -637,56 +661,6 @@ func ownSlots(ctx context.Context, n *valkeyNode) ([]slotRange, error) {
 // Clients are ASK-redirected while a slot is in flight, so no keys are dropped,
 // and MIGRATE ... REPLACE makes it safe to resume after an interruption.
 func migrateSlotsLegacy(ctx context.Context, src, dst *valkeyNode, slots []int, password string, primaries []*valkeyNode, deadline time.Time) error {
-	run := func(n *valkeyNode, cmds valkeyClient.Commands) error {
-		for _, resp := range n.client.DoMulti(ctx, cmds...) {
-			if err := resp.Error(); err != nil {
-				return fmt.Errorf("%s: %w", n.name, err)
-			}
-		}
-		return nil
-	}
-
-	// setOwner hands ownership of batch to dst: target first, then source
-	// (which refuses while it still holds keys), then the other primaries so
-	// the new owner is known without waiting for gossip.
-	setOwner := func(batch []int) error {
-		for _, n := range append([]*valkeyNode{dst, src}, primaries...) {
-			cmds := make(valkeyClient.Commands, 0, len(batch))
-			for _, s := range batch {
-				cmds = append(cmds, n.client.B().ClusterSetslot().Slot(int64(s)).Node().NodeId(dst.id).Build())
-			}
-			if err := run(n, cmds); err != nil && (n == dst || n == src) {
-				return err
-			}
-		}
-		return nil
-	}
-
-	// A slot dst already claims was handed over by an interrupted earlier
-	// run: its keys are gone from src, and dst refuses IMPORTING for a slot it
-	// owns, so only finish the handoff on the other nodes.
-	var dstOwns [clusterSlots]bool
-	for _, r := range dst.slots {
-		for s := r.start; s <= r.end; s++ {
-			dstOwns[s] = true
-		}
-	}
-	finish := make([]int, 0)
-	todo := make([]int, 0, len(slots))
-	for _, s := range slots {
-		if dstOwns[s] {
-			finish = append(finish, s)
-		} else {
-			todo = append(todo, s)
-		}
-	}
-	if len(finish) > 0 {
-		if err := setOwner(finish); err != nil {
-			return err
-		}
-	}
-	slots = todo
-
 	for i := 0; i < len(slots); i += legacyBatchSize {
 		if time.Now().After(deadline) {
 			return notReadyf("migration from %s to %s paused after %s, %d slots left", src.name, dst.name,
@@ -702,10 +676,10 @@ func migrateSlotsLegacy(ctx context.Context, src, dst *valkeyNode, slots []int, 
 		}
 		// The target must accept ASK-redirected clients before the source
 		// starts redirecting them.
-		if err := run(dst, importing); err != nil {
+		if err := runAll(ctx, dst, importing); err != nil {
 			return err
 		}
-		if err := run(src, migrating); err != nil {
+		if err := runAll(ctx, src, migrating); err != nil {
 			return err
 		}
 
@@ -747,7 +721,51 @@ func migrateSlotsLegacy(ctx context.Context, src, dst *valkeyNode, slots []int, 
 			pending = next
 		}
 
-		if err := setOwner(batch); err != nil {
+		if err := setSlotOwner(ctx, src, dst, batch, primaries); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// runAll sends cmds to n in one round trip and returns the first error.
+func runAll(ctx context.Context, n *valkeyNode, cmds valkeyClient.Commands) error {
+	for _, resp := range n.client.DoMulti(ctx, cmds...) {
+		if err := resp.Error(); err != nil {
+			return fmt.Errorf("%s: %w", n.name, err)
+		}
+	}
+	return nil
+}
+
+// splitOwned splits slots into those dst already claims and the rest.
+func splitOwned(dst *valkeyNode, slots []int) (owned, rest []int) {
+	var dstOwns [clusterSlots]bool
+	for _, r := range dst.slots {
+		for s := r.start; s <= r.end; s++ {
+			dstOwns[s] = true
+		}
+	}
+	for _, s := range slots {
+		if dstOwns[s] {
+			owned = append(owned, s)
+		} else {
+			rest = append(rest, s)
+		}
+	}
+	return owned, rest
+}
+
+// setSlotOwner hands ownership of slots to dst with SETSLOT NODE: target
+// first, then source (which refuses while it still holds keys), then the
+// other primaries so the new owner is known without waiting for gossip.
+func setSlotOwner(ctx context.Context, src, dst *valkeyNode, slots []int, primaries []*valkeyNode) error {
+	for _, n := range append([]*valkeyNode{dst, src}, primaries...) {
+		cmds := make(valkeyClient.Commands, 0, len(slots))
+		for _, s := range slots {
+			cmds = append(cmds, n.client.B().ClusterSetslot().Slot(int64(s)).Node().NodeId(dst.id).Build())
+		}
+		if err := runAll(ctx, n, cmds); err != nil && (n == dst || n == src) {
 			return err
 		}
 	}
