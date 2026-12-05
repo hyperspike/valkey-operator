@@ -36,7 +36,10 @@ jobs:
       id: meta_operator
       uses: docker/metadata-action@369eb591f429131d6889c46b94e711f089e6ca96
       with:
-        images: ${{ env.REGISTRY }}/hyperspike/valkey-operator:${{ github.sha }}
+        images: ${{ env.REGISTRY }}/hyperspike/valkey-operator
+        tags: |
+          type=ref,event=pr
+          type=sha,format=long
     - name: Build Operator image
       uses: docker/build-push-action@ca877d9245402d1537745e0e356eab47c3520991
       id: docker_build_operator
