@@ -72,6 +72,21 @@ const (
 	DefaultProxyImage = "envoyproxy/envoy:v1.32.1"
 )
 
+// Names and paths shared between the resources built by the reconciler.
+const (
+	valkeyPortName     = "tcp-valkey"
+	valkeyBusPortName  = "tcp-valkey-bus"
+	metricsPortName    = "valkey-metrics"
+	tlsVolumeName      = "valkey-tls"
+	tlsCertsMountPath  = "/etc/valkey/certs"
+	dataVolumeName     = "valkey-data"
+	dataMountPath      = "/data"
+	emptyDirVolumeName = "empty-dir"
+	valkeyConfPath     = "/valkey/etc/valkey.conf"
+	// envYes is the truthy value the valkey container scripts expect in env vars.
+	envYes = "yes"
+)
+
 var _ reconcile.Reconciler = &ValkeyReconciler{}
 
 func init() {
@@ -122,15 +137,9 @@ var scripts embed.FS
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
 // +kubebuilder:rbac:groups=monitoring.coreos.com,resources=servicemonitors,verbs=get;list;watch;create;update;patch;delete
 
-// Reconcile is part of the main kubernetes reconciliation loop which aims to
-// move the current state of the cluster closer to the desired state.
-// TODO(user): Modify the Reconcile function to compare the state specified by
-// the Valkey object against the actual cluster state, and then
-// perform operations to make the cluster state reflect the state specified by
-// the user.
-//
-// For more details, check Reconcile and its Result here:
-// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.18.2/pkg/reconcile
+// Reconcile drives the Valkey cluster described by the CR towards its desired
+// state: it upserts the supporting Kubernetes resources, then bootstraps and
+// balances the Valkey cluster itself.
 func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) { // nolint:gocyclo
 	var err error
 	_ = log.FromContext(ctx)
@@ -343,9 +352,9 @@ func (r *ValkeyReconciler) upsertService(ctx context.Context, valkey *hyperv1.Va
 			Type: corev1.ServiceTypeClusterIP,
 			Ports: []corev1.ServicePort{
 				{
-					Name:       "tcp-valkey",
+					Name:       valkeyPortName,
 					Port:       ValkeyPort,
-					TargetPort: intstr.FromString("tcp-valkey"),
+					TargetPort: intstr.FromString(valkeyPortName),
 					Protocol:   corev1.ProtocolTCP,
 					NodePort:   0,
 				},
@@ -919,15 +928,15 @@ func (r *ValkeyReconciler) upsertExternalAccessLBSvc(ctx context.Context, valkey
 				Type: corev1.ServiceType(valkey.Spec.ExternalAccess.Type),
 				Ports: []corev1.ServicePort{
 					{
-						Name:       "tcp-valkey",
+						Name:       valkeyPortName,
 						Port:       ValkeyPort,
-						TargetPort: intstr.FromString("tcp-valkey"),
+						TargetPort: intstr.FromString(valkeyPortName),
 						Protocol:   corev1.ProtocolTCP,
 					},
 					{
-						Name:       "tcp-valkey-bus",
+						Name:       valkeyBusPortName,
 						Port:       16379,
-						TargetPort: intstr.FromString("tcp-valkey-bus"),
+						TargetPort: intstr.FromString(valkeyBusPortName),
 						Protocol:   corev1.ProtocolTCP,
 					},
 				},
@@ -976,9 +985,9 @@ func (r *ValkeyReconciler) upsertExternalAccessProxySvc(ctx context.Context, val
 			Type: corev1.ServiceTypeLoadBalancer,
 			Ports: []corev1.ServicePort{
 				{
-					Name:       "tcp-valkey",
+					Name:       valkeyPortName,
 					Port:       ValkeyPort,
-					TargetPort: intstr.FromString("tcp-valkey"),
+					TargetPort: intstr.FromString(valkeyPortName),
 					Protocol:   corev1.ProtocolTCP,
 				},
 			},
@@ -1252,7 +1261,7 @@ func (r *ValkeyReconciler) upsertExternalAccessProxyDeployment(ctx context.Conte
 							},
 							Ports: []corev1.ContainerPort{
 								{
-									Name:          "tcp-valkey",
+									Name:          valkeyPortName,
 									ContainerPort: ValkeyPort,
 									Protocol:      corev1.ProtocolTCP,
 								},
@@ -1295,7 +1304,7 @@ func (r *ValkeyReconciler) upsertExternalAccessProxyDeployment(ctx context.Conte
 		})
 		proxyDeployment.Spec.Template.Spec.Containers[0].VolumeMounts = append(proxyDeployment.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
 			Name:      "valkey-certs",
-			MountPath: "/etc/valkey/certs",
+			MountPath: tlsCertsMountPath,
 		})
 		proxyDeployment.Spec.Template.Spec.Volumes = append(proxyDeployment.Spec.Template.Spec.Volumes, corev1.Volume{
 			Name: "valkey-certs",
@@ -1344,14 +1353,14 @@ func (r *ValkeyReconciler) upsertServiceHeadless(ctx context.Context, valkey *hy
 			PublishNotReadyAddresses: true,
 			Ports: []corev1.ServicePort{
 				{
-					Name:       "tcp-valkey",
+					Name:       valkeyPortName,
 					Port:       ValkeyPort,
-					TargetPort: intstr.FromString("tcp-valkey"),
+					TargetPort: intstr.FromString(valkeyPortName),
 				},
 				{
-					Name:       "tcp-valkey-bus",
+					Name:       valkeyBusPortName,
 					Port:       16379,
-					TargetPort: intstr.FromString("tcp-valkey-bus"),
+					TargetPort: intstr.FromString(valkeyBusPortName),
 				},
 			},
 			Selector: labels(valkey),
@@ -1397,9 +1406,9 @@ func (r *ValkeyReconciler) upsertMetricsService(ctx context.Context, valkey *hyp
 			// Omit the publishNotReadyAddresses field as this is metrics!
 			Ports: []corev1.ServicePort{
 				{
-					Name:       "valkey-metrics",
+					Name:       metricsPortName,
 					Port:       9121,
-					TargetPort: intstr.FromString("valkey-metrics"),
+					TargetPort: intstr.FromString(metricsPortName),
 					Protocol:   corev1.ProtocolTCP,
 				},
 			},
@@ -1451,7 +1460,7 @@ func (r *ValkeyReconciler) upsertServiceMonitor(ctx context.Context, valkey *hyp
 			},
 			Endpoints: []monitoringv1.Endpoint{
 				{
-					Port: "valkey-metrics",
+					Port: metricsPortName,
 				},
 			},
 		},
@@ -2060,10 +2069,10 @@ func (r *ValkeyReconciler) exporter(valkey *hyperv1.Valkey) corev1.Container {
 	container := corev1.Container{
 		Name:            Metrics,
 		Image:           image,
-		ImagePullPolicy: "IfNotPresent",
+		ImagePullPolicy: corev1.PullIfNotPresent,
 		Ports: []corev1.ContainerPort{
 			{
-				Name:          "valkey-metrics",
+				Name:          metricsPortName,
 				ContainerPort: 9121,
 			},
 		},
@@ -2134,8 +2143,8 @@ func (r *ValkeyReconciler) exporter(valkey *hyperv1.Valkey) corev1.Container {
 	}
 	if valkey.Spec.TLS {
 		container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{
-			Name:      "valkey-tls",
-			MountPath: "/etc/valkey/certs",
+			Name:      tlsVolumeName,
+			MountPath: tlsCertsMountPath,
 		})
 
 		tlsExporterEnv := []corev1.EnvVar{
@@ -2169,7 +2178,7 @@ func (r *ValkeyReconciler) exporter(valkey *hyperv1.Valkey) corev1.Container {
 func generatePVC(valkey *hyperv1.Valkey) corev1.PersistentVolumeClaim {
 	pv := corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:   "valkey-data",
+			Name:   dataVolumeName,
 			Labels: labels(valkey),
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
@@ -2185,8 +2194,8 @@ func generatePVC(valkey *hyperv1.Valkey) corev1.PersistentVolumeClaim {
 	}
 	if valkey.Spec.Storage != nil {
 		pv = *valkey.Spec.Storage
-		pv.ObjectMeta.Name = "valkey-data" //nolint:staticcheck
-		if pv.ObjectMeta.Labels == nil {   //nolint:staticcheck
+		pv.ObjectMeta.Name = dataVolumeName //nolint:staticcheck
+		if pv.ObjectMeta.Labels == nil {    //nolint:staticcheck
 			pv.ObjectMeta.Labels = labels(valkey) //nolint:staticcheck
 		} else {
 			for k, v := range labels(valkey) {
@@ -2309,7 +2318,7 @@ func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv
 	tls := "no"
 	endpointType := "ip"
 	if valkey.Spec.TLS {
-		tls = "yes"
+		tls = envYes
 		endpointType = "hostname"
 	}
 	image := r.GlobalConfig.ValkeyImage
@@ -2388,10 +2397,10 @@ func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv
 								},
 							},
 							Name:            Valkey,
-							ImagePullPolicy: "IfNotPresent",
+							ImagePullPolicy: corev1.PullIfNotPresent,
 							Command: []string{
 								"valkey-server",
-								"/valkey/etc/valkey.conf",
+								valkeyConfPath,
 								"--protected-mode", "no",
 							},
 							Env: []corev1.EnvVar{
@@ -2414,7 +2423,7 @@ func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv
 								},
 								{
 									Name:  "VALKEY_AOF_ENABLED",
-									Value: "yes",
+									Value: envYes,
 								},
 								{
 									Name:  "VALKEY_TLS_ENABLED",
@@ -2427,11 +2436,11 @@ func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv
 							},
 							Ports: []corev1.ContainerPort{
 								{
-									Name:          "tcp-valkey",
+									Name:          valkeyPortName,
 									ContainerPort: ValkeyPort,
 								},
 								{
-									Name:          "tcp-valkey-bus",
+									Name:          valkeyBusPortName,
 									ContainerPort: 16379,
 								},
 							},
@@ -2474,31 +2483,31 @@ func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv
 									MountPath: "/scripts",
 								},
 								{
-									Name:      "valkey-data",
-									MountPath: "/data",
+									Name:      dataVolumeName,
+									MountPath: dataMountPath,
 								},
 								{
-									Name:      "empty-dir",
+									Name:      emptyDirVolumeName,
 									MountPath: "/valkey/etc",
 									SubPath:   "app-conf-dir",
 								},
 								{
 									Name:      "valkey-conf",
-									MountPath: "/valkey/etc/valkey.conf",
+									MountPath: valkeyConfPath,
 									SubPath:   "valkey.conf",
 								},
 								{
-									Name:      "empty-dir",
+									Name:      emptyDirVolumeName,
 									MountPath: "/valkey/tmp",
 									SubPath:   "app-tmp-dir",
 								},
 								{
-									Name:      "empty-dir",
+									Name:      emptyDirVolumeName,
 									MountPath: "/var/logs/valkey",
 									SubPath:   "app-logs-dir",
 								},
 								{
-									Name:      "empty-dir",
+									Name:      emptyDirVolumeName,
 									MountPath: "/tmp",
 									SubPath:   "tmp-dir",
 								},
@@ -2528,7 +2537,7 @@ func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv
 							},
 						},
 						{
-							Name: "empty-dir",
+							Name: emptyDirVolumeName,
 							VolumeSource: corev1.VolumeSource{
 								EmptyDir: &corev1.EmptyDirVolumeSource{},
 							},
@@ -2543,12 +2552,12 @@ func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv
 			{
 				Name:            "volume-permissions",
 				Image:           image,
-				ImagePullPolicy: "IfNotPresent",
+				ImagePullPolicy: corev1.PullIfNotPresent,
 				Command: []string{
 					"/bin/chown",
 					"-R",
 					"1001:1001",
-					"/data",
+					dataMountPath,
 				},
 				Resources: getInitContainerResourceRequirements(),
 				SecurityContext: &corev1.SecurityContext{
@@ -2556,11 +2565,11 @@ func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv
 				},
 				VolumeMounts: []corev1.VolumeMount{
 					{
-						Name:      "valkey-data",
-						MountPath: "/data",
+						Name:      dataVolumeName,
+						MountPath: dataMountPath,
 					},
 					{
-						Name:      "empty-dir",
+						Name:      emptyDirVolumeName,
 						MountPath: "/tmp",
 						SubPath:   "tmp-dir",
 					},
@@ -2593,11 +2602,11 @@ func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv
 		}
 		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env, tlsEnv...)
 		sts.Spec.Template.Spec.Containers[0].VolumeMounts = append(sts.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
-			Name:      "valkey-tls",
-			MountPath: "/etc/valkey/certs",
+			Name:      tlsVolumeName,
+			MountPath: tlsCertsMountPath,
 		})
 		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, corev1.Volume{
-			Name: "valkey-tls",
+			Name: tlsVolumeName,
 			VolumeSource: corev1.VolumeSource{
 				Secret: &corev1.SecretVolumeSource{
 					SecretName: valkey.Name + "-tls",
@@ -2630,7 +2639,7 @@ func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv
 		})
 		sts.Spec.Template.Spec.Containers[0].Command = []string{
 			"valkey-server",
-			"/valkey/etc/valkey.conf",
+			valkeyConfPath,
 			"--requirepass", "$(VALKEY_PASSWORD)",
 			"--primaryauth", "$(VALKEY_PASSWORD)",
 		}
@@ -2638,7 +2647,7 @@ func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv
 	if valkey.Spec.ExternalAccess != nil && valkey.Spec.ExternalAccess.Enabled {
 		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{
 			Name:  "VALKEY_EXTERNAL_ACCESS",
-			Value: "yes",
+			Value: envYes,
 		})
 	}
 	if valkey.Spec.Prometheus || valkey.Spec.ServiceMonitor {
@@ -2711,7 +2720,7 @@ func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv
 			currentPVCSpec.StorageClassName = &defaultStorageClass
 		}
 		if !cmp.Equal(currentPVCSpec, definedPVCSpec) {
-			err = fmt.Errorf("volume claim template has changed and cannot be updated in a statefuleset")
+			err = fmt.Errorf("volume claim template has changed and cannot be updated in a statefulset")
 			logger.Error(err, "unable to update storage in statefulset")
 			return err
 		}
