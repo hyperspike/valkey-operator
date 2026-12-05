@@ -14,11 +14,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v6
-    - name: Setup Go ${{ matrix.go-version }}
+    - name: Setup Go
       uses: actions/setup-go@v6
       with:
-        go-version: 1.25
-    # You can test your matrix by printing the current Go version
+        go-version-file: go.mod
     - name: Display Go version
       run: go version
     - name: Build it
@@ -27,10 +26,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v6
-    - name: Setup Go ${{ matrix.go-version }}
+    - name: Setup Go
       uses: actions/setup-go@v6
       with:
-        go-version: 1.25
+        go-version-file: go.mod
     - name: Build it
       run: make V=1
     - name: Extract metadata (Operator tags, labels) for Docker
@@ -45,6 +44,5 @@ jobs:
         file: Dockerfile.controller
         context: .
         push: false
-        visibility: public
         tags: ${{ steps.meta_operator.outputs.images }}
         labels: ${{ steps.meta_operator.outputs.labels }}
