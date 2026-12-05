@@ -1408,6 +1408,7 @@ func (r *ValkeyReconciler) upsertExternalAccessProxyDeployment(ctx context.Conte
 					Labels: proxyLabels,
 				},
 				Spec: corev1.PodSpec{
+					ImagePullSecrets: valkey.Spec.ImagePullSecrets,
 					Containers: []corev1.Container{
 						{
 							Name:  "envoy",
@@ -2517,8 +2518,9 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 							},
 						},
 					},
-					Tolerations:  valkey.Spec.Tolerations,
-					NodeSelector: valkey.Spec.NodeSelector,
+					Tolerations:      valkey.Spec.Tolerations,
+					NodeSelector:     valkey.Spec.NodeSelector,
+					ImagePullSecrets: valkey.Spec.ImagePullSecrets,
 					Containers: []corev1.Container{
 						{
 							Image: image,
@@ -2836,6 +2838,9 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	}
 	if !cmp.Equal(existingSts.Spec.Template.Spec.Containers[0].Command, sts.Spec.Template.Spec.Containers[0].Command) {
 		updateReasons = append(updateReasons, "command")
+	}
+	if !cmp.Equal(existingSts.Spec.Template.Spec.ImagePullSecrets, sts.Spec.Template.Spec.ImagePullSecrets) {
+		updateReasons = append(updateReasons, "imagePullSecrets")
 	}
 
 	desiredReplicas := valkey.Spec.Shards * (valkey.Spec.Replicas + 1)
