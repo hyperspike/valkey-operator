@@ -44,5 +44,5 @@ jobs:
         file: Dockerfile.controller
         context: .
         push: false
-        tags: ${{ steps.meta_operator.outputs.images }}
+        tags: ${{ steps.meta_operator.outputs.tags }}
         labels: ${{ steps.meta_operator.outputs.labels }}

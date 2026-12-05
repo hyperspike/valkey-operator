@@ -25,7 +25,11 @@ const (
 	atomicMigrationMajor = 9
 	// atomicMigrationWait bounds how long one reconcile waits for an atomic
 	// migration. The job keeps running server side; the next reconcile picks it up.
-	atomicMigrationWait = 2 * time.Minute
+	atomicMigrationWait = 15 * time.Second
+	// legacyMigrationBudget bounds how long one reconcile spends moving keys
+	// with the classic protocol, so a large reshard does not hold a worker.
+	// The slots stay MIGRATING/IMPORTING and the next reconcile resumes them.
+	legacyMigrationBudget = 30 * time.Second
 	// legacyBatchSize is how many slots the classic protocol moves per pipelined round.
 	legacyBatchSize = 256
 	// migrateKeysPerCall bounds the number of keys fetched and moved per MIGRATE.
@@ -123,44 +127,202 @@ func ownsAll(owned, ranges []slotRange) bool {
 	return true
 }
 
-// selectShardPrimary picks the node that should be primary for a shard. Only
-// nodes that survive the desired StatefulSet size (index < keep) are eligible.
-// It prefers the current primary that already owns slots (so a past failover is
-// respected and nothing moves), then any primary, then the lowest index.
-// failover is true when the chosen node is a replica of a slot-owning primary
-// that is about to be removed: promoting it moves no data at all.
-func selectShardPrimary(shard *valkeyShard, keep int) (primary *valkeyNode, failover bool) {
-	candidates := make([]*valkeyNode, 0, len(shard.nodes))
-	for _, n := range shard.nodes {
+// overlap counts the slots of ranges that fall inside r.
+func overlap(ranges []slotRange, r slotRange) int {
+	n := 0
+	for _, x := range ranges {
+		if lo, hi := max(x.start, r.start), min(x.end, r.end); hi >= lo {
+			n += hi - lo + 1
+		}
+	}
+	return n
+}
+
+// coversAllSlots reports whether every hash slot is claimed by one of nodes
+// in its own view.
+func coversAllSlots(nodes []*valkeyNode) bool {
+	owned := make([]slotRange, 0)
+	for _, n := range nodes {
+		owned = append(owned, n.slots...)
+	}
+	return ownsAll(owned, []slotRange{{0, clusterSlots - 1}})
+}
+
+// survivorsOf returns the nodes that survive the desired StatefulSet size
+// (index < keep), ordered by index.
+func survivorsOf(nodes []*valkeyNode, keep int) []*valkeyNode {
+	out := make([]*valkeyNode, 0, len(nodes))
+	for _, n := range nodes {
 		if n.index < keep {
-			candidates = append(candidates, n)
+			out = append(out, n)
 		}
 	}
-	if len(candidates) == 0 {
-		return nil, false
+	sort.Slice(out, func(i, j int) bool { return out[i].index < out[j].index })
+	return out
+}
+
+// matchByOwnership gives each shard the free slot-owning primary that already
+// owns most of its range.
+func matchByOwnership(survivors, primaries []*valkeyNode, taken map[*valkeyNode]bool) {
+	type candidate struct {
+		n              *valkeyNode
+		shard, overlap int
 	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].index < candidates[j].index })
-	for _, n := range candidates {
-		if n.isPrimary() && len(n.slots) > 0 {
-			return n, false
-		}
-	}
-	for _, n := range candidates {
-		if n.isPrimary() {
+	cands := make([]candidate, 0)
+	for _, n := range survivors {
+		if !n.isPrimary() || len(n.slots) == 0 {
 			continue
 		}
-		for _, p := range shard.nodes {
-			if p.id == n.primary && p.index >= keep && len(p.slots) > 0 {
-				return n, true
+		for i := 0; i < len(primaries); i++ {
+			if ov := overlap(n.slots, shardSlotRange(i, len(primaries))); ov > 0 {
+				cands = append(cands, candidate{n, i, ov})
 			}
 		}
 	}
-	for _, n := range candidates {
-		if n.isPrimary() {
-			return n, false
+	sort.SliceStable(cands, func(a, b int) bool {
+		ca, cb := cands[a], cands[b]
+		if ca.overlap != cb.overlap {
+			return ca.overlap > cb.overlap
+		}
+		if ma, mb := ca.n.index%len(primaries) == ca.shard, cb.n.index%len(primaries) == cb.shard; ma != mb {
+			return ma
+		}
+		if ca.n.index != cb.n.index {
+			return ca.n.index < cb.n.index
+		}
+		return ca.shard < cb.shard
+	})
+	for _, c := range cands {
+		if primaries[c.shard] == nil && !taken[c.n] {
+			primaries[c.shard] = c.n
+			taken[c.n] = true
 		}
 	}
-	return candidates[0], false
+}
+
+// selectPrimaries picks the primary of each of the desired shards among the
+// nodes that survive the desired size (index < keep). Shards are matched to
+// nodes by what they already own, not by pod ordinal, so a past failover or a
+// shard-count change moves as little data as possible:
+//
+//  1. a slot-owning primary, by the most overlap with the shard's range;
+//  2. a replica of a slot-owning primary that is about to be removed (in
+//     failover): promoting it moves no data at all;
+//  3. any other primary (a fresh node);
+//  4. any other node, which the caller detaches from its primary.
+//
+// Ties prefer the node whose ordinal maps to the shard, then the lowest index.
+func selectPrimaries(nodes []*valkeyNode, shards, keep int) (primaries []*valkeyNode, failover map[*valkeyNode]bool) {
+	primaries = make([]*valkeyNode, shards)
+	failover = map[*valkeyNode]bool{}
+	byID := map[string]*valkeyNode{}
+	for _, n := range nodes {
+		if n.id != "" {
+			byID[n.id] = n
+		}
+	}
+	survivors := survivorsOf(nodes, keep)
+	taken := map[*valkeyNode]bool{}
+
+	matchByOwnership(survivors, primaries, taken)
+
+	// pick fills shard i with the first eligible free survivor, preferring
+	// the node whose ordinal maps to the shard.
+	pick := func(i int, ok func(*valkeyNode) bool) *valkeyNode {
+		for _, pass := range []bool{true, false} {
+			for _, n := range survivors {
+				if taken[n] || (pass && n.index%shards != i) || !ok(n) {
+					continue
+				}
+				primaries[i] = n
+				taken[n] = true
+				return n
+			}
+		}
+		return nil
+	}
+
+	replaced := map[*valkeyNode]bool{}
+	for i := range primaries {
+		if primaries[i] != nil {
+			continue
+		}
+		if n := pick(i, func(n *valkeyNode) bool {
+			p := byID[n.primary]
+			return !n.isPrimary() && p != nil && p.index >= keep && len(p.slots) > 0 && !replaced[p]
+		}); n != nil {
+			replaced[byID[n.primary]] = true
+			failover[n] = true
+		}
+	}
+	for i := range primaries {
+		if primaries[i] == nil {
+			pick(i, (*valkeyNode).isPrimary)
+		}
+	}
+	chosen := func(id string) bool {
+		for _, p := range primaries {
+			if p != nil && p.id == id {
+				return true
+			}
+		}
+		return false
+	}
+	for i := range primaries {
+		if primaries[i] == nil {
+			// Prefer a node that is not the replica of a chosen primary.
+			if pick(i, func(n *valkeyNode) bool { return !chosen(n.primary) }) == nil {
+				pick(i, func(*valkeyNode) bool { return true })
+			}
+		}
+	}
+	return primaries, failover
+}
+
+// assignReplicas decides which primary each surviving non-primary node
+// replicates, `replicas` per shard. A node that already replicates a chosen
+// primary keeps it while that shard has room, so changing the shard count does
+// not re-point (and fully resync) replicas of shards that are not changing.
+// It returns only the nodes that must be told to replicate a new primary.
+func assignReplicas(nodes, primaries []*valkeyNode, keep, replicas int) map[*valkeyNode]*valkeyNode {
+	shardOf := map[string]int{}
+	isChosen := map[*valkeyNode]bool{}
+	for i, p := range primaries {
+		shardOf[p.id] = i
+		isChosen[p] = true
+	}
+	count := make([]int, len(primaries))
+	rest := make([]*valkeyNode, 0)
+	for _, n := range survivorsOf(nodes, keep) {
+		if isChosen[n] {
+			continue
+		}
+		if j, ok := shardOf[n.primary]; ok && !n.isPrimary() && count[j] < replicas {
+			count[j]++
+			continue
+		}
+		rest = append(rest, n)
+	}
+	out := map[*valkeyNode]*valkeyNode{}
+	for _, n := range rest {
+		j := -1
+		if k := n.index % len(primaries); count[k] < replicas {
+			j = k
+		} else {
+			for k := range count {
+				if count[k] < replicas {
+					j = k
+					break
+				}
+			}
+		}
+		if j < 0 {
+			continue
+		}
+		count[j]++
+		out[n] = primaries[j]
+	}
+	return out
 }
 
 // slotMove is a set of slots to migrate from src to dst.
@@ -305,6 +467,11 @@ func (r *ValkeyReconciler) applyReshard(ctx context.Context, valkey *hyperv1.Val
 		for _, rg := range ranges {
 			if err := n.client.Do(ctx, n.client.B().ClusterAddslotsrange().StartSlotEndSlot().
 				StartSlotEndSlot(int64(rg.start), int64(rg.end)).Build()).Error(); err != nil {
+				// Another node still maps the slot to a peer no pod claims;
+				// the stale peer is forgotten before planning, so wait for that.
+				if strings.Contains(err.Error(), "busy") {
+					return notReadyf("slots %d-%d on %s are still mapped to another node: %v", rg.start, rg.end, n.name, err)
+				}
 				return fmt.Errorf("adding slots %d-%d to %s: %w", rg.start, rg.end, n.name, err)
 			}
 		}
@@ -322,6 +489,7 @@ func (r *ValkeyReconciler) applyReshard(ctx context.Context, valkey *hyperv1.Val
 		}
 	}
 
+	deadline := time.Now().Add(legacyMigrationBudget)
 	for _, mv := range plan.moves {
 		ranges := compactSlots(mv.slots)
 		atomic := mv.src.majorVersion >= atomicMigrationMajor && mv.dst.majorVersion >= atomicMigrationMajor
@@ -330,7 +498,7 @@ func (r *ValkeyReconciler) applyReshard(ctx context.Context, valkey *hyperv1.Val
 		if atomic {
 			err = migrateSlotsAtomic(ctx, mv.src, mv.dst, ranges)
 		} else {
-			err = migrateSlotsLegacy(ctx, mv.src, mv.dst, mv.slots, password, primaries)
+			err = migrateSlotsLegacy(ctx, mv.src, mv.dst, mv.slots, password, primaries, deadline)
 		}
 		if err != nil {
 			return fmt.Errorf("migrating slots from %s to %s: %w", mv.src.name, mv.dst.name, err)
@@ -468,7 +636,7 @@ func ownSlots(ctx context.Context, n *valkeyNode) ([]slotRange, error) {
 // target, MIGRATING on the source, MIGRATE every key, then SETSLOT NODE.
 // Clients are ASK-redirected while a slot is in flight, so no keys are dropped,
 // and MIGRATE ... REPLACE makes it safe to resume after an interruption.
-func migrateSlotsLegacy(ctx context.Context, src, dst *valkeyNode, slots []int, password string, primaries []*valkeyNode) error {
+func migrateSlotsLegacy(ctx context.Context, src, dst *valkeyNode, slots []int, password string, primaries []*valkeyNode, deadline time.Time) error {
 	run := func(n *valkeyNode, cmds valkeyClient.Commands) error {
 		for _, resp := range n.client.DoMulti(ctx, cmds...) {
 			if err := resp.Error(); err != nil {
@@ -478,7 +646,52 @@ func migrateSlotsLegacy(ctx context.Context, src, dst *valkeyNode, slots []int, 
 		return nil
 	}
 
+	// setOwner hands ownership of batch to dst: target first, then source
+	// (which refuses while it still holds keys), then the other primaries so
+	// the new owner is known without waiting for gossip.
+	setOwner := func(batch []int) error {
+		for _, n := range append([]*valkeyNode{dst, src}, primaries...) {
+			cmds := make(valkeyClient.Commands, 0, len(batch))
+			for _, s := range batch {
+				cmds = append(cmds, n.client.B().ClusterSetslot().Slot(int64(s)).Node().NodeId(dst.id).Build())
+			}
+			if err := run(n, cmds); err != nil && (n == dst || n == src) {
+				return err
+			}
+		}
+		return nil
+	}
+
+	// A slot dst already claims was handed over by an interrupted earlier
+	// run: its keys are gone from src, and dst refuses IMPORTING for a slot it
+	// owns, so only finish the handoff on the other nodes.
+	var dstOwns [clusterSlots]bool
+	for _, r := range dst.slots {
+		for s := r.start; s <= r.end; s++ {
+			dstOwns[s] = true
+		}
+	}
+	finish := make([]int, 0)
+	todo := make([]int, 0, len(slots))
+	for _, s := range slots {
+		if dstOwns[s] {
+			finish = append(finish, s)
+		} else {
+			todo = append(todo, s)
+		}
+	}
+	if len(finish) > 0 {
+		if err := setOwner(finish); err != nil {
+			return err
+		}
+	}
+	slots = todo
+
 	for i := 0; i < len(slots); i += legacyBatchSize {
+		if time.Now().After(deadline) {
+			return notReadyf("migration from %s to %s paused after %s, %d slots left", src.name, dst.name,
+				legacyMigrationBudget, len(slots)-i)
+		}
 		batch := slots[i:min(i+legacyBatchSize, len(slots))]
 
 		importing := make(valkeyClient.Commands, 0, len(batch))
@@ -499,6 +712,11 @@ func migrateSlotsLegacy(ctx context.Context, src, dst *valkeyNode, slots []int, 
 		// A slot leaves the pending list only once GETKEYSINSLOT returns nothing.
 		pending := batch
 		for len(pending) > 0 {
+			if time.Now().After(deadline) {
+				// MIGRATE ... REPLACE makes resuming these slots safe.
+				return notReadyf("migration from %s to %s paused after %s, %d slots left", src.name, dst.name,
+					legacyMigrationBudget, len(slots)-i)
+			}
 			get := make(valkeyClient.Commands, 0, len(pending))
 			for _, s := range pending {
 				get = append(get, src.client.B().ClusterGetkeysinslot().Slot(int64(s)).Count(migrateKeysPerCall).Build())
@@ -529,17 +747,8 @@ func migrateSlotsLegacy(ctx context.Context, src, dst *valkeyNode, slots []int, 
 			pending = next
 		}
 
-		// Hand ownership to dst: target first, then source (which refuses
-		// while it still holds keys), then the other primaries so the new
-		// owner is known without waiting for gossip.
-		for _, n := range append([]*valkeyNode{dst, src}, primaries...) {
-			cmds := make(valkeyClient.Commands, 0, len(batch))
-			for _, s := range batch {
-				cmds = append(cmds, n.client.B().ClusterSetslot().Slot(int64(s)).Node().NodeId(dst.id).Build())
-			}
-			if err := run(n, cmds); err != nil && (n == dst || n == src) {
-				return err
-			}
+		if err := setOwner(batch); err != nil {
+			return err
 		}
 	}
 	return nil

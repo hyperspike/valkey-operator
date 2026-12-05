@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -189,37 +190,103 @@ func TestPlanReshardResumesInterruptedMigration(t *testing.T) {
 	}
 }
 
-func TestSelectShardPrimary(t *testing.T) {
-	primary := &valkeyNode{name: "p", id: "p", index: 0, flags: []string{"master"}, slots: []slotRange{{0, 10}}}
+func TestSelectPrimaries(t *testing.T) {
+	all := []slotRange{{0, clusterSlots - 1}}
+	primary := &valkeyNode{name: "p", id: "p", index: 0, flags: []string{"master"}, slots: all}
 	replica := &valkeyNode{name: "r", id: "r", index: 3, flags: []string{"slave"}, primary: "p"}
-	got, failover := selectShardPrimary(&valkeyShard{nodes: []*valkeyNode{replica, primary}}, 6)
-	if got != primary || failover {
-		t.Fatalf("want slot-owning primary, got %s failover=%v", got.name, failover)
+	got, failover := selectPrimaries([]*valkeyNode{replica, primary}, 1, 6)
+	if got[0] != primary || len(failover) != 0 {
+		t.Fatalf("want slot-owning primary, got %s failover=%v", got[0].name, failover)
 	}
 
 	// After a failover the higher-index node owns the slots: respect it.
-	promoted := &valkeyNode{name: "r", id: "r", index: 3, flags: []string{"master"}, slots: []slotRange{{0, 10}}}
+	promoted := &valkeyNode{name: "r", id: "r", index: 3, flags: []string{"master"}, slots: all}
 	demoted := &valkeyNode{name: "p", id: "p", index: 0, flags: []string{"slave"}, primary: "r"}
-	got, failover = selectShardPrimary(&valkeyShard{nodes: []*valkeyNode{demoted, promoted}}, 6)
-	if got != promoted || failover {
-		t.Fatalf("want promoted primary kept, got %s failover=%v", got.name, failover)
+	got, failover = selectPrimaries([]*valkeyNode{demoted, promoted}, 1, 6)
+	if got[0] != promoted || len(failover) != 0 {
+		t.Fatalf("want promoted primary kept, got %s failover=%v", got[0].name, failover)
 	}
 
 	// Scaling down removes the promoted node: fail back to the survivor.
-	got, failover = selectShardPrimary(&valkeyShard{nodes: []*valkeyNode{demoted, promoted}}, 3)
-	if got != demoted || !failover {
-		t.Fatalf("want failover to surviving replica, got %s failover=%v", got.name, failover)
+	got, failover = selectPrimaries([]*valkeyNode{demoted, promoted}, 1, 3)
+	if got[0] != demoted || !failover[demoted] {
+		t.Fatalf("want failover to surviving replica, got %s failover=%v", got[0].name, failover)
 	}
 
 	// New shard with only an empty primary.
 	fresh := &valkeyNode{name: "f", id: "f", index: 4, flags: []string{"master"}}
-	got, _ = selectShardPrimary(&valkeyShard{nodes: []*valkeyNode{fresh}}, 6)
-	if got != fresh {
-		t.Fatalf("want fresh primary, got %v", got)
+	if got, _ = selectPrimaries([]*valkeyNode{fresh}, 1, 6); got[0] != fresh {
+		t.Fatalf("want fresh primary, got %v", got[0])
 	}
+	if got, _ := selectPrimaries([]*valkeyNode{fresh}, 1, 3); got[0] != nil {
+		t.Fatalf("no node survives, want nil, got %s", got[0].name)
+	}
+}
 
-	if got, _ := selectShardPrimary(&valkeyShard{nodes: []*valkeyNode{fresh}}, 3); got != nil {
-		t.Fatalf("no node survives, want nil, got %s", got.name)
+// threeToFour is a 3-shard, 1-replica cluster with two new empty pods, about
+// to become 4 shards.
+func threeToFour() []*valkeyNode {
+	nodes := make([]*valkeyNode, 8)
+	for i := range nodes {
+		nodes[i] = &valkeyNode{name: fmt.Sprintf("n%d", i), id: fmt.Sprintf("n%d", i), index: i, flags: []string{"master"}}
+	}
+	for i := 0; i < 3; i++ {
+		nodes[i].slots = []slotRange{shardSlotRange(i, 3)}
+		nodes[i+3].flags = []string{"slave"}
+		nodes[i+3].primary = nodes[i].id
+	}
+	return nodes
+}
+
+func TestSelectPrimariesKeepsOwners(t *testing.T) {
+	nodes := threeToFour()
+	got, failover := selectPrimaries(nodes, 4, 8)
+	if len(failover) != 0 {
+		t.Fatalf("no failover expected, got %v", failover)
+	}
+	want := []string{"n0", "n1", "n6", "n2"}
+	for i, p := range got {
+		if p == nil || p.name != want[i] {
+			t.Fatalf("shard %d: want %s, got %v", i, want[i], p)
+		}
+	}
+}
+
+func TestAssignReplicasKeepsPairs(t *testing.T) {
+	nodes := threeToFour()
+	primaries, _ := selectPrimaries(nodes, 4, 8)
+	got := assignReplicas(nodes, primaries, 8, 1)
+	// n3, n4 and n5 keep replicating n0, n1 and n2; only the new n7 is
+	// pointed at the new shard's primary.
+	if len(got) != 1 || got[nodes[7]] != nodes[6] {
+		names := map[string]string{}
+		for n, p := range got {
+			names[n.name] = p.name
+		}
+		t.Fatalf("want only n7 -> n6, got %v", names)
+	}
+}
+
+func TestAssignReplicasRebalances(t *testing.T) {
+	// Two replicas of p0, none of p1: one of them moves.
+	p0 := &valkeyNode{name: "p0", id: "p0", index: 0, flags: []string{"master"}, slots: []slotRange{shardSlotRange(0, 2)}}
+	p1 := &valkeyNode{name: "p1", id: "p1", index: 1, flags: []string{"master"}, slots: []slotRange{shardSlotRange(1, 2)}}
+	r2 := &valkeyNode{name: "r2", id: "r2", index: 2, flags: []string{"slave"}, primary: "p0"}
+	r3 := &valkeyNode{name: "r3", id: "r3", index: 3, flags: []string{"slave"}, primary: "p0"}
+	got := assignReplicas([]*valkeyNode{p0, p1, r2, r3}, []*valkeyNode{p0, p1}, 4, 1)
+	if len(got) != 1 || got[r3] != p1 {
+		t.Fatalf("want r3 -> p1, got %v", got)
+	}
+}
+
+func TestCoversAllSlots(t *testing.T) {
+	a := &valkeyNode{slots: []slotRange{{0, 8191}}}
+	b := &valkeyNode{slots: []slotRange{{8192, clusterSlots - 1}}}
+	if !coversAllSlots([]*valkeyNode{a, b}) {
+		t.Fatal("a and b cover every slot")
+	}
+	if coversAllSlots([]*valkeyNode{a}) {
+		t.Fatal("a alone does not cover every slot")
 	}
 }
 

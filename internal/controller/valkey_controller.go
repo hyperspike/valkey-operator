@@ -54,6 +54,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -229,6 +230,11 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 	if shrinking {
 		if err = r.initCluster(ctx, valkey); err != nil {
+			// Still roll out unrelated changes (an image fix, say) while the
+			// drain waits, or a broken pod could block its own repair.
+			if uerr := r.reconcileStatefulSet(ctx, valkey, true); uerr != nil {
+				return ctrl.Result{}, uerr
+			}
 			return r.requeueIfNotReady(ctx, valkey, err)
 		}
 	}
@@ -647,105 +653,96 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 		}
 	}
 
-	podIPs := map[string]bool{}
-	for _, shard := range cluster.shards {
-		for _, node := range shard.nodes {
-			if node.ip != "" {
-				podIPs[node.ip] = true
-			}
-		}
-	}
-
-	// forget any old nodes from the cluster that are not connected
-	for _, shard := range cluster.shards {
-		for _, node := range shard.nodes {
-			if !node.connected {
-				continue
-			}
-			info, err := node.client.Do(ctx, node.client.B().ClusterNodes().Build()).ToString()
-			if err != nil {
-				logger.Error(err, "failed to fetch cluster nodes info", "node", node.name)
-				return err
-			}
-
-			for _, line := range strings.Split(info, "\n") {
-				line = strings.TrimPrefix(line, "txt:")
-				if line == "" {
-					continue
-				}
-				parts := strings.Split(line, " ")
-				if len(parts) < 4 {
-					logger.Error(fmt.Errorf("invalid cluster node info"), "incorrect parts length from cluster info",
-						"line", line)
-					continue
-				}
-				flags := strings.Split(parts[2], ",")
-				if slices.Contains(flags, "myself") || slices.Contains(flags, "master") {
-					continue
-				}
-				// Only forget peers Valkey has marked as failed. A peer that was
-				// just met is "handshake" + "disconnected" until the handshake
-				// completes; forgetting it undid every CLUSTER MEET.
-				if slices.Contains(flags, "handshake") ||
-					(!slices.Contains(flags, "fail") && !slices.Contains(flags, "noaddr")) {
-					continue
-				}
-				if podIPs[removePort(parts[1])] {
-					continue // a current pod restarting, not a removed one
-				}
-				peerId := parts[0]
-				if parts[7] == "disconnected" {
-					_ = node.client.Do(ctx, node.client.B().ClusterForget().NodeId(peerId).Build()).Error()
-				}
-			}
-		}
-	}
-
 	// Slot ownership is only changed with a complete view of the cluster.
 	// Acting on a partial one (a pod still starting) is how slots used to be
 	// reassigned to the wrong nodes and left unowned.
 	expectedNodeCount := int(valkey.Spec.Shards * (valkey.Spec.Replicas + 1))
 	allNodes := make([]*valkeyNode, 0, expectedNodeCount)
+	unreachableRemoved := make([]string, 0)
+	survivors := 0
 	for _, shard := range cluster.shards {
 		for _, node := range shard.nodes {
-			if !node.connected {
+			if node.index < expectedNodeCount {
+				survivors++
+			}
+			if node.connected {
+				allNodes = append(allNodes, node)
+				continue
+			}
+			if node.index < expectedNodeCount {
 				return notReadyf("node %s is not reachable yet", node.name)
 			}
-			allNodes = append(allNodes, node)
+			unreachableRemoved = append(unreachableRemoved, node.name)
 		}
 	}
-	if len(allNodes) < expectedNodeCount {
-		return notReadyf("expected %d nodes, found %d", expectedNodeCount, len(allNodes))
+	if survivors < expectedNodeCount {
+		return notReadyf("expected %d nodes, found %d", expectedNodeCount, survivors)
+	}
+	// A pod that is about to be removed may be left out while it is
+	// unreachable (crash-looping, say), but only when the reachable nodes own
+	// every slot between them: otherwise it may hold data that must move first.
+	if len(unreachableRemoved) > 0 && !coversAllSlots(allNodes) {
+		return notReadyf("nodes %v are unreachable and the others do not own every slot",
+			unreachableRemoved)
+	}
+
+	// Forget every node ID that no current pod has. Matching on IDs rather
+	// than addresses means a pod that restarted with a new IP is never
+	// forgotten. FORGET only applies to the node it is sent to, so it goes to
+	// every node, or the others gossip the removed one straight back.
+	liveIDs := map[string]bool{}
+	for _, node := range allNodes {
+		liveIDs[node.id] = true
+	}
+	stale := map[string]bool{}
+	for _, node := range allNodes {
+		for id := range node.knownIDs {
+			if !liveIDs[id] {
+				stale[id] = true
+			}
+		}
+	}
+	for id := range stale {
+		for _, node := range allNodes {
+			if !node.knownIDs[id] {
+				continue
+			}
+			if err := node.client.Do(ctx, node.client.B().ClusterForget().NodeId(id).Build()).Error(); err != nil {
+				logger.Info("cluster forget failed", "node", node.name, "forget", id, "error", err.Error())
+			}
+			delete(node.knownIDs, id)
+		}
+		logger.Info("forgot removed node", "id", id)
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Forget", "%s",
+			fmt.Sprintf("Node %s removed from %s/%s", id, valkey.Namespace, valkey.Name))
 	}
 	if err := clusterConverged(allNodes); err != nil {
 		return err
 	}
 
 	// Pick each shard's primary among the pods that survive the desired size.
-	primaries := make([]*valkeyNode, len(cluster.shards))
-	for i, shard := range cluster.shards {
-		primary, failover := selectShardPrimary(shard, expectedNodeCount)
+	primaries, failover := selectPrimaries(allNodes, int(valkey.Spec.Shards), expectedNodeCount)
+	for i, primary := range primaries {
 		if primary == nil {
-			return notReadyf("shard %d has no eligible node", shard.id)
+			return notReadyf("shard %d has no eligible node", i)
 		}
-		if failover {
+		if failover[primary] {
 			// Promote the replica instead of copying the data elsewhere.
 			if err := primary.client.Do(ctx, primary.client.B().ClusterFailover().Build()).Error(); err != nil {
-				return fmt.Errorf("failing over shard %d to %s: %w", shard.id, primary.name, err)
+				return fmt.Errorf("failing over shard %d to %s: %w", i, primary.name, err)
 			}
 			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Failover", "Failover", "%s",
-				fmt.Sprintf("Promoted %s to primary of shard %d", primary.name, shard.id))
+				fmt.Sprintf("Promoted %s to primary of shard %d", primary.name, i))
 			return notReadyf("waiting for failover to %s", primary.name)
 		}
 		if !primary.isPrimary() {
-			// A replica without a slot-owning primary in its shard (e.g. a
-			// brand new shard): detach it so it can own slots.
+			// A replica with no better candidate (e.g. a brand new shard):
+			// detach it so it can own slots.
 			if err := primary.client.Do(ctx, primary.client.B().ClusterReset().Build()).Error(); err != nil {
-				return fmt.Errorf("detaching %s to become primary of shard %d: %w", primary.name, shard.id, err)
+				return fmt.Errorf("detaching %s to become primary of shard %d: %w", primary.name, i, err)
 			}
 			return notReadyf("waiting for %s to rejoin as a primary", primary.name)
 		}
-		primaries[i] = primary
 	}
 
 	if err := migrationsInFlight(ctx, primaries); err != nil {
@@ -761,24 +758,24 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 		}
 	}
 
-	// Every other node in a shard replicates that shard's primary.
-	for i, shard := range cluster.shards {
-		master := primaries[i]
-		for _, node := range shard.nodes {
-			if node == master || node.primary == master.id {
-				continue
+	// Configure replicas, keeping existing primary/replica pairs where the
+	// shard has room.
+	for node, master := range assignReplicas(allNodes, primaries, expectedNodeCount, int(valkey.Spec.Replicas)) {
+		err = node.client.Do(ctx, node.client.B().ClusterReplicate().NodeId(master.id).Build()).Error()
+		if err != nil {
+			// A primary that was just drained may still be deleting the
+			// migrated keys; Valkey refuses until it is empty.
+			if msg := strings.ToLower(err.Error()); strings.Contains(msg, "empty") || strings.Contains(msg, "slots") {
+				return notReadyf("%s cannot replicate %s yet: %v", node.name, master.name, err)
 			}
-			err = node.client.Do(ctx, node.client.B().ClusterReplicate().NodeId(master.id).Build()).Error()
-			if err != nil {
-				logger.Error(err, "failed to cluster replicate")
-				return err
-			}
-			logger.Info("configured replica", "shard", shard.id, "node", node.name)
-			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Setting", "Configure", "%s",
-				fmt.Sprintf("Configured replica for shard %d on node %s for %s/%s", shard.id, node.name,
-					valkey.Namespace,
-					valkey.Name))
+			logger.Error(err, "failed to cluster replicate")
+			return err
 		}
+		logger.Info("configured replica", "primary", master.name, "node", node.name)
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Setting", "Configure", "%s",
+			fmt.Sprintf("Configured %s as a replica of %s for %s/%s", node.name, master.name,
+				valkey.Namespace,
+				valkey.Name))
 	}
 
 	// log cluster details after init
@@ -887,11 +884,15 @@ func (r *ValkeyReconciler) getClusterNodes(ctx context.Context, valkey *hyperv1.
 				logger.Error(fmt.Errorf("invalid cluster node info"), "invalid cluster node info", "line", line)
 				continue
 			}
-			node.knownIDs[parts[0]] = true
 			if ip := removePort(parts[1]); ip != "" {
 				node.knownIPs[ip] = true
 			}
 			flags := strings.Split(parts[2], ",")
+			// A handshake entry carries a random placeholder ID that is
+			// replaced once the MEET completes; it is not a cluster member.
+			if !slices.Contains(flags, "handshake") {
+				node.knownIDs[parts[0]] = true
+			}
 			if slices.Contains(flags, "myself") {
 				if !slices.Contains(flags, "master") {
 					node.primary = parts[3]
@@ -1952,43 +1953,9 @@ func (r *ValkeyReconciler) balanceNodes(ctx context.Context, valkey *hyperv1.Val
 		return notReadyf("%d of %d pods have an IP", len(pods), expectedPodsLen)
 	}
 
-	myid, err := vClient.Do(ctx, vClient.B().ClusterMyid().Build()).ToString()
-	if err != nil {
-		logger.Error(err, "failed to get myid")
-		return err
-	}
-	for ipId, id := range ids {
-		found := false
-		for ipPod := range pods {
-			if ipId == ipPod {
-				found = true
-				break
-			}
-		}
-		if !found {
-			if myid == id {
-				continue
-			}
-			if err := vClient.Do(ctx, vClient.B().ClusterForget().NodeId(id).Build()).Error(); err != nil {
-				logger.Error(err, "failed to forget node "+ipId+"/"+id)
-				return err
-			}
-			// FORGET only applies to the node it is sent to; tell every other
-			// node too, or they gossip the removed node straight back.
-			for ip := range pods {
-				if ip == ipId {
-					continue
-				}
-				pc, err := r.getClient(ctx, valkey, net.JoinHostPort(ip, strconv.Itoa(ValkeyPort)), true)
-				if err != nil {
-					continue
-				}
-				_ = pc.Do(ctx, pc.B().ClusterForget().NodeId(id).Build()).Error()
-				pc.Close()
-			}
-			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Update", "%s", fmt.Sprintf("Node %s removed from %s/%s", ipId, valkey.Namespace, valkey.Name))
-		}
-	}
+	// Removed nodes are forgotten by initCluster, which matches node IDs
+	// rather than addresses: a pod that restarted with a new IP still shows
+	// its old address here until gossip catches up, and must not be forgotten.
 	for ipPod, pod := range pods {
 		found := false
 		for ipId := range ids {
@@ -2462,7 +2429,14 @@ func getSELinuxOptions(valkey *hyperv1.Valkey) *corev1.SELinuxOptions {
 	return &corev1.SELinuxOptions{}
 }
 
-func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv1.Valkey) error { // nolint:gocyclo
+func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv1.Valkey) error {
+	return r.reconcileStatefulSet(ctx, valkey, false)
+}
+
+// reconcileStatefulSet creates or updates the StatefulSet. With holdReplicas,
+// every change except a shrink of the replica count is applied: used while the
+// slots of the pods to be removed have not been drained yet.
+func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyperv1.Valkey, holdReplicas bool) error { // nolint:gocyclo
 	logger := log.FromContext(ctx)
 
 	logger.Info("upserting statefulset")
@@ -2846,9 +2820,14 @@ func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv
 		updateReasons = append(updateReasons, "command")
 	}
 
-	if *existingSts.Spec.Replicas != (valkey.Spec.Shards * (valkey.Spec.Replicas + 1)) {
-		replicas := valkey.Spec.Shards * (valkey.Spec.Replicas + 1)
-		sts.Spec.Replicas = &replicas
+	desiredReplicas := valkey.Spec.Shards * (valkey.Spec.Replicas + 1)
+	switch {
+	case holdReplicas && *existingSts.Spec.Replicas > desiredReplicas:
+		// Keep the pods until their slots have moved; apply everything else.
+		held := *existingSts.Spec.Replicas
+		sts.Spec.Replicas = &held
+	case *existingSts.Spec.Replicas != desiredReplicas:
+		sts.Spec.Replicas = &desiredReplicas
 		updateReasons = append(updateReasons, "replicas")
 	}
 	if (valkey.Spec.Prometheus || valkey.Spec.ServiceMonitor) && len(existingSts.Spec.Template.Spec.Containers) == 1 {
@@ -2946,6 +2925,9 @@ func (r *ValkeyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&hyperv1.Valkey{}).
 		Owns(&appsv1.StatefulSet{}).
+		// A reshard can keep one reconcile busy for a while; don't let it
+		// stall every other Valkey in the cluster.
+		WithOptions(controller.Options{MaxConcurrentReconciles: 4}).
 		Complete(r)
 }
 
