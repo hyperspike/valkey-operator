@@ -872,12 +872,6 @@ spec:
                 description: Turn on an init container to set permissions on the persistent
                   volume
                 type: boolean
-            required:
-            - anonymousAuth
-            - clusterDomain
-            - prometheus
-            - serviceMonitor
-            - volumePermissions
             type: object
           status:
             description: ValkeyStatus defines the observed state of Valkey

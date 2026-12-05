@@ -27,6 +27,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -173,6 +174,66 @@ var _ = Describe("Valkey Controller", func() {
 			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
 			Expect(sts.Spec.Template.Labels).To(HaveKeyWithValue("team", "b"))
 			Expect(sts.Spec.Template.Spec.Containers[0].Image).To(Equal("valkey:test-2"))
+		})
+
+		createValkey := func(name string, spec hyperspikeiov1.ValkeySpec) types.NamespacedName {
+			nn := types.NamespacedName{Name: name, Namespace: "default"}
+			Expect(k8sClient.Create(ctx, &hyperspikeiov1.Valkey{
+				ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace},
+				Spec:       spec,
+			})).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &hyperspikeiov1.Valkey{
+					ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace},
+				}))).To(Succeed())
+			})
+			return nn
+		}
+
+		It("applies container resource changes", func() {
+			nn := createValkey("vk-resources", hyperspikeiov1.ValkeySpec{
+				Resources: &corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")},
+				},
+			})
+			r := newReconciler()
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			Expect(r.validateValkeySpec(valkey)).To(Succeed())
+			Expect(r.upsertStatefulSet(ctx, valkey)).To(Succeed())
+
+			valkey.Spec.Resources.Limits[corev1.ResourceCPU] = resource.MustParse("400m")
+			Expect(r.upsertStatefulSet(ctx, valkey)).To(Succeed())
+
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			cpu := sts.Spec.Template.Spec.Containers[0].Resources.Limits[corev1.ResourceCPU]
+			Expect(cpu.String()).To(Equal("400m"))
+		})
+
+		It("keeps reconciling when spec.storage no longer matches the claim template", func() {
+			nn := createValkey("vk-storage-change", hyperspikeiov1.ValkeySpec{})
+			r := newReconciler()
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			Expect(r.validateValkeySpec(valkey)).To(Succeed())
+			Expect(r.upsertStatefulSet(ctx, valkey)).To(Succeed())
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			original := sts.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[corev1.ResourceStorage]
+
+			valkey.Spec.Storage = &corev1.PersistentVolumeClaim{Spec: corev1.PersistentVolumeClaimSpec{
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("42Gi")},
+				},
+			}}
+			valkey.Spec.Image = "valkey:test-2"
+			Expect(r.upsertStatefulSet(ctx, valkey)).To(Succeed())
+
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			Expect(sts.Spec.Template.Spec.Containers[0].Image).To(Equal("valkey:test-2"), "other changes still roll out")
+			got := sts.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[corev1.ResourceStorage]
+			Expect(got.Cmp(original)).To(BeZero(), "claim templates are immutable")
 		})
 
 		It("keeps updating a legacy StatefulSet whose selector holds CR labels", func() {

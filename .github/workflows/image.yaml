@@ -82,12 +82,13 @@ jobs:
         make V=1 GOOS=${platform%/*} GOARCH=${platform#*/}
     - name: Build and push Docker image
       id: docker_build_controller
-      uses: docker/build-push-action@v6
+      uses: docker/build-push-action@ca877d9245402d1537745e0e356eab47c3520991
       with:
         file: Dockerfile.controller
         context: .
         platforms: ${{ matrix.platform }}
         labels: ${{ steps.meta_controller.outputs.labels }}
+        annotations: ${{ steps.meta_controller.outputs.annotations }}
         outputs: type=image,"name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}",push-by-digest=true,name-canonical=true,push=true
     - name: Build and push Sidecar image
       uses: docker/build-push-action@ca877d9245402d1537745e0e356eab47c3520991
@@ -97,6 +98,7 @@ jobs:
         context: .
         platforms: ${{ matrix.platform }}
         labels: ${{ steps.meta_sidecar.outputs.labels }}
+        annotations: ${{ steps.meta_sidecar.outputs.annotations }}
         outputs: type=image,"name=${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey-sidecar",push-by-digest=true,name-canonical=true,push=true
     - name: Build and push Valkey image
       uses: docker/build-push-action@ca877d9245402d1537745e0e356eab47c3520991
@@ -106,6 +108,7 @@ jobs:
         context: .
         platforms: ${{ matrix.platform }}
         labels: ${{ steps.meta_valkey.outputs.labels }}
+        annotations: ${{ steps.meta_valkey.outputs.annotations }}
         outputs: type=image,"name=${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey",push-by-digest=true,name-canonical=true,push=true
 
     - name: Set up Cosign
@@ -189,7 +192,9 @@ jobs:
 
       - name: Docker meta
         id: meta_controller
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@369eb591f429131d6889c46b94e711f089e6ca96
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: ${{ env.RELEASE_VERSION }}
@@ -197,11 +202,15 @@ jobs:
         working-directory: ${{ runner.temp }}/digests
         run: |
           cd controller
+          mapfile -t annotations < <(jq -r '.annotations[] | "--annotation=" + .' <<< "$DOCKER_METADATA_OUTPUT_JSON")
           docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            "${annotations[@]}" \
             $(printf '${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@sha256:%s ' *)
       - name: Docker meta
         id: meta_sidecar
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@369eb591f429131d6889c46b94e711f089e6ca96
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
         with:
           images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey-sidecar
           tags: ${{ env.RELEASE_VERSION }}
@@ -209,11 +218,15 @@ jobs:
         working-directory: ${{ runner.temp }}/digests
         run: |
           cd sidecar
+          mapfile -t annotations < <(jq -r '.annotations[] | "--annotation=" + .' <<< "$DOCKER_METADATA_OUTPUT_JSON")
           docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            "${annotations[@]}" \
             $(printf '${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey-sidecar@sha256:%s ' *)
       - name: Docker meta
         id: meta_valkey
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@369eb591f429131d6889c46b94e711f089e6ca96
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
         with:
           images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey
           tags: ${{ env.VALKEY_VERSION }}
@@ -221,7 +234,9 @@ jobs:
         working-directory: ${{ runner.temp }}/digests
         run: |
           cd valkey
+          mapfile -t annotations < <(jq -r '.annotations[] | "--annotation=" + .' <<< "$DOCKER_METADATA_OUTPUT_JSON")
           docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            "${annotations[@]}" \
             $(printf '${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey@sha256:%s ' *)
 
       - name: Inspect image
@@ -229,6 +244,20 @@ jobs:
           docker buildx imagetools inspect ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta_controller.outputs.version }}
           docker buildx imagetools inspect ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey-sidecar:${{ steps.meta_sidecar.outputs.version }}
           docker buildx imagetools inspect ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey:${{ steps.meta_valkey.outputs.version }}
+
+      - name: Check OCI labels
+        run: |
+          for image in \
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.RELEASE_VERSION }} \
+            ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey-sidecar:${{ env.RELEASE_VERSION }} \
+            ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey:${{ env.VALKEY_VERSION }}; do
+            missing=$(docker buildx imagetools inspect "$image" --format '{{json .Image}}' |
+              jq -r 'to_entries[] | select((.value.config.Labels // {})["org.opencontainers.image.source"] == null) | .key')
+            if [ -n "$missing" ]; then
+              echo "::error::$image is missing OCI labels for: $missing"
+              exit 1
+            fi
+          done
 
       - name: Run Trivy vulnerability scanner
         uses: aquasecurity/trivy-action@master

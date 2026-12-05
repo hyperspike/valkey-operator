@@ -49,7 +49,8 @@ type ValkeySpec struct {
 
 	// Turn on an init container to set permissions on the persistent volume
 	// +kubebuilder:default:=false
-	VolumePermissions bool `json:"volumePermissions"`
+	// +optional
+	VolumePermissions bool `json:"volumePermissions,omitempty"`
 
 	// TLS Support
 	// +kubebuilder:default:=false
@@ -66,7 +67,8 @@ type ValkeySpec struct {
 
 	// Enable prometheus
 	// +kubebuilder:default:=false
-	Prometheus bool `json:"prometheus"`
+	// +optional
+	Prometheus bool `json:"prometheus,omitempty"`
 	// Extra prometheus labels for operator targeting
 	// +optional
 	PrometheusLabels map[string]string `json:"prometheusLabels,omitempty"`
@@ -74,11 +76,13 @@ type ValkeySpec struct {
 	// ServiceMonitor Enabled. The service monitor is a custom resource which tells
 	// other Prometheus components how to scrape metrics from the valkey cluster
 	// +kubebuilder:default:=false
-	ServiceMonitor bool `json:"serviceMonitor"`
+	// +optional
+	ServiceMonitor bool `json:"serviceMonitor,omitempty"`
 
 	// Cluster Domain - used for DNS
 	// +kubebuilder:default:=cluster.local
-	ClusterDomain string `json:"clusterDomain"`
+	// +optional
+	ClusterDomain string `json:"clusterDomain,omitempty"`
 
 	// Persistent volume claim. The kind and metadata can be omitted, but the spec
 	// is necessary.
@@ -101,7 +105,8 @@ type ValkeySpec struct {
 	// use an existing secret.
 	//
 	// +kubebuilder:default:=false
-	AnonymousAuth bool `json:"anonymousAuth"`
+	// +optional
+	AnonymousAuth bool `json:"anonymousAuth,omitempty"`
 
 	// Service Password is a SecretKeySelector that points to a data key in a Secret. Look for
 	// SecretKeySelector in [Kubernetes Pod Documentation] for details
