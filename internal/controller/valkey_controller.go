@@ -313,6 +313,24 @@ func (r *ValkeyReconciler) validateValkeySpec(valkey *hyperv1.Valkey) error {
 	return nil
 }
 
+// selectorLabels are the stable labels used to select a cluster's pods. They
+// never include the CR's own labels: selectors on StatefulSets and Deployments
+// are immutable, so a label added to the CR would otherwise block every update.
+func selectorLabels(valkey *hyperv1.Valkey) map[string]string {
+	return map[string]string{
+		"app.kubernetes.io/name":      Valkey,
+		"app.kubernetes.io/instance":  valkey.Name,
+		"app.kubernetes.io/component": Valkey,
+	}
+}
+
+// componentSelector is selectorLabels with a different component.
+func componentSelector(valkey *hyperv1.Valkey, component string) map[string]string {
+	l := selectorLabels(valkey)
+	l["app.kubernetes.io/component"] = component
+	return l
+}
+
 func labels(valkey *hyperv1.Valkey) map[string]string {
 	l := maps.Clone(valkey.Labels)
 	if l == nil {
@@ -447,7 +465,7 @@ func (r *ValkeyReconciler) upsertService(ctx context.Context, valkey *hyperv1.Va
 					NodePort:   0,
 				},
 			},
-			Selector: labels(valkey),
+			Selector: selectorLabels(valkey),
 		},
 	}
 	if err := controllerutil.SetControllerReference(valkey, svc, r.Scheme); err != nil {
@@ -784,7 +802,7 @@ func (r *ValkeyReconciler) getClusterNodes(ctx context.Context, valkey *hyperv1.
 
 	podList := &corev1.PodList{}
 	if err := r.List(ctx, podList, client.InNamespace(valkey.Namespace),
-		client.MatchingLabels(labels(valkey))); err != nil {
+		client.MatchingLabels(selectorLabels(valkey))); err != nil {
 		logger.Error(err, "failed to list nodes")
 		return nil, func() {}, err
 	}
@@ -1035,8 +1053,8 @@ func (r *ValkeyReconciler) upsertExternalAccessLBSvc(ctx context.Context, valkey
 	logger.Info("upserting external access (NodePort/LoadBalancer)")
 
 	for i := 0; i < int(valkey.Spec.Shards); i++ {
-		selectorLabels := labels(valkey)
-		selectorLabels["apps.kubernetes.io/pod-index"] = fmt.Sprintf("%d", i)
+		podSelector := selectorLabels(valkey)
+		podSelector["apps.kubernetes.io/pod-index"] = fmt.Sprintf("%d", i)
 		svcLabels := labels(valkey)
 		svcLabels["app.kubernetes.io/component"] = "valkey-external"
 		svc := &corev1.Service{
@@ -1061,7 +1079,7 @@ func (r *ValkeyReconciler) upsertExternalAccessLBSvc(ctx context.Context, valkey
 						Protocol:   corev1.ProtocolTCP,
 					},
 				},
-				Selector: selectorLabels,
+				Selector: podSelector,
 			},
 		}
 		if valkey.Spec.ExternalAccess.LoadBalancer != nil && len(valkey.Spec.ExternalAccess.LoadBalancer.Annotations) > 0 {
@@ -1112,7 +1130,7 @@ func (r *ValkeyReconciler) upsertExternalAccessProxySvc(ctx context.Context, val
 					Protocol:   corev1.ProtocolTCP,
 				},
 			},
-			Selector: proxyLabels,
+			Selector: componentSelector(valkey, ValkeyProxy),
 		},
 	}
 	if valkey.Spec.ExternalAccess.Proxy != nil && valkey.Spec.ExternalAccess.Proxy.Annotations != nil && len(valkey.Spec.ExternalAccess.Proxy.Annotations) > 0 {
@@ -1368,7 +1386,7 @@ func (r *ValkeyReconciler) upsertExternalAccessProxyDeployment(ctx context.Conte
 		Spec: appsv1.DeploymentSpec{
 			Replicas: &replicas,
 			Selector: &metav1.LabelSelector{
-				MatchLabels: proxyLabels,
+				MatchLabels: componentSelector(valkey, ValkeyProxy),
 			},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
@@ -1496,7 +1514,7 @@ func (r *ValkeyReconciler) upsertServiceHeadless(ctx context.Context, valkey *hy
 					TargetPort: intstr.FromString(valkeyBusPortName),
 				},
 			},
-			Selector: labels(valkey),
+			Selector: selectorLabels(valkey),
 		},
 	}
 	if err := controllerutil.SetControllerReference(valkey, svc, r.Scheme); err != nil {
@@ -1545,7 +1563,7 @@ func (r *ValkeyReconciler) upsertMetricsService(ctx context.Context, valkey *hyp
 					Protocol:   corev1.ProtocolTCP,
 				},
 			},
-			Selector: labels(valkey),
+			Selector: selectorLabels(valkey),
 		},
 	}
 	if err := controllerutil.SetControllerReference(valkey, svc, r.Scheme); err != nil {
@@ -1573,8 +1591,7 @@ func (r *ValkeyReconciler) upsertServiceMonitor(ctx context.Context, valkey *hyp
 
 	logger.Info("upserting prometheus service monitor")
 
-	labelSelector := labels(valkey)
-	labelSelector["app.kubernetes.io/component"] = Metrics
+	labelSelector := componentSelector(valkey, Metrics)
 	l := labels(valkey)
 	l["app.kubernetes.io/component"] = Metrics
 	for k, v := range valkey.Spec.PrometheusLabels {
@@ -2008,7 +2025,7 @@ func (r *ValkeyReconciler) getPodIPs(ctx context.Context, valkey *hyperv1.Valkey
 	logger := log.FromContext(ctx)
 
 	pods := &corev1.PodList{}
-	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(labels(valkey))); err != nil {
+	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(selectorLabels(valkey))); err != nil {
 		logger.Error(err, "failed to list pods")
 		return nil, err
 	}
@@ -2163,7 +2180,7 @@ func (r *ValkeyReconciler) upsertPodDisruptionBudget(ctx context.Context, valkey
 		Spec: policyv1.PodDisruptionBudgetSpec{
 			MaxUnavailable: func(i intstr.IntOrString) *intstr.IntOrString { return &i }(intstr.FromInt32(1)),
 			Selector: &metav1.LabelSelector{
-				MatchLabels: labels(valkey),
+				MatchLabels: selectorLabels(valkey),
 			},
 		},
 	}
@@ -2468,7 +2485,7 @@ func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv
 		Spec: appsv1.StatefulSetSpec{
 			Replicas: func(i int32) *int32 { return &i }(valkey.Spec.Shards * (valkey.Spec.Replicas + 1)),
 			Selector: &metav1.LabelSelector{
-				MatchLabels: labels(valkey),
+				MatchLabels: selectorLabels(valkey),
 			},
 			ServiceName:         valkey.Name + "-headless",
 			PodManagementPolicy: appsv1.ParallelPodManagement,
@@ -2500,7 +2517,7 @@ func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv
 									Weight: 1,
 									PodAffinityTerm: corev1.PodAffinityTerm{
 										LabelSelector: &metav1.LabelSelector{
-											MatchLabels: labels(valkey),
+											MatchLabels: selectorLabels(valkey),
 										},
 										TopologyKey: "kubernetes.io/hostname",
 									},
@@ -2811,8 +2828,15 @@ func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv
 	// every scale changed the pod template and restarted every pod.
 	preserveNodesEnv(existingSts.Spec.Template.Spec.Containers[0].Env, sts.Spec.Template.Spec.Containers[0].Env)
 
-	// Volume claim templates are immutable; keep the live ones.
+	// The selector and volume claim templates are immutable. Older operator
+	// versions put the CR's labels in both, so carry over whatever the live
+	// object has and keep the pod template matching its selector; otherwise a
+	// label change on the CR made every StatefulSet update invalid.
+	sts.Spec.Selector = existingSts.Spec.Selector
 	sts.Spec.VolumeClaimTemplates = existingSts.Spec.VolumeClaimTemplates
+	if existingSts.Spec.Selector != nil {
+		sts.Spec.Template.Labels = mergeLabels(sts.Spec.Template.Labels, existingSts.Spec.Selector.MatchLabels)
+	}
 
 	updateReasons := make([]string, 0)
 	if !cmp.Equal(existingSts.Spec.Template.Spec.Containers[0].Env, sts.Spec.Template.Spec.Containers[0].Env) {

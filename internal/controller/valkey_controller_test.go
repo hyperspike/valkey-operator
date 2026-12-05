@@ -132,5 +132,81 @@ var _ = Describe("Valkey Controller", func() {
 				Spec: corev1.PersistentVolumeClaimSpec{},
 			}),
 		)
+
+		// relabelAndUpsert changes the CR's labels and upserts again, which must
+		// succeed: selectors and claim templates are immutable.
+		relabelAndUpsert := func(r *ValkeyReconciler, nn types.NamespacedName, newLabels map[string]string) {
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			valkey.Labels = newLabels
+			Expect(k8sClient.Update(ctx, valkey)).To(Succeed())
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			Expect(r.validateValkeySpec(valkey)).To(Succeed())
+			Expect(r.upsertStatefulSet(ctx, valkey)).To(Succeed())
+			// Force an actual StatefulSet update (image change) on top of the relabel.
+			valkey.Spec.Image = "valkey:test-2"
+			Expect(r.upsertStatefulSet(ctx, valkey)).To(Succeed())
+		}
+
+		It("tolerates CR label changes", func() {
+			nn := types.NamespacedName{Name: "vk-relabel", Namespace: "default"}
+			Expect(k8sClient.Create(ctx, &hyperspikeiov1.Valkey{
+				ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace, Labels: map[string]string{"team": "a"}},
+			})).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &hyperspikeiov1.Valkey{
+					ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace},
+				}))).To(Succeed())
+			})
+			r := newReconciler()
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			Expect(r.validateValkeySpec(valkey)).To(Succeed())
+			Expect(r.upsertStatefulSet(ctx, valkey)).To(Succeed())
+
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			Expect(sts.Spec.Selector.MatchLabels).To(Equal(selectorLabels(valkey)))
+			Expect(sts.Spec.Template.Labels).To(HaveKeyWithValue("team", "a"))
+
+			relabelAndUpsert(r, nn, map[string]string{"team": "b", "tier": "cache"})
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			Expect(sts.Spec.Template.Labels).To(HaveKeyWithValue("team", "b"))
+			Expect(sts.Spec.Template.Spec.Containers[0].Image).To(Equal("valkey:test-2"))
+		})
+
+		It("keeps updating a legacy StatefulSet whose selector holds CR labels", func() {
+			nn := types.NamespacedName{Name: "vk-legacy", Namespace: "default"}
+			Expect(k8sClient.Create(ctx, &hyperspikeiov1.Valkey{
+				ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace, Labels: map[string]string{"team": "a"}},
+			})).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &hyperspikeiov1.Valkey{
+					ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace},
+				}))).To(Succeed())
+			})
+			r := newReconciler()
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			Expect(r.validateValkeySpec(valkey)).To(Succeed())
+			Expect(r.upsertStatefulSet(ctx, valkey)).To(Succeed())
+
+			// Recreate it the way older operator versions did: CR labels in the selector.
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, sts)).To(Succeed())
+			legacy := sts.DeepCopy()
+			legacy.ResourceVersion = ""
+			legacy.UID = ""
+			legacy.Spec.Selector.MatchLabels = labels(valkey)
+			legacy.Spec.Template.Labels = labels(valkey)
+			Eventually(func() error { return k8sClient.Create(ctx, legacy) }).Should(Succeed())
+
+			relabelAndUpsert(r, nn, map[string]string{"team": "b"})
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			Expect(sts.Spec.Selector.MatchLabels).To(HaveKeyWithValue("team", "a"), "selector is immutable")
+			Expect(sts.Spec.Template.Labels).To(HaveKeyWithValue("team", "a"), "template must keep matching the selector")
+			Expect(sts.Spec.Template.Spec.Containers[0].Image).To(Equal("valkey:test-2"))
+		})
 	})
 })
