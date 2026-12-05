@@ -150,14 +150,16 @@ type ValkeySpec struct {
 type ExternalAccess struct {
 	// Enable external access
 	// +kubebuilder:default:=false
-	Enabled bool `json:"enabled"`
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
 
 	// External access type
 	// LoadBalancer or Proxy, the LoadBalancer type will create a LoadBalancer service for each Valkey Shard (master node)
 	// The Proxy type will create a single LoadBalancer service and use an envoy proxy to route traffic to the Valkey Shards
 	// +kubebuilder:default:=Proxy
 	// +kubebuilder:validation:Enum=LoadBalancer;Proxy
-	Type string `json:"type"`
+	// +optional
+	Type string `json:"type,omitempty"`
 
 	// Proxy Settings
 	// +optional
@@ -202,7 +204,8 @@ type ProxySettings struct {
 
 	// Replicas for the proxy
 	// +kubebuilder:default:=1
-	Replicas *int32 `json:"replicas"`
+	// +optional
+	Replicas *int32 `json:"replicas,omitempty"`
 
 	// External Hostname for the proxy
 	// +optional

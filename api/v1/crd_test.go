@@ -39,10 +39,32 @@ func TestDefaultedSpecFieldsAreOptional(t *testing.T) {
 	}
 	for _, version := range crd.Spec.Versions {
 		spec := version.Schema.OpenAPIV3Schema.Properties["spec"]
-		for _, field := range spec.Required {
-			if spec.Properties[field].Default != nil {
-				t.Errorf("%s: spec.%s has a default but is required", version.Name, field)
-			}
+		checkDefaultedFieldsOptional(t, version.Name, "spec", &spec)
+	}
+}
+
+// checkDefaultedFieldsOptional walks the whole schema, so a defaulted field
+// nested in an object, array or map is caught too.
+func checkDefaultedFieldsOptional(t *testing.T, version, path string, schema *apiextensionsv1.JSONSchemaProps) {
+	t.Helper()
+	if schema == nil {
+		return
+	}
+	for _, field := range schema.Required {
+		if schema.Properties[field].Default != nil {
+			t.Errorf("%s: %s.%s has a default but is required", version, path, field)
 		}
+	}
+	for name, prop := range schema.Properties {
+		checkDefaultedFieldsOptional(t, version, path+"."+name, &prop)
+	}
+	if schema.Items != nil {
+		checkDefaultedFieldsOptional(t, version, path+"[]", schema.Items.Schema)
+		for i := range schema.Items.JSONSchemas {
+			checkDefaultedFieldsOptional(t, version, path+"[]", &schema.Items.JSONSchemas[i])
+		}
+	}
+	if schema.AdditionalProperties != nil {
+		checkDefaultedFieldsOptional(t, version, path+"{}", schema.AdditionalProperties.Schema)
 	}
 }

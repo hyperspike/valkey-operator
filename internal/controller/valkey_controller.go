@@ -47,6 +47,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -1232,10 +1233,13 @@ func (r *ValkeyReconciler) upsertProxyCertificate(ctx context.Context, valkey *h
 // applyCertificate creates the certificate or updates the fields the operator
 // owns on the live object. Updating the live object keeps its resourceVersion,
 // which cert-manager >= 1.20 requires on every update.
+//
+// The operator owns the certificate's labels outright, so a label removed from
+// the Valkey is removed here too instead of lingering.
 func (r *ValkeyReconciler) applyCertificate(ctx context.Context, valkey *hyperv1.Valkey, desired *certv1.Certificate) (controllerutil.OperationResult, error) {
 	cert := &certv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: desired.Name, Namespace: desired.Namespace}}
 	return controllerutil.CreateOrUpdate(ctx, r.Client, cert, func() error {
-		cert.Labels = mergeLabels(cert.Labels, desired.Labels)
+		cert.Labels = maps.Clone(desired.Labels)
 		cert.Spec.CommonName = desired.Spec.CommonName
 		cert.Spec.SecretName = desired.Spec.SecretName
 		cert.Spec.IssuerRef = desired.Spec.IssuerRef
@@ -2877,8 +2881,12 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 			len(existingSts.Spec.VolumeClaimTemplates))
 		logger.Error(err, "unable to update storage in statefulset")
 		return err
+	} else if defaultStorageClass, err := r.defaultStorageClass(ctx); err != nil {
+		// Without the default class a claim template that leaves it unset
+		// can't be compared reliably; skip the check rather than report a
+		// mismatch that isn't there.
+		logger.Error(err, "failed to look up the default storage class; skipping the storage spec check")
 	} else {
-		defaultStorageClass := r.defaultStorageClass(ctx)
 		currentPVCSpec := existingSts.Spec.VolumeClaimTemplates[0].Spec
 		definedPVCSpec := generatePVC(valkey).Spec
 		if definedPVCSpec.VolumeMode == nil {
@@ -2892,17 +2900,12 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		if currentPVCSpec.StorageClassName == nil {
 			currentPVCSpec.StorageClassName = &defaultStorageClass
 		}
-		if !cmp.Equal(currentPVCSpec, definedPVCSpec) {
-			// Volume claim templates are immutable. Keep the existing ones
-			// (copied onto sts above) and carry on, so the rest of the spec
-			// and cluster initialization still go through; report the
-			// difference instead of failing the whole reconcile.
-			diff := cmp.Diff(currentPVCSpec, definedPVCSpec)
-			logger.Info("storage spec differs from the statefulset's volume claim template, which cannot be changed; keeping the existing storage",
-				"diff", diff)
-			r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "StorageSpecChanged", "Reconcile", "%s",
-				fmt.Sprintf("spec.storage differs from StatefulSet %s/%s; volume claim templates are immutable, so the existing storage is kept (see operator logs for the diff)",
-					valkey.Namespace, valkey.Name))
+		// Volume claim templates are immutable. On a mismatch keep the
+		// existing ones (copied onto sts above) and carry on, so the rest of
+		// the spec and cluster initialization still go through; report the
+		// difference in a status condition instead of failing the reconcile.
+		if err := r.setStorageCondition(ctx, valkey, currentPVCSpec, definedPVCSpec); err != nil {
+			return err
 		}
 	}
 	exporterImage := r.GlobalConfig.SidecarImage
@@ -2937,21 +2940,59 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	return nil
 }
 
-// defaultStorageClass returns the default storage class for the cluster
-func (r *ValkeyReconciler) defaultStorageClass(ctx context.Context) string {
-	logger := log.FromContext(ctx)
-
+// defaultStorageClass returns the default storage class for the cluster, or
+// "" when there is none.
+func (r *ValkeyReconciler) defaultStorageClass(ctx context.Context) (string, error) {
 	storageClassList := &storagev1.StorageClassList{}
 	if err := r.List(ctx, storageClassList); err != nil {
-		logger.Error(err, "failed to list storage classes")
-		return ""
+		return "", fmt.Errorf("listing storage classes: %w", err)
 	}
 	for _, sc := range storageClassList.Items {
 		if sc.Annotations["storageclass.kubernetes.io/is-default-class"] == "true" {
-			return sc.Name
+			return sc.Name, nil
 		}
 	}
-	return ""
+	return "", nil
+}
+
+// ConditionStorageSynced reports whether spec.storage matches the
+// StatefulSet's volume claim template.
+const ConditionStorageSynced = "StorageSynced"
+
+// setStorageCondition records whether spec.storage matches the StatefulSet's
+// (immutable) volume claim template. The event and log line are emitted only
+// when the condition changes, not on every reconcile.
+func (r *ValkeyReconciler) setStorageCondition(ctx context.Context, valkey *hyperv1.Valkey, current, defined corev1.PersistentVolumeClaimSpec) error {
+	logger := log.FromContext(ctx)
+
+	cond := metav1.Condition{
+		Type:               ConditionStorageSynced,
+		Status:             metav1.ConditionTrue,
+		Reason:             "Matches",
+		Message:            "spec.storage matches the StatefulSet's volume claim template",
+		ObservedGeneration: valkey.Generation,
+	}
+	inSync := cmp.Equal(current, defined)
+	if !inSync {
+		cond.Status = metav1.ConditionFalse
+		cond.Reason = "VolumeClaimTemplateImmutable"
+		cond.Message = "spec.storage differs from the StatefulSet's volume claim template, which cannot be changed; the existing storage is kept"
+	}
+	if !meta.SetStatusCondition(&valkey.Status.Conditions, cond) {
+		return nil
+	}
+	if !inSync {
+		logger.Info("storage spec differs from the statefulset's volume claim template, which cannot be changed; keeping the existing storage",
+			"diff", cmp.Diff(current, defined))
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "StorageSpecChanged", "Reconcile", "%s",
+			fmt.Sprintf("spec.storage differs from StatefulSet %s/%s; volume claim templates are immutable, so the existing storage is kept (see operator logs for the diff)",
+				valkey.Namespace, valkey.Name))
+	}
+	if err := r.Client.Status().Update(ctx, valkey); err != nil {
+		logger.Error(err, "Valkey status update failed.")
+		return err
+	}
+	return nil
 }
 
 // SetupWithManager sets up the controller with the Manager.

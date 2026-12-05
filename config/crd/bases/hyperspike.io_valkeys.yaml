@@ -211,8 +211,6 @@ spec:
                               More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                             type: object
                         type: object
-                    required:
-                    - replicas
                     type: object
                   type:
                     default: Proxy
@@ -224,9 +222,6 @@ spec:
                     - LoadBalancer
                     - Proxy
                     type: string
-                required:
-                - enabled
-                - type
                 type: object
               image:
                 description: Image to use

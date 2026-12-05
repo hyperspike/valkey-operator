@@ -56,17 +56,20 @@ jobs:
       id: meta_controller
       uses: docker/metadata-action@369eb591f429131d6889c46b94e711f089e6ca96
       with:
-        images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.RELEASE_VERSION }}
+        images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+        tags: ${{ env.RELEASE_VERSION }}
     - name: Extract metadata (Sidecar tags, labels) for Docker
       id: meta_sidecar
       uses: docker/metadata-action@369eb591f429131d6889c46b94e711f089e6ca96
       with:
-        images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey-sidecar:${{ env.RELEASE_VERSION }}
+        images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey-sidecar
+        tags: ${{ env.RELEASE_VERSION }}
     - name: Extract metadata (Valkey tags, labels) for Docker
       id: meta_valkey
       uses: docker/metadata-action@369eb591f429131d6889c46b94e711f089e6ca96
       with:
-        images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey:${{ env.VALKEY_VERSION }}
+        images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey
+        tags: ${{ env.VALKEY_VERSION }}
 
     - name: Setup Go
       uses: actions/setup-go@v6
@@ -247,17 +250,28 @@ jobs:
 
       - name: Check OCI labels
         run: |
-          for image in \
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.RELEASE_VERSION }} \
-            ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey-sidecar:${{ env.RELEASE_VERSION }} \
-            ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey:${{ env.VALKEY_VERSION }}; do
-            missing=$(docker buildx imagetools inspect "$image" --format '{{json .Image}}' |
-              jq -r 'to_entries[] | select((.value.config.Labels // {})["org.opencontainers.image.source"] == null) | .key')
-            if [ -n "$missing" ]; then
-              echo "::error::$image is missing OCI labels for: $missing"
+          set -euo pipefail
+          check() {
+            local image=$1 version=$2 config bad
+            # Fails the step if the image can't be inspected, rather than
+            # checking nothing.
+            config=$(docker buildx imagetools inspect "$image" --format '{{json .Image}}')
+            if ! jq -e 'type == "object" and length > 0 and all(.[]; type == "object")' <<< "$config" > /dev/null; then
+              echo "::error::$image: expected a multi-platform image, got: $config"
               exit 1
             fi
-          done
+            bad=$(jq -r --arg v "$version" 'to_entries[]
+              | (.value.config.Labels // {}) as $l
+              | select($l["org.opencontainers.image.source"] == null or $l["org.opencontainers.image.version"] != $v)
+              | .key' <<< "$config")
+            if [ -n "$bad" ]; then
+              echo "::error::$image has missing or mismatched OCI labels (want version $version) for: $bad"
+              exit 1
+            fi
+          }
+          check ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.RELEASE_VERSION }} ${{ env.RELEASE_VERSION }}
+          check ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey-sidecar:${{ env.RELEASE_VERSION }} ${{ env.RELEASE_VERSION }}
+          check ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey:${{ env.VALKEY_VERSION }} ${{ env.VALKEY_VERSION }}
 
       - name: Run Trivy vulnerability scanner
         uses: aquasecurity/trivy-action@master

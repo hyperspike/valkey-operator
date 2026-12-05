@@ -21,12 +21,14 @@ package controller
 
 import (
 	"context"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
@@ -234,6 +236,32 @@ var _ = Describe("Valkey Controller", func() {
 			Expect(sts.Spec.Template.Spec.Containers[0].Image).To(Equal("valkey:test-2"), "other changes still roll out")
 			got := sts.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[corev1.ResourceStorage]
 			Expect(got.Cmp(original)).To(BeZero(), "claim templates are immutable")
+
+			stored := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, stored)).To(Succeed())
+			cond := meta.FindStatusCondition(stored.Status.Conditions, ConditionStorageSynced)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+
+			// The warning is raised when the mismatch appears, not on every
+			// later reconcile.
+			recorder := r.Recorder.(*events.FakeRecorder)
+			countWarnings := func() int {
+				n := 0
+				for {
+					select {
+					case e := <-recorder.Events:
+						if strings.Contains(e, "StorageSpecChanged") {
+							n++
+						}
+					default:
+						return n
+					}
+				}
+			}
+			Expect(countWarnings()).To(Equal(1))
+			Expect(r.upsertStatefulSet(ctx, valkey)).To(Succeed())
+			Expect(countWarnings()).To(BeZero())
 		})
 
 		It("keeps updating a legacy StatefulSet whose selector holds CR labels", func() {
