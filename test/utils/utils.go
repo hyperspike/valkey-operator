@@ -26,11 +26,11 @@ import (
 )
 
 const (
-	prometheusOperatorVersion = "v0.72.0"
+	prometheusOperatorVersion = "v0.95.2"
 	prometheusOperatorURL     = "https://github.com/prometheus-operator/prometheus-operator/" +
 		"releases/download/%s/bundle.yaml"
 
-	certmanagerVersion = "v1.14.4"
+	certmanagerVersion = "v1.21.3"
 	certmanagerURLTmpl = "https://github.com/jetstack/cert-manager/releases/download/%s/cert-manager.yaml"
 )
 
@@ -103,14 +103,28 @@ func InstallCertManager() error {
 	return err
 }
 
-// LoadImageToKindCluster loads a local docker image to the kind cluster
-func LoadImageToKindClusterWithName(name string) error {
-	cluster := "kind"
-	if v, ok := os.LookupEnv("KIND_CLUSTER"); ok {
-		cluster = v
+// LoadImage makes a locally built image available to the test cluster.
+// E2E_CLUSTER_TYPE selects how: "kind" (default; KIND_CLUSTER names the
+// cluster), "minikube" (MINIKUBE_PROFILE names the profile), or "none" when
+// the cluster can already pull the image (e.g. from a registry).
+func LoadImage(name string) error {
+	var cmd *exec.Cmd
+	switch os.Getenv("E2E_CLUSTER_TYPE") {
+	case "none":
+		return nil
+	case "minikube":
+		profile := "minikube"
+		if v, ok := os.LookupEnv("MINIKUBE_PROFILE"); ok {
+			profile = v
+		}
+		cmd = exec.Command("minikube", "-p", profile, "image", "load", name) // #nosec G204
+	default:
+		cluster := "kind"
+		if v, ok := os.LookupEnv("KIND_CLUSTER"); ok {
+			cluster = v
+		}
+		cmd = exec.Command("kind", "load", "docker-image", name, "--name", cluster) // #nosec G204
 	}
-	kindOptions := []string{"load", "docker-image", name, "--name", cluster}
-	cmd := exec.Command("kind", kindOptions...) // #nosec G204
 	_, err := Run(cmd)
 	return err
 }
