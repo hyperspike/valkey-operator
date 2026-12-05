@@ -22,7 +22,7 @@ metadata:
   name: blank-cni
   namespace: kube-system
 data:
-  description: This CM intentioanlly left blank to fake out minikube/kubeadm
+  description: This CM intentionally left blank to fake out minikube/kubeadm
 " > blank.yaml
 	minikube start --memory 4g --container-runtime=cri-o \
 		--kubernetes-version=v${K8S_VERSION} \
@@ -142,8 +142,10 @@ addons() {
 	#kubectl apply -f $SCRIPT_DIR/postgres-operator.yaml
 	#kubectl apply -f $SCRIPT_DIR/minikube-pvc-hack.yaml
 	if [ ! -z ${TLS} ]; then
-		LATEST=$(curl -s curl https://api.github.com/repos/cert-manager/cert-manager/releases/latest  | jq -cr .tag_name)
-		kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/${LATEST}/cert-manager.yaml
+		if [ -z "${CERTMANAGER_VERSION}" ]; then
+			CERTMANAGER_VERSION=$(curl -s https://api.github.com/repos/cert-manager/cert-manager/releases/latest | jq -cr .tag_name)
+		fi
+		kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/${CERTMANAGER_VERSION}/cert-manager.yaml
 		rc=1
 		tries=0
 		while [ $rc -ne 0 ] && [ $tries -ne 25 ]; do

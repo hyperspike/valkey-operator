@@ -1033,7 +1033,7 @@ func (r *ValkeyReconciler) upsertProxyCertificate(ctx context.Context, valkey *h
 		},
 		Spec: certv1.CertificateSpec{
 			SecretName: valkey.Name + "-proxy-tls",
-			IssuerRef: cmetav1.ObjectReference{
+			IssuerRef: cmetav1.IssuerReference{
 				Name: issuerName,
 				Kind: issuerKind,
 			},
@@ -1502,7 +1502,7 @@ func (r *ValkeyReconciler) upsertCertificate(ctx context.Context, valkey *hyperv
 		Spec: certv1.CertificateSpec{
 			CommonName: valkey.Name + "." + valkey.Namespace + ".svc",
 			SecretName: valkey.Name + "-tls",
-			IssuerRef: cmetav1.ObjectReference{
+			IssuerRef: cmetav1.IssuerReference{
 				Name: issuer,
 				Kind: issuerType,
 			},

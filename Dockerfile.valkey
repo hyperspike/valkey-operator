@@ -1,28 +1,28 @@
-FROM alpine:3.23.2 AS builder
+FROM alpine:3.25.0 AS builder
 
-ARG VALKEY_VERSION=9.0.1
+ARG VALKEY_VERSION=9.2.1
 WORKDIR /home/valkey
 
 RUN apk add --no-cache --virtual .build-deps \
-	git=2.52.0-r0 \
-	coreutils=9.8-r1 \
-	linux-headers=6.16.12-r0 \
-	musl-dev=1.2.5-r21 \
-	openssl-dev=3.5.4-r0 \
-	gcc=15.2.0-r2 \
-	curl=8.17.0-r1 \
-	make=4.4.1-r3 \
+	git=2.56.1-r0 \
+	coreutils=9.11-r3 \
+	linux-headers=7.2.1-r0 \
+	musl-dev=1.2.6-r7 \
+	openssl-dev=3.5.10-r0 \
+	gcc=15.2.0-r9 \
+	curl=8.23.0-r0 \
+	make=4.4.1-r4 \
 	&& curl -L https://github.com/valkey-io/valkey/archive/refs/tags/${VALKEY_VERSION}.tar.gz -o valkey.tar.gz \
 	&& tar -xzf valkey.tar.gz --strip-components=1 \
 	&& make PREFIX=/usr BUILD_TLS=yes \
 	&& make install BUILD_TLS=yes PREFIX=/home/valkey/build
 
-FROM alpine:3.23.2 AS valkey
+FROM alpine:3.25.0 AS valkey
 
 RUN apk add --no-cache \
-	openssl=3.5.4-r0 \
-	ca-certificates=20251003-r0 \
-	coreutils=9.8-r1 \
+	openssl=3.5.10-r0 \
+	ca-certificates=20261020-r0 \
+	coreutils=9.11-r3 \
 	&& addgroup -S valkey -g 1009 \
 	&& adduser -S -G valkey valkey -u 1009 \
 	&& mkdir /etc/valkey \
