@@ -3,6 +3,7 @@ package sidecar
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 )
 
@@ -30,7 +31,9 @@ func SetVolumePermissions() {
 		fmt.Println("Failed to convert group to int: ", err)
 		os.Exit(1)
 	}
-	if err := os.Chown(dir, uid, gid); err != nil {
+	// DATA_DIR is set by the operator in the pod spec; chowning it is this init step's purpose.
+	if err := os.Chown(filepath.Clean(dir), uid, gid); err != nil { // #nosec G703
+
 		fmt.Println("Failed to chown data dir: ", err)
 		os.Exit(1)
 	}

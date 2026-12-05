@@ -41,6 +41,16 @@ type valkeyNode struct {
 	shard int
 	// client is the Valkey client for this node, if connected.
 	client valkeyClient.Client
+	// index is the StatefulSet ordinal of the pod.
+	index int
+	// slots are the hash slots this node claims in its own view.
+	slots []slotRange
+	// knownIDs are the node IDs this node's CLUSTER NODES lists, itself included.
+	knownIDs map[string]bool
+	// knownIPs are the peer addresses this node's CLUSTER NODES lists.
+	knownIPs map[string]bool
+	// majorVersion is the Valkey major version the node runs (0 if unknown).
+	majorVersion int
 }
 
 // isPrimary checks if this node is a primary node for the shard in the Valkey cluster.

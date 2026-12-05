@@ -24,13 +24,18 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	hyperspikeiov1 "hyperspike.io/valkey-operator/api/v1"
+	globalcfg "hyperspike.io/valkey-operator/cfg"
 )
 
 var _ = Describe("Valkey Controller", func() {
@@ -41,7 +46,7 @@ var _ = Describe("Valkey Controller", func() {
 
 		typeNamespacedName := types.NamespacedName{
 			Name:      resourceName,
-			Namespace: "default", // TODO(user):Modify as needed
+			Namespace: "default",
 		}
 		valkey := &hyperspikeiov1.Valkey{}
 
@@ -54,14 +59,12 @@ var _ = Describe("Valkey Controller", func() {
 						Name:      resourceName,
 						Namespace: "default",
 					},
-					// TODO(user): Specify other spec details if needed.
 				}
 				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
 			}
 		})
 
 		AfterEach(func() {
-			// TODO(user): Cleanup logic after each test, like removing the resource instance.
 			resource := &hyperspikeiov1.Valkey{}
 			err := k8sClient.Get(ctx, typeNamespacedName, resource)
 			Expect(err).NotTo(HaveOccurred())
@@ -72,16 +75,138 @@ var _ = Describe("Valkey Controller", func() {
 		It("should successfully reconcile the resource", func() {
 			By("Reconciling the created resource")
 			controllerReconciler := &ValkeyReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:       k8sClient,
+				Scheme:       k8sClient.Scheme(),
+				Recorder:     events.NewFakeRecorder(100),
+				GlobalConfig: &globalcfg.Config{ValkeyImage: "valkey:test", SidecarImage: "sidecar:test", Nodes: 3},
 			}
 
 			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
 				NamespacedName: typeNamespacedName,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			// TODO(user): Add more specific assertions depending on your controller's reconciliation logic.
-			// Example: If you expect a certain status condition after reconciliation, verify it here.
+
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, sts)).To(Succeed())
+			Expect(sts.Spec.VolumeClaimTemplates).To(HaveLen(1))
+			Expect(sts.Spec.Template.Spec.Containers).NotTo(BeEmpty())
+			Expect(sts.Spec.Template.Spec.Containers[0].Image).To(Equal("valkey:test"))
+		})
+	})
+
+	Context("When upserting the StatefulSet repeatedly", func() {
+		ctx := context.Background()
+
+		newReconciler := func() *ValkeyReconciler {
+			return &ValkeyReconciler{
+				Client:       k8sClient,
+				Scheme:       k8sClient.Scheme(),
+				Recorder:     events.NewFakeRecorder(100),
+				GlobalConfig: &globalcfg.Config{ValkeyImage: "valkey:test", SidecarImage: "sidecar:test", Nodes: 3},
+			}
+		}
+
+		DescribeTable("should be idempotent",
+			func(name string, storage *corev1.PersistentVolumeClaim) {
+				nn := types.NamespacedName{Name: name, Namespace: "default"}
+				Expect(k8sClient.Create(ctx, &hyperspikeiov1.Valkey{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+					Spec:       hyperspikeiov1.ValkeySpec{Storage: storage},
+				})).To(Succeed())
+				DeferCleanup(func() {
+					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &hyperspikeiov1.Valkey{
+						ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+					}))).To(Succeed())
+				})
+
+				r := newReconciler()
+				for i := 0; i < 2; i++ {
+					valkey := &hyperspikeiov1.Valkey{}
+					Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+					Expect(r.validateValkeySpec(valkey)).To(Succeed())
+					Expect(r.upsertStatefulSet(ctx, valkey)).To(Succeed(), "upsert pass %d", i+1)
+				}
+			},
+			Entry("without spec.storage", "vk-no-storage", nil),
+			Entry("with spec.storage lacking resources", "vk-storage", &corev1.PersistentVolumeClaim{
+				Spec: corev1.PersistentVolumeClaimSpec{},
+			}),
+		)
+
+		// relabelAndUpsert changes the CR's labels and upserts again, which must
+		// succeed: selectors and claim templates are immutable.
+		relabelAndUpsert := func(r *ValkeyReconciler, nn types.NamespacedName, newLabels map[string]string) {
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			valkey.Labels = newLabels
+			Expect(k8sClient.Update(ctx, valkey)).To(Succeed())
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			Expect(r.validateValkeySpec(valkey)).To(Succeed())
+			Expect(r.upsertStatefulSet(ctx, valkey)).To(Succeed())
+			// Force an actual StatefulSet update (image change) on top of the relabel.
+			valkey.Spec.Image = "valkey:test-2"
+			Expect(r.upsertStatefulSet(ctx, valkey)).To(Succeed())
+		}
+
+		It("tolerates CR label changes", func() {
+			nn := types.NamespacedName{Name: "vk-relabel", Namespace: "default"}
+			Expect(k8sClient.Create(ctx, &hyperspikeiov1.Valkey{
+				ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace, Labels: map[string]string{"team": "a"}},
+			})).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &hyperspikeiov1.Valkey{
+					ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace},
+				}))).To(Succeed())
+			})
+			r := newReconciler()
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			Expect(r.validateValkeySpec(valkey)).To(Succeed())
+			Expect(r.upsertStatefulSet(ctx, valkey)).To(Succeed())
+
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			Expect(sts.Spec.Selector.MatchLabels).To(Equal(selectorLabels(valkey)))
+			Expect(sts.Spec.Template.Labels).To(HaveKeyWithValue("team", "a"))
+
+			relabelAndUpsert(r, nn, map[string]string{"team": "b", "tier": "cache"})
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			Expect(sts.Spec.Template.Labels).To(HaveKeyWithValue("team", "b"))
+			Expect(sts.Spec.Template.Spec.Containers[0].Image).To(Equal("valkey:test-2"))
+		})
+
+		It("keeps updating a legacy StatefulSet whose selector holds CR labels", func() {
+			nn := types.NamespacedName{Name: "vk-legacy", Namespace: "default"}
+			Expect(k8sClient.Create(ctx, &hyperspikeiov1.Valkey{
+				ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace, Labels: map[string]string{"team": "a"}},
+			})).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &hyperspikeiov1.Valkey{
+					ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace},
+				}))).To(Succeed())
+			})
+			r := newReconciler()
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			Expect(r.validateValkeySpec(valkey)).To(Succeed())
+			Expect(r.upsertStatefulSet(ctx, valkey)).To(Succeed())
+
+			// Recreate it the way older operator versions did: CR labels in the selector.
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, sts)).To(Succeed())
+			legacy := sts.DeepCopy()
+			legacy.ResourceVersion = ""
+			legacy.UID = ""
+			legacy.Spec.Selector.MatchLabels = labels(valkey)
+			legacy.Spec.Template.Labels = labels(valkey)
+			Eventually(func() error { return k8sClient.Create(ctx, legacy) }).Should(Succeed())
+
+			relabelAndUpsert(r, nn, map[string]string{"team": "b"})
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			Expect(sts.Spec.Selector.MatchLabels).To(HaveKeyWithValue("team", "a"), "selector is immutable")
+			Expect(sts.Spec.Template.Labels).To(HaveKeyWithValue("team", "a"), "template must keep matching the selector")
+			Expect(sts.Spec.Template.Spec.Containers[0].Image).To(Equal("valkey:test-2"))
 		})
 	})
 })

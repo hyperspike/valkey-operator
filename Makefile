@@ -33,10 +33,12 @@ CONTAINER_TOOL ?= docker
 SHELL = /usr/bin/env bash -o pipefail
 .SHELLFLAGS = -ec
 
-K8S_VERSION ?= 1.33.4
-ENVTEST_K8S_VERSION = $(K8S_VERSION)
-CILIUM_VERSION ?= 1.18.2
-VALKEY_VERSION ?= 8.1.4
+K8S_VERSION ?= 1.37.3
+# envtest assets lag upstream patch releases; keep this on the newest published minor.
+ENVTEST_K8S_VERSION ?= 1.37.0
+CILIUM_VERSION ?= 1.20.5
+CERTMANAGER_VERSION ?= v1.21.3
+VALKEY_VERSION ?= 9.2.1
 
 V ?= 0
 ifeq ($(V), 1)
@@ -83,16 +85,20 @@ fmt: ## Run go fmt against code.
 
 .PHONY: vet
 vet: ## Run go vet against code.
-	$Q$(GO) vet $(VV) ./...
+	$Q$(GO) vet -tags integration $(VV) ./...
 
 .PHONY: test
 test: manifests generate fmt vet envtest ## Run tests.
-	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
+	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test -tags integration $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
-# Utilize Kind or modify the e2e tests to load the image locally, enabling compatibility with other vendors.
-.PHONY: test-e2e  # Run the e2e tests against a Kind k8s instance that is spun up.
-test-e2e:
-	go test ./test/e2e/ -v -ginkgo.v
+# The e2e suite deploys the operator to the current kube context and scales a
+# cluster up and down, checking no key is lost. E2E_CLUSTER_TYPE=kind|minikube|none
+# picks how images reach the cluster (KIND_CLUSTER / MINIKUBE_PROFILE name it),
+# E2E_GOARCH sets the image architecture, E2E_SKIP_BUILD reuses existing images
+# (E2E_OPERATOR_IMAGE / E2E_SIDECAR_IMAGE / E2E_VALKEY_IMAGE), E2E_KEEP skips cleanup.
+.PHONY: test-e2e
+test-e2e: ## Run the e2e scaling suite against the current kube context.
+	go test ./test/e2e/ -v -ginkgo.v -timeout 60m
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
@@ -232,7 +238,6 @@ $(LOCALBIN):
 	mkdir -p $(LOCALBIN)
 
 ## Tool Binaries
-KUBECTL ?= $(shell which kubectl)
 KUSTOMIZE ?= $(LOCALBIN)/kustomize-$(KUSTOMIZE_VERSION)
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen-$(CONTROLLER_TOOLS_VERSION)
 ENVTEST ?= $(LOCALBIN)/setup-envtest-$(ENVTEST_VERSION)
@@ -242,13 +247,13 @@ HELM ?= $(LOCALBIN)/helm-$(HELM_VERSION)
 GOSEC ?= $(LOCALBIN)/gosec-$(GOSEC_VERSION)
 
 ## Tool Versions
-KUSTOMIZE_VERSION ?= v5.4.1
-CONTROLLER_TOOLS_VERSION ?= v0.19.0
-ENVTEST_VERSION ?= release-0.18
-GOLANGCI_LINT_VERSION ?= v1.61.0
-HELMIFY_VERSION ?= v0.4.14
-HELM_VERSION ?= v3.15.4
-GOSEC_VERSION ?= v2.22.1
+KUSTOMIZE_VERSION ?= v5.8.3
+CONTROLLER_TOOLS_VERSION ?= v0.23.0
+ENVTEST_VERSION ?= release-0.25
+GOLANGCI_LINT_VERSION ?= v2.15.0
+HELMIFY_VERSION ?= v0.4.20
+HELM_VERSION ?= v3.22.1
+GOSEC_VERSION ?= v2.30.0
 
 helm-gen: manifests kustomize helmify ## Generate Helm chart from Kustomize manifests
 	$Qcd config/manager && $(KUSTOMIZE) edit set image controller=${IMG_CONTROLLER}
@@ -289,7 +294,7 @@ $(ENVTEST): $(LOCALBIN)
 .PHONY: golangci-lint
 golangci-lint: $(GOLANGCI_LINT) ## Download golangci-lint locally if necessary.
 $(GOLANGCI_LINT): $(LOCALBIN)
-	$(call go-install-tool,$(GOLANGCI_LINT),github.com/golangci/golangci-lint/cmd/golangci-lint,$(GOLANGCI_LINT_VERSION))
+	$(call go-install-tool,$(GOLANGCI_LINT),github.com/golangci/golangci-lint/v2/cmd/golangci-lint,$(GOLANGCI_LINT_VERSION))
 
 .PHONY: helmify
 helmify: $(HELMIFY) ## Download helmify locally if necessary.
@@ -315,7 +320,7 @@ define go-install-tool
 set -e; \
 package=$(2)@$(3) ;\
 echo "Downloading $${package}" ;\
-GOOS=linux GOARCH=amd64 GOBIN=$(LOCALBIN) go install $${package} ;\
+GOOS= GOARCH= GOBIN=$(LOCALBIN) go install $${package} ;\
 mv "$$(echo "$(1)" | sed "s/-$(3)$$//")" $(1) ;\
 }
 endef
