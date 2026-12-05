@@ -180,7 +180,7 @@ type ExternalAccess struct {
 // ProxySettings defines the proxy settings
 type ProxySettings struct {
 	// Image to use for the proxy
-	// +kubebuilder:default:="envoyproxy/envoy:v1.32.1"
+	// +kubebuilder:default:="envoyproxy/envoy:v1.40.2"
 	// +optional
 	Image string `json:"image,omitempty"`
 	// Resources requirements and limits for the proxy container

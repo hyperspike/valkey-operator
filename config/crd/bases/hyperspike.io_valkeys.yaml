@@ -143,7 +143,7 @@ spec:
                         description: External Hostname for the proxy
                         type: string
                       image:
-                        default: envoyproxy/envoy:v1.32.1
+                        default: envoyproxy/envoy:v1.40.2
                         description: Image to use for the proxy
                         type: string
                       replicas:

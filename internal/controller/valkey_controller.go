@@ -50,7 +50,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -69,7 +69,7 @@ const (
 	Valkey            = "valkey"
 	ValkeyPort        = 6379
 	// DefaultProxyImage is the default image for the proxy
-	DefaultProxyImage = "envoyproxy/envoy:v1.32.1"
+	DefaultProxyImage = "envoyproxy/envoy:v1.40.2"
 )
 
 // Names and paths shared between the resources built by the reconciler.
@@ -113,7 +113,7 @@ func randString(n int) (string, error) {
 // ValkeyReconciler reconciles a Valkey object
 type ValkeyReconciler struct {
 	client.Client
-	Recorder     record.EventRecorder
+	Recorder     events.EventRecorder
 	Scheme       *runtime.Scheme
 	GlobalConfig *globalcfg.Config
 }
@@ -133,6 +133,7 @@ var scripts embed.FS
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="apps",resources=statefulsets;deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
 // +kubebuilder:rbac:groups=monitoring.coreos.com,resources=servicemonitors,verbs=get;list;watch;create;update;patch;delete
@@ -377,7 +378,7 @@ func (r *ValkeyReconciler) upsertService(ctx context.Context, valkey *hyperv1.Va
 			return err
 		}
 	} else {
-		r.Recorder.Event(valkey, "Normal", "Created",
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("Service %s/%s is created", valkey.Namespace, valkey.Name))
 	}
 	return nil
@@ -453,7 +454,7 @@ func (r *ValkeyReconciler) upsertConfigMap(ctx context.Context, valkey *hyperv1.
 			return err
 		}
 	} else {
-		r.Recorder.Event(valkey, "Normal", "Created",
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("ConfigMap %s/%s is created", valkey.Namespace, valkey.Name))
 	}
 	return nil
@@ -644,7 +645,7 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 								logger.Error(err, "failed to set slots range")
 								return err
 							}
-							r.Recorder.Event(valkey, "Normal", "Setting",
+							r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Setting", "Set", "%s",
 								fmt.Sprintf("Set slotrange on shard %d for %s/%s", shard.id, valkey.Namespace,
 									valkey.Name))
 						}
@@ -657,7 +658,7 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 					return err
 				}
 				logger.Info("configured replica", "shard", shard.id, "node", node.name)
-				r.Recorder.Event(valkey, "Normal", "Setting",
+				r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Setting", "Set", "%s",
 					fmt.Sprintf("Configured replica for shard %d on node %s for %s/%s", shard.id, node.name,
 						valkey.Namespace,
 						valkey.Name))
@@ -844,7 +845,7 @@ func (r *ValkeyReconciler) setClusterAnnounceIp(ctx context.Context, valkey *hyp
 		}
 		defer clients[podName].Close()
 		logger.Info("setting cluster announce ip", "ip", ip, "pod", podName)
-		r.Recorder.Event(valkey, "Normal", "Setting",
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Setting", "Configure", "%s",
 			fmt.Sprintf("Setting cluster announce ip %s on pod %s for %s/%s", ip, podName, valkey.Namespace, valkey.Name))
 
 		out, err := clients[podName].Do(ctx, clients[podName].B().ConfigSet().ParameterValue().ParameterValue("cluster-announce-ip", ip).Build()).ToString()
@@ -872,7 +873,7 @@ func (r *ValkeyReconciler) setClusterAnnounceIp(ctx context.Context, valkey *hyp
 			}
 			time.Sleep(time.Second * 1)
 			logger.Info("node meeting peer", "peer", shardIp, "pod", podName)
-			r.Recorder.Event(valkey, "Normal", "Setting",
+			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Setting", "Configure", "%s",
 				fmt.Sprintf("Node meeting peer %s on pod %s for %s/%s", shardIp, podName, valkey.Namespace, valkey.Name))
 			if err := clients[podName].Do(ctx, clients[podName].B().ClusterMeet().Ip(shardIp).Port(6379).Build()).Error(); err != nil {
 				logger.Error(err, "failed to cluster meet", "shard", shard, "ip", shardIp, "pod", podName)
@@ -964,7 +965,7 @@ func (r *ValkeyReconciler) upsertExternalAccessLBSvc(ctx context.Context, valkey
 				return err
 			}
 		} else {
-			r.Recorder.Event(valkey, "Normal", "Created",
+			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 				fmt.Sprintf("Service %s/%s is created", valkey.Namespace, valkey.Name+"-external"))
 		}
 	}
@@ -1014,7 +1015,7 @@ func (r *ValkeyReconciler) upsertExternalAccessProxySvc(ctx context.Context, val
 			return err
 		}
 	} else {
-		r.Recorder.Event(valkey, "Normal", "Created",
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("Service %s/%s is created", valkey.Namespace, valkey.Name+"-proxy"))
 	}
 	return nil
@@ -1076,7 +1077,7 @@ func (r *ValkeyReconciler) upsertProxyCertificate(ctx context.Context, valkey *h
 			return err
 		}
 	} else {
-		r.Recorder.Event(valkey, "Normal", "Created",
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("Certificate %s/%s is created", valkey.Namespace, valkey.Name+"-proxy-cert"))
 	}
 	return nil
@@ -1103,7 +1104,9 @@ func (r *ValkeyReconciler) upsertExternalAccessProxySecret(ctx context.Context, 
         name: envoy.transport_sockets.tls
         typed_config:
           "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
-          #require_client_certificate: true # @TODO mtls auth
+          # Explicit: Envoy will start requiring client certs by default when a
+          # validation context is set, which would break existing clients.
+          require_client_certificate: false # @TODO mtls auth
           common_tls_context:
             tls_certificates:
             - certificate_chain:
@@ -1135,8 +1138,8 @@ func (r *ValkeyReconciler) upsertExternalAccessProxySecret(ctx context.Context, 
 			logger.Error(err, "failed to get password")
 			return err
 		}
-		downstreamPassword = `          downstream_auth_password:
-            inline_string: "` + password + `"`
+		downstreamPassword = `          downstream_auth_passwords:
+          - inline_string: "` + password + `"`
 		upstreamPassword = `            inline_string: "` + password + `"`
 	}
 	proxyLabels := labels(valkey)
@@ -1215,7 +1218,7 @@ admin:
 			logger.Error(err, "failed to create external proxy configmap")
 		}
 	} else {
-		r.Recorder.Event(valkey, "Normal", "Created",
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("ConfigMap %s/%s is created", valkey.Namespace, valkey.Name+"-proxy"))
 	}
 	return nil
@@ -1324,6 +1327,16 @@ func (r *ValkeyReconciler) upsertExternalAccessProxyDeployment(ctx context.Conte
 	}
 	if err := r.Create(ctx, proxyDeployment); err != nil {
 		if apierrors.IsAlreadyExists(err) {
+			existing := &appsv1.Deployment{}
+			if err := r.Get(ctx, types.NamespacedName{Namespace: proxyDeployment.Namespace, Name: proxyDeployment.Name}, existing); err != nil {
+				logger.Error(err, "failed to fetch external proxy deployment")
+				return err
+			}
+			// The selector is immutable; keep the live one and make sure the
+			// pod template still matches it.
+			proxyDeployment.ResourceVersion = existing.ResourceVersion
+			proxyDeployment.Spec.Selector = existing.Spec.Selector
+			proxyDeployment.Spec.Template.Labels = mergeLabels(proxyDeployment.Spec.Template.Labels, existing.Spec.Selector.MatchLabels)
 			if err := r.Update(ctx, proxyDeployment); err != nil {
 				logger.Error(err, "failed to update external proxy deployment")
 				return err
@@ -1333,7 +1346,7 @@ func (r *ValkeyReconciler) upsertExternalAccessProxyDeployment(ctx context.Conte
 			return err
 		}
 	} else {
-		r.Recorder.Event(valkey, "Normal", "Created",
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("Deployment %s/%s is created", valkey.Namespace, valkey.Name+"-proxy"))
 	}
 	return nil
@@ -1383,7 +1396,7 @@ func (r *ValkeyReconciler) upsertServiceHeadless(ctx context.Context, valkey *hy
 			return err
 		}
 	} else {
-		r.Recorder.Event(valkey, "Normal", "Created",
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("Service %s/%s is created", valkey.Namespace, valkey.Name+"-headless"))
 	}
 	return nil
@@ -1432,7 +1445,7 @@ func (r *ValkeyReconciler) upsertMetricsService(ctx context.Context, valkey *hyp
 			return err
 		}
 	} else {
-		r.Recorder.Event(valkey, "Normal", "Created",
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("Service %s/%s is created", valkey.Namespace, valkey.Name+"-metrics"))
 	}
 	return nil
@@ -1477,7 +1490,7 @@ func (r *ValkeyReconciler) upsertServiceMonitor(ctx context.Context, valkey *hyp
 			logger.Error(err, "failed to create prometheus service monitor")
 			return err
 		}
-		r.Recorder.Event(valkey, "Normal", "Created",
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("ServiceMonitor %s/%s is created", valkey.Namespace, valkey.Name))
 	} else if err != nil {
 		logger.Error(err, "failed to fetch prometheus service monitor")
@@ -1544,7 +1557,7 @@ func (r *ValkeyReconciler) upsertCertificate(ctx context.Context, valkey *hyperv
 			logger.Error(err, "failed to create certificate")
 			return err
 		}
-		r.Recorder.Event(valkey, "Normal", "Created",
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("Certificate %s/%s is created", valkey.Namespace, valkey.Name))
 	} else if err != nil {
 		logger.Error(err, "failed to fetch certificate")
@@ -1623,7 +1636,7 @@ func (r *ValkeyReconciler) upsertSecret(ctx context.Context, valkey *hyperv1.Val
 			logger.Error(err, "failed to update secret")
 			return "", err
 		}
-		r.Recorder.Event(valkey, "Normal", "Created",
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("Secret %s/%s is created", valkey.Namespace, valkey.Name))
 	} else if err == nil && !once {
 		if err := r.Update(ctx, secret); err != nil {
@@ -1697,7 +1710,7 @@ func (r *ValkeyReconciler) upsertServiceAccount(ctx context.Context, valkey *hyp
 			return err
 		}
 	} else {
-		r.Recorder.Event(valkey, "Normal", "Created",
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("ServiceAccount %s/%s is created", valkey.Namespace, valkey.Name))
 	}
 	return nil
@@ -1838,7 +1851,7 @@ func (r *ValkeyReconciler) balanceNodes(ctx context.Context, valkey *hyperv1.Val
 				logger.Error(err, "failed to forget node "+ipId+"/"+id)
 				return err
 			}
-			r.Recorder.Event(valkey, "Normal", "Updated", fmt.Sprintf("Node %s removed from %s/%s", ipId, valkey.Namespace, valkey.Name))
+			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Update", "%s", fmt.Sprintf("Node %s removed from %s/%s", ipId, valkey.Namespace, valkey.Name))
 		}
 	}
 	for ipPod, pod := range pods {
@@ -1890,7 +1903,7 @@ func (r *ValkeyReconciler) balanceNodes(ctx context.Context, valkey *hyperv1.Val
 				logger.Error(err, "failed to meet node", "node", pod)
 				return err
 			}
-			r.Recorder.Event(valkey, "Normal", "Updated", fmt.Sprintf("Node %s added to %s/%s", pod, valkey.Namespace, valkey.Name))
+			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Update", "%s", fmt.Sprintf("Node %s added to %s/%s", pod, valkey.Namespace, valkey.Name))
 		}
 	}
 
@@ -2048,7 +2061,7 @@ func (r *ValkeyReconciler) upsertPodDisruptionBudget(ctx context.Context, valkey
 			logger.Error(err, "failed to create pod disruption budget")
 			return err
 		}
-		r.Recorder.Event(valkey, "Normal", "Created",
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("PodDisruptionBudget %s/%s is created", valkey.Namespace, valkey.Name))
 	} else if err != nil {
 		logger.Error(err, "failed to fetch pod disruption budget")
@@ -2667,7 +2680,7 @@ func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv
 			logger.Error(err, "failed to update statefulset")
 			return err
 		}
-		r.Recorder.Event(valkey, "Normal", "Created",
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("StatefulSet %s/%s is created", valkey.Namespace, valkey.Name))
 	} else if err != nil {
 		logger.Error(err, "failed fetching statefulset")
@@ -2738,7 +2751,7 @@ func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv
 			logger.Error(err, "failed to update statefulset exporter image")
 			return err
 		}
-		r.Recorder.Event(valkey, "Normal", "Updated",
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Update", "%s",
 			fmt.Sprintf("StatefulSet %s/%s is updated (exporter image)", valkey.Namespace, valkey.Name))
 	}
 
@@ -2747,7 +2760,7 @@ func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv
 			logger.Error(err, "failed to update statefulset")
 			return err
 		}
-		r.Recorder.Event(valkey, "Normal", "Updated",
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Update", "%s",
 			fmt.Sprintf("StatefulSet %s/%s is updated (%s)",
 				valkey.Namespace, valkey.Name,
 				strings.Join(updateReasons, ", "),
