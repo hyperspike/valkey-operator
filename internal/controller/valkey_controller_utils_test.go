@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -213,6 +214,52 @@ func TestServicePasswordKey(t *testing.T) {
 	}
 }
 
+func TestResolveEndpointType(t *testing.T) {
+	tests := []struct {
+		name     string
+		spec     hyperspikeiov1.ValkeySpec
+		expected string
+	}{
+		{
+			name:     "defaults to ip when nothing is set",
+			spec:     hyperspikeiov1.ValkeySpec{},
+			expected: "ip",
+		},
+		{
+			name:     "respects ClusterPreferredEndpointType=hostname",
+			spec:     hyperspikeiov1.ValkeySpec{ClusterPreferredEndpointType: "hostname"},
+			expected: "hostname",
+		},
+		{
+			name:     "respects ClusterPreferredEndpointType=ip explicitly",
+			spec:     hyperspikeiov1.ValkeySpec{ClusterPreferredEndpointType: "ip"},
+			expected: "ip",
+		},
+		{
+			name:     "TLS overrides ClusterPreferredEndpointType to hostname",
+			spec:     hyperspikeiov1.ValkeySpec{TLS: true, ClusterPreferredEndpointType: "ip"},
+			expected: "hostname",
+		},
+		{
+			name:     "TLS implies hostname even when ClusterPreferredEndpointType is unset",
+			spec:     hyperspikeiov1.ValkeySpec{TLS: true},
+			expected: "hostname",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			valkey := &hyperspikeiov1.Valkey{
+				ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
+				Spec:       tt.spec,
+			}
+			result := resolveEndpointType(valkey)
+			if result != tt.expected {
+				t.Errorf("resolveEndpointType() = %q, want %q", result, tt.expected)
+			}
+		})
+	}
+}
+
 func TestServicePasswordName(t *testing.T) {
 	valkey := &hyperspikeiov1.Valkey{
 		ObjectMeta: metav1.ObjectMeta{
@@ -305,5 +352,24 @@ func TestPodAnnotationsUserConfigHash(t *testing.T) {
 	withModule.Spec.Modules = []hyperspikeiov1.ModuleConfig{{Path: "/m.so"}}
 	if podAnnotations(withModule)[userConfigHashAnnotation] == "" {
 		t.Error("config hash not set with modules")
+	}
+}
+
+func TestValkeyCommandAnnounceHostname(t *testing.T) {
+	valkey := &hyperspikeiov1.Valkey{
+		ObjectMeta: metav1.ObjectMeta{Name: "cache", Namespace: "apps"},
+		Spec:       hyperspikeiov1.ValkeySpec{ClusterDomain: "cluster.local"},
+	}
+	if slices.Contains(valkeyCommand(valkey), "--cluster-announce-hostname") {
+		t.Error("announce hostname set with ip endpoints")
+	}
+	valkey.Spec.ClusterPreferredEndpointType = "hostname"
+	cmd := valkeyCommand(valkey)
+	i := slices.Index(cmd, "--cluster-announce-hostname")
+	if i < 0 || i+1 >= len(cmd) {
+		t.Fatalf("announce hostname missing from %v", cmd)
+	}
+	if want := "$(POD_NAME).cache-headless.apps.svc.cluster.local"; cmd[i+1] != want {
+		t.Errorf("announce hostname = %q, want %q", cmd[i+1], want)
 	}
 }

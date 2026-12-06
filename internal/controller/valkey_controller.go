@@ -341,6 +341,34 @@ func componentSelector(valkey *hyperv1.Valkey, component string) map[string]stri
 	return l
 }
 
+// resolveEndpointType returns the effective cluster endpoint type for a Valkey CR.
+// TLS always implies hostname. When not set, ip is the default.
+func resolveEndpointType(valkey *hyperv1.Valkey) string {
+	if valkey.Spec.TLS {
+		return "hostname"
+	}
+	if valkey.Spec.ClusterPreferredEndpointType != "" {
+		return valkey.Spec.ClusterPreferredEndpointType
+	}
+	return "ip"
+}
+
+// valkeyCommand is the valkey-server command line. With hostname endpoints
+// each node announces its stable per-pod DNS name, which kubelet expands from
+// POD_NAME; without it a restarted pod keeps being advertised under its old IP.
+func valkeyCommand(valkey *hyperv1.Valkey) []string {
+	cmd := []string{
+		"valkey-server",
+		valkeyConfPath,
+		"--protected-mode", "no",
+	}
+	if valkey.Spec.ClusterPreferredEndpointType == "hostname" {
+		cmd = append(cmd, "--cluster-announce-hostname",
+			fmt.Sprintf("$(POD_NAME).%s-headless.%s.svc.%s", valkey.Name, valkey.Namespace, valkey.Spec.ClusterDomain))
+	}
+	return cmd
+}
+
 func labels(valkey *hyperv1.Valkey) map[string]string {
 	l := make(map[string]string)
 	for k, v := range valkey.Labels {
@@ -2530,10 +2558,9 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 
 	logger.Info("upserting statefulset")
 	tls := "no"
-	endpointType := "ip"
+	endpointType := resolveEndpointType(valkey)
 	if valkey.Spec.TLS {
 		tls = envYes
-		endpointType = "hostname"
 	}
 	image := r.GlobalConfig.ValkeyImage
 	if valkey.Spec.Image != "" {
@@ -2613,11 +2640,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 							},
 							Name:            Valkey,
 							ImagePullPolicy: corev1.PullIfNotPresent,
-							Command: []string{
-								"valkey-server",
-								valkeyConfPath,
-								"--protected-mode", "no",
-							},
+							Command:         valkeyCommand(valkey),
 							Env: []corev1.EnvVar{
 								{
 									Name: "POD_NAME",
