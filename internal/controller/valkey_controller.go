@@ -1513,8 +1513,9 @@ func (r *ValkeyReconciler) upsertExternalAccessProxyDeployment(ctx context.Conte
 					ImagePullSecrets: valkey.Spec.ImagePullSecrets,
 					Containers: []corev1.Container{
 						{
-							Name:  "envoy",
-							Image: image,
+							Name:            "envoy",
+							Image:           image,
+							SecurityContext: proxySecurityContext(valkey),
 							Args: []string{
 								"-c", "/etc/envoy.yaml",
 							},
@@ -2536,6 +2537,29 @@ func getSupplementalGroups(valkey *hyperv1.Valkey) []int64 {
 	}
 	// Default to empty array
 	return []int64{}
+}
+
+// envoyUID is the envoy user in the upstream Envoy image. Running as it
+// directly (rather than as root, which the image's entrypoint then drops)
+// lets the proxy run under the "restricted" Pod Security Standard.
+const envoyUID int64 = 101
+
+// capabilityAll drops every Linux capability.
+const capabilityAll corev1.Capability = "ALL"
+
+func proxySecurityContext(valkey *hyperv1.Valkey) *corev1.SecurityContext {
+	sc := &corev1.SecurityContext{
+		AllowPrivilegeEscalation: func(b bool) *bool { return &b }(false),
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{capabilityAll}},
+		RunAsNonRoot:             func(b bool) *bool { return &b }(true),
+		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+	}
+	if !valkey.Spec.PlatformManagedSecurityContext {
+		uid := envoyUID
+		sc.RunAsUser = &uid
+		sc.RunAsGroup = &uid
+	}
+	return sc
 }
 
 func getSELinuxOptions(valkey *hyperv1.Valkey) *corev1.SELinuxOptions {

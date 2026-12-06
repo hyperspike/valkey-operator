@@ -47,7 +47,10 @@ type ValkeySpec struct {
 	// +kubebuilder:default:=0
 	Replicas int32 `json:"replicas,omitempty"`
 
-	// Turn on an init container to set permissions on the persistent volume
+	// Turn on an init container to set permissions on the persistent volume.
+	// The init container runs as root, so it can't run under the "restricted"
+	// Pod Security Standard. Most volumes don't need it: the pods set fsGroup,
+	// which makes the volume writable for the valkey user.
 	// +kubebuilder:default:=false
 	// +optional
 	VolumePermissions bool `json:"volumePermissions,omitempty"`
