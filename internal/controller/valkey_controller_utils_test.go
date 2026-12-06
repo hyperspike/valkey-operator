@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"strings"
 	"testing"
 
 	hyperspikeiov1 "hyperspike.io/valkey-operator/api/v1"
@@ -231,5 +232,78 @@ func TestServicePasswordName(t *testing.T) {
 	result = getServicePasswordName(valkey)
 	if result != "test-password" {
 		t.Errorf("Expected %v, got %v", "test-password", result)
+	}
+}
+
+func TestRenderValkeyConfModulesAndExtraConfig(t *testing.T) {
+	valkey := &hyperspikeiov1.Valkey{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
+		Spec: hyperspikeiov1.ValkeySpec{
+			Modules: []hyperspikeiov1.ModuleConfig{
+				{Path: "/usr/lib/valkey/libsearch.so", Args: []string{"--use-coordinator"}},
+				{Path: "/usr/lib/valkey/libjson.so"},
+			},
+			ExtraConfig: "maxmemory 2gb\nmaxmemory-policy allkeys-lru",
+		},
+	}
+	conf, err := renderValkeyConf(valkey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"\nloadmodule /usr/lib/valkey/libsearch.so --use-coordinator\n",
+		"\nloadmodule /usr/lib/valkey/libjson.so\n",
+		"\nmaxmemory 2gb\nmaxmemory-policy allkeys-lru\n",
+	} {
+		if !strings.Contains(conf, want) {
+			t.Errorf("rendered valkey.conf is missing %q", want)
+		}
+	}
+	// extraConfig must come last so its directives win over the defaults.
+	if strings.LastIndex(conf, "maxmemory-policy") < strings.LastIndex(conf, "cluster-preferred-endpoint-type") {
+		t.Error("extraConfig is not rendered after the operator's own directives")
+	}
+
+	plain, err := renderValkeyConf(&hyperspikeiov1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "test"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(plain, "\nloadmodule ") {
+		t.Error("loadmodule rendered without any modules")
+	}
+}
+
+func TestPodAnnotationsUserConfigHash(t *testing.T) {
+	base := &hyperspikeiov1.Valkey{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Annotations: map[string]string{"keep": "me"}},
+	}
+	if _, ok := podAnnotations(base)[userConfigHashAnnotation]; ok {
+		t.Error("config hash set without modules or extraConfig")
+	}
+
+	withExtra := base.DeepCopy()
+	withExtra.Spec.ExtraConfig = "maxmemory 1gb"
+	a := podAnnotations(withExtra)
+	if a["keep"] != "me" {
+		t.Error("CR annotation dropped from pod annotations")
+	}
+	h1 := a[userConfigHashAnnotation]
+	if h1 == "" {
+		t.Fatal("config hash not set with extraConfig")
+	}
+	if base.Annotations[userConfigHashAnnotation] != "" {
+		t.Error("podAnnotations modified the CR's annotations")
+	}
+
+	changed := withExtra.DeepCopy()
+	changed.Spec.ExtraConfig = "maxmemory 2gb"
+	if podAnnotations(changed)[userConfigHashAnnotation] == h1 {
+		t.Error("config hash did not change with extraConfig")
+	}
+
+	withModule := base.DeepCopy()
+	withModule.Spec.Modules = []hyperspikeiov1.ModuleConfig{{Path: "/m.so"}}
+	if podAnnotations(withModule)[userConfigHashAnnotation] == "" {
+		t.Error("config hash not set with modules")
 	}
 }

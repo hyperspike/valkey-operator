@@ -20,9 +20,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -376,6 +378,33 @@ func annotations(valkey *hyperv1.Valkey) map[string]string {
 	return a
 }
 
+// userConfigHashAnnotation records a hash of the user-supplied parts of
+// valkey.conf (modules and extraConfig) on the pod template. valkey.conf is
+// mounted with subPath, so running pods never see a ConfigMap change; a new
+// hash rolls the pods instead.
+const userConfigHashAnnotation = "hyperspike.io/user-config-hash"
+
+// podAnnotations returns the StatefulSet pod template annotations. The config
+// hash is only set when modules or extraConfig are used, so clusters that use
+// neither keep an unchanged pod template across operator upgrades.
+func podAnnotations(valkey *hyperv1.Valkey) map[string]string {
+	a := annotations(valkey)
+	if len(valkey.Spec.Modules) == 0 && valkey.Spec.ExtraConfig == "" {
+		return a
+	}
+	var b strings.Builder
+	for _, m := range valkey.Spec.Modules {
+		b.WriteString("module\x00" + m.Path + "\x00" + strings.Join(m.Args, "\x00") + "\x00")
+	}
+	b.WriteString("extra\x00" + valkey.Spec.ExtraConfig)
+	sum := sha256.Sum256([]byte(b.String()))
+	if a == nil {
+		a = map[string]string{}
+	}
+	a[userConfigHashAnnotation] = hex.EncodeToString(sum[:8])
+	return a
+}
+
 func (r *ValkeyReconciler) getCACertificate(ctx context.Context, valkey *hyperv1.Valkey) (string, error) {
 	logger := log.FromContext(ctx)
 
@@ -516,24 +545,31 @@ func (r *ValkeyReconciler) upsertService(ctx context.Context, valkey *hyperv1.Va
 	return nil
 }
 
+// renderValkeyConf renders valkey.conf from the embedded template.
+func renderValkeyConf(valkey *hyperv1.Valkey) (string, error) {
+	tmpl, err := scripts.ReadFile("scripts/valkey.conf")
+	if err != nil {
+		return "", fmt.Errorf("reading valkey.conf: %w", err)
+	}
+	confTmpl, err := template.New("valkey.conf").Parse(string(tmpl))
+	if err != nil {
+		return "", fmt.Errorf("parsing valkey.conf: %w", err)
+	}
+	conf := &bytes.Buffer{}
+	if err := confTmpl.Execute(conf, valkey); err != nil {
+		return "", fmt.Errorf("executing valkey.conf: %w", err)
+	}
+	return conf.String(), nil
+}
+
 func (r *ValkeyReconciler) upsertConfigMap(ctx context.Context, valkey *hyperv1.Valkey) error {
 	logger := log.FromContext(ctx)
 
 	logger.Info("upserting configmap")
 
-	defaultConfTmpl, err := scripts.ReadFile("scripts/valkey.conf")
+	conf, err := renderValkeyConf(valkey)
 	if err != nil {
-		logger.Error(err, "failed to read valkey.conf")
-		return err
-	}
-	confTmpl, err := template.New("valkey.conf").Parse(string(defaultConfTmpl))
-	if err != nil {
-		logger.Error(err, "failed to parse valkey.conf")
-		return err
-	}
-	conf := &bytes.Buffer{}
-	if err := confTmpl.Execute(conf, valkey); err != nil {
-		logger.Error(err, "failed to execute valkey.conf")
+		logger.Error(err, "failed to render valkey.conf")
 		return err
 	}
 	pingReadinessLocal, err := scripts.ReadFile("scripts/ping_readiness_local.sh")
@@ -553,7 +589,7 @@ func (r *ValkeyReconciler) upsertConfigMap(ctx context.Context, valkey *hyperv1.
 			Labels:    labels(valkey),
 		},
 		Data: map[string]string{
-			"valkey.conf":             conf.String(),
+			"valkey.conf":             conf,
 			"ping_readiness_local.sh": string(pingReadinessLocal),
 			"ping_liveness_local.sh":  string(pingLivenessLocal),
 		},
@@ -2522,7 +2558,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels:      labels(valkey),
-					Annotations: annotations(valkey),
+					Annotations: podAnnotations(valkey),
 				},
 				Spec: corev1.PodSpec{
 					ServiceAccountName: valkey.Name,
@@ -2878,6 +2914,9 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	}
 	if !equality.Semantic.DeepEqual(existingSts.Spec.Template.Spec.ImagePullSecrets, sts.Spec.Template.Spec.ImagePullSecrets) {
 		updateReasons = append(updateReasons, "imagePullSecrets")
+	}
+	if existingSts.Spec.Template.Annotations[userConfigHashAnnotation] != sts.Spec.Template.Annotations[userConfigHashAnnotation] {
+		updateReasons = append(updateReasons, "config")
 	}
 
 	desiredReplicas := valkey.Spec.Shards * (valkey.Spec.Replicas + 1)
