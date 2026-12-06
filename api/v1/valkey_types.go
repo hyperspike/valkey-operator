@@ -47,7 +47,10 @@ type ValkeySpec struct {
 	// +kubebuilder:default:=0
 	Replicas int32 `json:"replicas,omitempty"`
 
-	// Turn on an init container to set permissions on the persistent volume
+	// Turn on an init container to set permissions on the persistent volume.
+	// The init container runs as root, so it can't run under the "restricted"
+	// Pod Security Standard. Most volumes don't need it: the pods set fsGroup,
+	// which makes the volume writable for the valkey user.
 	// +kubebuilder:default:=false
 	// +optional
 	VolumePermissions bool `json:"volumePermissions,omitempty"`
@@ -128,6 +131,26 @@ type ValkeySpec struct {
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 
+	// Image Pull Secrets
+	// +optional
+	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+
+	// Modules to load at startup via loadmodule directive.
+	// +optional
+	Modules []ModuleConfig `json:"modules,omitempty"`
+
+	// ExtraConfig is appended verbatim to the end of valkey.conf.
+	// Use for arbitrary directives like maxmemory, maxmemory-policy or
+	// appendonly. Single-value directives override the defaults. Multi-value
+	// directives such as save are added to the default rules instead of
+	// replacing them: start with `save ""` to clear the defaults first.
+	// Changing this field rolls the pods.
+	//
+	// The operator relies on dir, port, cluster-enabled and the tls-* settings.
+	// Overriding them can break the cluster.
+	// +optional
+	ExtraConfig string `json:"extraConfig,omitempty"`
+
 	// Which endpoint is shown as the preferred endpoint valid values are 'ip', 'hostname', or 'unknown-endpoint'.
 	// +kubebuilder:default:="ip"
 	// +kubebuilder:validation:Enum=ip;hostname;unknown-endpoint
@@ -144,6 +167,17 @@ type ValkeySpec struct {
 	// +kubebuilder:default:=false
 	// +optional
 	PlatformManagedSecurityContext bool `json:"platformManagedSecurityContext,omitempty"`
+}
+
+// ModuleConfig defines a Valkey module to load at startup.
+type ModuleConfig struct {
+	// Path to the module shared library.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:Pattern=`^[^\s]+$`
+	Path string `json:"path"`
+	// Args are optional arguments passed to the module at load time.
+	// +optional
+	Args []string `json:"args,omitempty"`
 }
 
 // ExternalAccess defines the external access configuration

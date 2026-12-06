@@ -223,9 +223,60 @@ spec:
                     - Proxy
                     type: string
                 type: object
+              extraConfig:
+                description: |-
+                  ExtraConfig is appended verbatim to the end of valkey.conf.
+                  Use for arbitrary directives like maxmemory, maxmemory-policy or
+                  appendonly. Single-value directives override the defaults. Multi-value
+                  directives such as save are added to the default rules instead of
+                  replacing them: start with `save ""` to clear the defaults first.
+                  Changing this field rolls the pods.
+
+                  The operator relies on dir, port, cluster-enabled and the tls-* settings.
+                  Overriding them can break the cluster.
+                type: string
               image:
                 description: Image to use
                 type: string
+              imagePullSecrets:
+                description: Image Pull Secrets
+                items:
+                  description: |-
+                    LocalObjectReference contains enough information to let you locate the
+                    referenced object inside the same namespace.
+                  properties:
+                    name:
+                      default: ""
+                      description: |-
+                        Name of the referent.
+                        This field is effectively required, but due to backwards compatibility is
+                        allowed to be empty. Instances of this type with an empty value here are
+                        almost certainly wrong.
+                        More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                      type: string
+                  type: object
+                  x-kubernetes-map-type: atomic
+                type: array
+              modules:
+                description: Modules to load at startup via loadmodule directive.
+                items:
+                  description: ModuleConfig defines a Valkey module to load at startup.
+                  properties:
+                    args:
+                      description: Args are optional arguments passed to the module
+                        at load time.
+                      items:
+                        type: string
+                      type: array
+                    path:
+                      description: Path to the module shared library.
+                      minLength: 1
+                      pattern: ^[^\s]+$
+                      type: string
+                  required:
+                  - path
+                  type: object
+                type: array
               nodeSelector:
                 additionalProperties:
                   type: string
@@ -864,8 +915,11 @@ spec:
                 type: array
               volumePermissions:
                 default: false
-                description: Turn on an init container to set permissions on the persistent
-                  volume
+                description: |-
+                  Turn on an init container to set permissions on the persistent volume.
+                  The init container runs as root, so it can't run under the "restricted"
+                  Pod Security Standard. Most volumes don't need it: the pods set fsGroup,
+                  which makes the volume writable for the valkey user.
                 type: boolean
             type: object
           status:

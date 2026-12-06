@@ -20,9 +20,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -339,10 +341,60 @@ func componentSelector(valkey *hyperv1.Valkey, component string) map[string]stri
 	return l
 }
 
+// resolveEndpointType returns the effective cluster endpoint type for a Valkey CR.
+// TLS always implies hostname. When not set, ip is the default.
+func resolveEndpointType(valkey *hyperv1.Valkey) string {
+	if valkey.Spec.TLS {
+		return "hostname"
+	}
+	if valkey.Spec.ClusterPreferredEndpointType != "" {
+		return valkey.Spec.ClusterPreferredEndpointType
+	}
+	return "ip"
+}
+
+// valkeyCommand is the valkey-server command line. With hostname endpoints
+// (set explicitly, or implied by TLS) each node announces its stable per-pod
+// DNS name, which kubelet expands from POD_NAME; without it valkey reports
+// "?" as the endpoint and clients can't reach the node.
+//
+// The auth and anonymous command lines are kept exactly as they were before
+// the announce flag was added, so clusters on ip endpoints don't restart on
+// upgrade.
+func valkeyCommand(valkey *hyperv1.Valkey) []string {
+	var cmd []string
+	if valkey.Spec.AnonymousAuth {
+		cmd = []string{
+			"valkey-server",
+			valkeyConfPath,
+			"--protected-mode", "no",
+		}
+	} else {
+		cmd = []string{
+			"valkey-server",
+			valkeyConfPath,
+			"--requirepass", "$(VALKEY_PASSWORD)",
+			"--primaryauth", "$(VALKEY_PASSWORD)",
+		}
+	}
+	if resolveEndpointType(valkey) == "hostname" {
+		cmd = append(cmd, "--cluster-announce-hostname",
+			fmt.Sprintf("$(POD_NAME).%s-headless.%s.svc.%s", valkey.Name, valkey.Namespace, valkey.Spec.ClusterDomain))
+	}
+	return cmd
+}
+
 func labels(valkey *hyperv1.Valkey) map[string]string {
-	l := maps.Clone(valkey.Labels)
-	if l == nil {
-		l = map[string]string{}
+	l := make(map[string]string)
+	for k, v := range valkey.Labels {
+		// Skip applyset ownership labels — these are injected by tools like
+		// KRO, ArgoCD, or kubectl apply --prune. Propagating them to child
+		// resources (Services, StatefulSets) causes the tool to treat those
+		// children as managed, leading to unintended pruning.
+		if strings.HasPrefix(k, "applyset.kubernetes.io/") {
+			continue
+		}
+		l[k] = v
 	}
 	l["app.kubernetes.io/name"] = Valkey
 	l["app.kubernetes.io/instance"] = valkey.Name
@@ -350,8 +402,50 @@ func labels(valkey *hyperv1.Valkey) map[string]string {
 	return l
 }
 
+// annotations returns the Valkey CR's annotations, filtering out
+// applyset.kubernetes.io/* entries for the same reason as labels().
 func annotations(valkey *hyperv1.Valkey) map[string]string {
-	return valkey.Annotations
+	if len(valkey.Annotations) == 0 {
+		return nil
+	}
+	a := make(map[string]string, len(valkey.Annotations))
+	for k, v := range valkey.Annotations {
+		if strings.HasPrefix(k, "applyset.kubernetes.io/") {
+			continue
+		}
+		a[k] = v
+	}
+	if len(a) == 0 {
+		return nil
+	}
+	return a
+}
+
+// userConfigHashAnnotation records a hash of the user-supplied parts of
+// valkey.conf (modules and extraConfig) on the pod template. valkey.conf is
+// mounted with subPath, so running pods never see a ConfigMap change; a new
+// hash rolls the pods instead.
+const userConfigHashAnnotation = "hyperspike.io/user-config-hash"
+
+// podAnnotations returns the StatefulSet pod template annotations. The config
+// hash is only set when modules or extraConfig are used, so clusters that use
+// neither keep an unchanged pod template across operator upgrades.
+func podAnnotations(valkey *hyperv1.Valkey) map[string]string {
+	a := annotations(valkey)
+	if len(valkey.Spec.Modules) == 0 && valkey.Spec.ExtraConfig == "" {
+		return a
+	}
+	var b strings.Builder
+	for _, m := range valkey.Spec.Modules {
+		b.WriteString("module\x00" + m.Path + "\x00" + strings.Join(m.Args, "\x00") + "\x00")
+	}
+	b.WriteString("extra\x00" + valkey.Spec.ExtraConfig)
+	sum := sha256.Sum256([]byte(b.String()))
+	if a == nil {
+		a = map[string]string{}
+	}
+	a[userConfigHashAnnotation] = hex.EncodeToString(sum[:8])
+	return a
 }
 
 func (r *ValkeyReconciler) getCACertificate(ctx context.Context, valkey *hyperv1.Valkey) (string, error) {
@@ -494,24 +588,33 @@ func (r *ValkeyReconciler) upsertService(ctx context.Context, valkey *hyperv1.Va
 	return nil
 }
 
+// renderValkeyConf renders valkey.conf from the embedded template.
+func renderValkeyConf(valkey *hyperv1.Valkey) (string, error) {
+	tmpl, err := scripts.ReadFile("scripts/valkey.conf")
+	if err != nil {
+		return "", fmt.Errorf("reading valkey.conf: %w", err)
+	}
+	confTmpl, err := template.New("valkey.conf").Funcs(template.FuncMap{
+		"endpointType": resolveEndpointType,
+	}).Parse(string(tmpl))
+	if err != nil {
+		return "", fmt.Errorf("parsing valkey.conf: %w", err)
+	}
+	conf := &bytes.Buffer{}
+	if err := confTmpl.Execute(conf, valkey); err != nil {
+		return "", fmt.Errorf("executing valkey.conf: %w", err)
+	}
+	return conf.String(), nil
+}
+
 func (r *ValkeyReconciler) upsertConfigMap(ctx context.Context, valkey *hyperv1.Valkey) error {
 	logger := log.FromContext(ctx)
 
 	logger.Info("upserting configmap")
 
-	defaultConfTmpl, err := scripts.ReadFile("scripts/valkey.conf")
+	conf, err := renderValkeyConf(valkey)
 	if err != nil {
-		logger.Error(err, "failed to read valkey.conf")
-		return err
-	}
-	confTmpl, err := template.New("valkey.conf").Parse(string(defaultConfTmpl))
-	if err != nil {
-		logger.Error(err, "failed to parse valkey.conf")
-		return err
-	}
-	conf := &bytes.Buffer{}
-	if err := confTmpl.Execute(conf, valkey); err != nil {
-		logger.Error(err, "failed to execute valkey.conf")
+		logger.Error(err, "failed to render valkey.conf")
 		return err
 	}
 	pingReadinessLocal, err := scripts.ReadFile("scripts/ping_readiness_local.sh")
@@ -531,7 +634,7 @@ func (r *ValkeyReconciler) upsertConfigMap(ctx context.Context, valkey *hyperv1.
 			Labels:    labels(valkey),
 		},
 		Data: map[string]string{
-			"valkey.conf":             conf.String(),
+			"valkey.conf":             conf,
 			"ping_readiness_local.sh": string(pingReadinessLocal),
 			"ping_liveness_local.sh":  string(pingLivenessLocal),
 		},
@@ -1424,10 +1527,12 @@ func (r *ValkeyReconciler) upsertExternalAccessProxyDeployment(ctx context.Conte
 					Labels: proxyLabels,
 				},
 				Spec: corev1.PodSpec{
+					ImagePullSecrets: valkey.Spec.ImagePullSecrets,
 					Containers: []corev1.Container{
 						{
-							Name:  "envoy",
-							Image: image,
+							Name:            "envoy",
+							Image:           image,
+							SecurityContext: proxySecurityContext(valkey),
 							Args: []string{
 								"-c", "/etc/envoy.yaml",
 							},
@@ -2451,6 +2556,34 @@ func getSupplementalGroups(valkey *hyperv1.Valkey) []int64 {
 	return []int64{}
 }
 
+// envoyUID is the envoy user in the upstream Envoy image. Running as it
+// directly (rather than as root, which the image's entrypoint then drops)
+// lets the proxy run under the "restricted" Pod Security Standard.
+const envoyUID int64 = 101
+
+// capabilityAll drops every Linux capability.
+const capabilityAll corev1.Capability = "ALL"
+
+// proxySecurityContext is the Envoy container's securityContext. With
+// platformManagedSecurityContext the UID and runAsNonRoot are left to the
+// platform: the Envoy image's default user is root, so forcing runAsNonRoot
+// without a UID would stop the container on any platform that doesn't
+// assign one.
+func proxySecurityContext(valkey *hyperv1.Valkey) *corev1.SecurityContext {
+	sc := &corev1.SecurityContext{
+		AllowPrivilegeEscalation: func(b bool) *bool { return &b }(false),
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{capabilityAll}},
+		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+	}
+	if !valkey.Spec.PlatformManagedSecurityContext {
+		uid := envoyUID
+		sc.RunAsNonRoot = func(b bool) *bool { return &b }(true)
+		sc.RunAsUser = &uid
+		sc.RunAsGroup = &uid
+	}
+	return sc
+}
+
 func getSELinuxOptions(valkey *hyperv1.Valkey) *corev1.SELinuxOptions {
 	if valkey.Spec.PlatformManagedSecurityContext {
 		return nil
@@ -2471,10 +2604,9 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 
 	logger.Info("upserting statefulset")
 	tls := "no"
-	endpointType := "ip"
+	endpointType := resolveEndpointType(valkey)
 	if valkey.Spec.TLS {
 		tls = envYes
-		endpointType = "hostname"
 	}
 	image := r.GlobalConfig.ValkeyImage
 	if valkey.Spec.Image != "" {
@@ -2499,7 +2631,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels:      labels(valkey),
-					Annotations: annotations(valkey),
+					Annotations: podAnnotations(valkey),
 				},
 				Spec: corev1.PodSpec{
 					ServiceAccountName: valkey.Name,
@@ -2529,8 +2661,9 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 							},
 						},
 					},
-					Tolerations:  valkey.Spec.Tolerations,
-					NodeSelector: valkey.Spec.NodeSelector,
+					Tolerations:      valkey.Spec.Tolerations,
+					NodeSelector:     valkey.Spec.NodeSelector,
+					ImagePullSecrets: valkey.Spec.ImagePullSecrets,
 					Containers: []corev1.Container{
 						{
 							Image: image,
@@ -2553,11 +2686,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 							},
 							Name:            Valkey,
 							ImagePullPolicy: corev1.PullIfNotPresent,
-							Command: []string{
-								"valkey-server",
-								valkeyConfPath,
-								"--protected-mode", "no",
-							},
+							Command:         valkeyCommand(valkey),
 							Env: []corev1.EnvVar{
 								{
 									Name: "POD_NAME",
@@ -2792,12 +2921,6 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 				},
 			},
 		})
-		sts.Spec.Template.Spec.Containers[0].Command = []string{
-			"valkey-server",
-			valkeyConfPath,
-			"--requirepass", "$(VALKEY_PASSWORD)",
-			"--primaryauth", "$(VALKEY_PASSWORD)",
-		}
 	}
 	if valkey.Spec.ExternalAccess != nil && valkey.Spec.ExternalAccess.Enabled {
 		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{
@@ -2851,6 +2974,12 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	}
 	if !equality.Semantic.DeepEqual(existingSts.Spec.Template.Spec.Containers[0].Resources, sts.Spec.Template.Spec.Containers[0].Resources) {
 		updateReasons = append(updateReasons, "resources")
+	}
+	if !equality.Semantic.DeepEqual(existingSts.Spec.Template.Spec.ImagePullSecrets, sts.Spec.Template.Spec.ImagePullSecrets) {
+		updateReasons = append(updateReasons, "imagePullSecrets")
+	}
+	if existingSts.Spec.Template.Annotations[userConfigHashAnnotation] != sts.Spec.Template.Annotations[userConfigHashAnnotation] {
+		updateReasons = append(updateReasons, "config")
 	}
 
 	desiredReplicas := valkey.Spec.Shards * (valkey.Spec.Replicas + 1)

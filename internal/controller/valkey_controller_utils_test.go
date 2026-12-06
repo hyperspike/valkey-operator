@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"slices"
+	"strings"
 	"testing"
 
 	hyperspikeiov1 "hyperspike.io/valkey-operator/api/v1"
@@ -52,6 +54,126 @@ func TestLabels(t *testing.T) {
 	}
 	if result2["app.kubernetes.io/component"] != "valkey" {
 		t.Errorf("Expected %v, got %v", "valkey", result["app.kubernetes.io/component"])
+	}
+}
+
+func TestLabelsNilMap(t *testing.T) {
+	valkey := &hyperspikeiov1.Valkey{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-resource",
+			Namespace: "default",
+			// Labels intentionally nil
+		},
+	}
+	result := labels(valkey)
+	if result == nil {
+		t.Fatal("Expected non-nil map, got nil")
+	}
+	if result["app.kubernetes.io/name"] != "valkey" {
+		t.Errorf("Expected %v, got %v", "valkey", result["app.kubernetes.io/name"])
+	}
+	if result["app.kubernetes.io/instance"] != "test-resource" {
+		t.Errorf("Expected %v, got %v", "test-resource", result["app.kubernetes.io/instance"])
+	}
+}
+
+func TestLabelsApplySetFiltering(t *testing.T) {
+	valkey := &hyperspikeiov1.Valkey{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-resource",
+			Namespace: "default",
+			Labels: map[string]string{
+				"app":                            "valkey",
+				"team":                           "platform",
+				"applyset.kubernetes.io/part-of": "applyset-abc123",
+				"applyset.kubernetes.io/id":      "some-id",
+				"applyset.kubernetes.io/tooling": "kro/v0.8.5",
+			},
+		},
+	}
+	result := labels(valkey)
+
+	// User labels should be propagated
+	if result["app"] != "valkey" {
+		t.Errorf("Expected user label 'app' to be propagated, got %v", result["app"])
+	}
+	if result["team"] != "platform" {
+		t.Errorf("Expected user label 'team' to be propagated, got %v", result["team"])
+	}
+
+	// ApplySet labels should NOT be propagated
+	if _, ok := result["applyset.kubernetes.io/part-of"]; ok {
+		t.Error("applyset.kubernetes.io/part-of should not be propagated to child resources")
+	}
+	if _, ok := result["applyset.kubernetes.io/id"]; ok {
+		t.Error("applyset.kubernetes.io/id should not be propagated to child resources")
+	}
+	if _, ok := result["applyset.kubernetes.io/tooling"]; ok {
+		t.Error("applyset.kubernetes.io/tooling should not be propagated to child resources")
+	}
+
+	// Standard labels should still be set
+	if result["app.kubernetes.io/name"] != "valkey" {
+		t.Errorf("Expected %v, got %v", "valkey", result["app.kubernetes.io/name"])
+	}
+}
+
+func TestAnnotationsApplySetFiltering(t *testing.T) {
+	valkey := &hyperspikeiov1.Valkey{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-resource",
+			Namespace: "default",
+			Annotations: map[string]string{
+				"user-annotation": "keep-me",
+				"applyset.kubernetes.io/contains-group-kinds":  "Service,Deployment.apps",
+				"applyset.kubernetes.io/additional-namespaces": "flux-system",
+				"applyset.kubernetes.io/tooling":               "kro/v0.8.5",
+			},
+		},
+	}
+	result := annotations(valkey)
+
+	// User annotations should be propagated
+	if result["user-annotation"] != "keep-me" {
+		t.Errorf("Expected user annotation to be propagated, got %v", result["user-annotation"])
+	}
+
+	// ApplySet annotations should NOT be propagated
+	if _, ok := result["applyset.kubernetes.io/contains-group-kinds"]; ok {
+		t.Error("applyset.kubernetes.io/contains-group-kinds should not be propagated to child resources")
+	}
+	if _, ok := result["applyset.kubernetes.io/additional-namespaces"]; ok {
+		t.Error("applyset.kubernetes.io/additional-namespaces should not be propagated to child resources")
+	}
+}
+
+func TestAnnotationsOnlyApplySet(t *testing.T) {
+	valkey := &hyperspikeiov1.Valkey{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-resource",
+			Namespace: "default",
+			Annotations: map[string]string{
+				"applyset.kubernetes.io/contains-group-kinds": "Service",
+				"applyset.kubernetes.io/tooling":              "kro/v0.8.5",
+			},
+		},
+	}
+	result := annotations(valkey)
+	if result != nil {
+		t.Errorf("Expected nil when all annotations are filtered, got %v", result)
+	}
+}
+
+func TestAnnotationsNil(t *testing.T) {
+	valkey := &hyperspikeiov1.Valkey{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-resource",
+			Namespace: "default",
+		},
+	}
+	result := annotations(valkey)
+	if result != nil {
+		t.Errorf("Expected nil for empty annotations, got %v", result)
 	}
 }
 
@@ -92,6 +214,52 @@ func TestServicePasswordKey(t *testing.T) {
 	}
 }
 
+func TestResolveEndpointType(t *testing.T) {
+	tests := []struct {
+		name     string
+		spec     hyperspikeiov1.ValkeySpec
+		expected string
+	}{
+		{
+			name:     "defaults to ip when nothing is set",
+			spec:     hyperspikeiov1.ValkeySpec{},
+			expected: "ip",
+		},
+		{
+			name:     "respects ClusterPreferredEndpointType=hostname",
+			spec:     hyperspikeiov1.ValkeySpec{ClusterPreferredEndpointType: "hostname"},
+			expected: "hostname",
+		},
+		{
+			name:     "respects ClusterPreferredEndpointType=ip explicitly",
+			spec:     hyperspikeiov1.ValkeySpec{ClusterPreferredEndpointType: "ip"},
+			expected: "ip",
+		},
+		{
+			name:     "TLS overrides ClusterPreferredEndpointType to hostname",
+			spec:     hyperspikeiov1.ValkeySpec{TLS: true, ClusterPreferredEndpointType: "ip"},
+			expected: "hostname",
+		},
+		{
+			name:     "TLS implies hostname even when ClusterPreferredEndpointType is unset",
+			spec:     hyperspikeiov1.ValkeySpec{TLS: true},
+			expected: "hostname",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			valkey := &hyperspikeiov1.Valkey{
+				ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
+				Spec:       tt.spec,
+			}
+			result := resolveEndpointType(valkey)
+			if result != tt.expected {
+				t.Errorf("resolveEndpointType() = %q, want %q", result, tt.expected)
+			}
+		})
+	}
+}
+
 func TestServicePasswordName(t *testing.T) {
 	valkey := &hyperspikeiov1.Valkey{
 		ObjectMeta: metav1.ObjectMeta{
@@ -111,5 +279,166 @@ func TestServicePasswordName(t *testing.T) {
 	result = getServicePasswordName(valkey)
 	if result != "test-password" {
 		t.Errorf("Expected %v, got %v", "test-password", result)
+	}
+}
+
+func TestRenderValkeyConfModulesAndExtraConfig(t *testing.T) {
+	valkey := &hyperspikeiov1.Valkey{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
+		Spec: hyperspikeiov1.ValkeySpec{
+			Modules: []hyperspikeiov1.ModuleConfig{
+				{Path: "/usr/lib/valkey/libsearch.so", Args: []string{"--use-coordinator"}},
+				{Path: "/usr/lib/valkey/libjson.so"},
+			},
+			ExtraConfig: "maxmemory 2gb\nmaxmemory-policy allkeys-lru",
+		},
+	}
+	conf, err := renderValkeyConf(valkey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"\nloadmodule /usr/lib/valkey/libsearch.so --use-coordinator\n",
+		"\nloadmodule /usr/lib/valkey/libjson.so\n",
+		"\nmaxmemory 2gb\nmaxmemory-policy allkeys-lru\n",
+	} {
+		if !strings.Contains(conf, want) {
+			t.Errorf("rendered valkey.conf is missing %q", want)
+		}
+	}
+	// extraConfig must come last so its directives win over the defaults.
+	if strings.LastIndex(conf, "maxmemory-policy") < strings.LastIndex(conf, "cluster-preferred-endpoint-type") {
+		t.Error("extraConfig is not rendered after the operator's own directives")
+	}
+
+	plain, err := renderValkeyConf(&hyperspikeiov1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "test"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(plain, "\nloadmodule ") {
+		t.Error("loadmodule rendered without any modules")
+	}
+}
+
+func TestPodAnnotationsUserConfigHash(t *testing.T) {
+	base := &hyperspikeiov1.Valkey{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Annotations: map[string]string{"keep": "me"}},
+	}
+	if _, ok := podAnnotations(base)[userConfigHashAnnotation]; ok {
+		t.Error("config hash set without modules or extraConfig")
+	}
+
+	withExtra := base.DeepCopy()
+	withExtra.Spec.ExtraConfig = "maxmemory 1gb"
+	a := podAnnotations(withExtra)
+	if a["keep"] != "me" {
+		t.Error("CR annotation dropped from pod annotations")
+	}
+	h1 := a[userConfigHashAnnotation]
+	if h1 == "" {
+		t.Fatal("config hash not set with extraConfig")
+	}
+	if base.Annotations[userConfigHashAnnotation] != "" {
+		t.Error("podAnnotations modified the CR's annotations")
+	}
+
+	changed := withExtra.DeepCopy()
+	changed.Spec.ExtraConfig = "maxmemory 2gb"
+	if podAnnotations(changed)[userConfigHashAnnotation] == h1 {
+		t.Error("config hash did not change with extraConfig")
+	}
+
+	withModule := base.DeepCopy()
+	withModule.Spec.Modules = []hyperspikeiov1.ModuleConfig{{Path: "/m.so"}}
+	if podAnnotations(withModule)[userConfigHashAnnotation] == "" {
+		t.Error("config hash not set with modules")
+	}
+}
+
+func TestValkeyCommandAnnounceHostname(t *testing.T) {
+	const want = "$(POD_NAME).cache-headless.apps.svc.cluster.local"
+	tests := []struct {
+		name     string
+		spec     hyperspikeiov1.ValkeySpec
+		announce bool
+		auth     bool
+	}{
+		{name: "ip with auth", spec: hyperspikeiov1.ValkeySpec{}, auth: true},
+		{name: "ip anonymous", spec: hyperspikeiov1.ValkeySpec{AnonymousAuth: true}},
+		{name: "hostname with auth", spec: hyperspikeiov1.ValkeySpec{ClusterPreferredEndpointType: "hostname"}, announce: true, auth: true},
+		{name: "hostname anonymous", spec: hyperspikeiov1.ValkeySpec{ClusterPreferredEndpointType: "hostname", AnonymousAuth: true}, announce: true},
+		{name: "TLS implies hostname", spec: hyperspikeiov1.ValkeySpec{TLS: true, ClusterPreferredEndpointType: "ip"}, announce: true, auth: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.spec.ClusterDomain = "cluster.local"
+			cmd := valkeyCommand(&hyperspikeiov1.Valkey{
+				ObjectMeta: metav1.ObjectMeta{Name: "cache", Namespace: "apps"},
+				Spec:       tt.spec,
+			})
+			if got := slices.Contains(cmd, "--requirepass"); got != tt.auth {
+				t.Errorf("--requirepass present = %v, want %v: %v", got, tt.auth, cmd)
+			}
+			i := slices.Index(cmd, "--cluster-announce-hostname")
+			if !tt.announce {
+				if i >= 0 {
+					t.Errorf("announce hostname set with ip endpoints: %v", cmd)
+				}
+				return
+			}
+			if i < 0 || i+1 >= len(cmd) {
+				t.Fatalf("announce hostname missing from %v", cmd)
+			}
+			if cmd[i+1] != want {
+				t.Errorf("announce hostname = %q, want %q", cmd[i+1], want)
+			}
+		})
+	}
+}
+
+// The ip command lines must stay byte-for-byte what they were before the
+// announce flag existed, or every cluster restarts on upgrade.
+func TestValkeyCommandUnchangedForIP(t *testing.T) {
+	auth := valkeyCommand(&hyperspikeiov1.Valkey{Spec: hyperspikeiov1.ValkeySpec{}})
+	if want := []string{"valkey-server", valkeyConfPath, "--requirepass", "$(VALKEY_PASSWORD)", "--primaryauth", "$(VALKEY_PASSWORD)"}; !slices.Equal(auth, want) {
+		t.Errorf("auth command = %v, want %v", auth, want)
+	}
+	anon := valkeyCommand(&hyperspikeiov1.Valkey{Spec: hyperspikeiov1.ValkeySpec{AnonymousAuth: true}})
+	if want := []string{"valkey-server", valkeyConfPath, "--protected-mode", "no"}; !slices.Equal(anon, want) {
+		t.Errorf("anonymous command = %v, want %v", anon, want)
+	}
+}
+
+func TestRenderValkeyConfEndpointType(t *testing.T) {
+	tests := []struct {
+		spec hyperspikeiov1.ValkeySpec
+		want string
+	}{
+		{hyperspikeiov1.ValkeySpec{ClusterPreferredEndpointType: "ip"}, "ip"},
+		{hyperspikeiov1.ValkeySpec{ClusterPreferredEndpointType: "hostname"}, "hostname"},
+		{hyperspikeiov1.ValkeySpec{TLS: true, ClusterPreferredEndpointType: "ip"}, "hostname"},
+	}
+	for _, tt := range tests {
+		conf, err := renderValkeyConf(&hyperspikeiov1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "test"}, Spec: tt.spec})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if line := "\ncluster-preferred-endpoint-type " + tt.want + "\n"; !strings.Contains(conf, line) {
+			t.Errorf("spec %+v: conf missing %q", tt.spec, strings.TrimSpace(line))
+		}
+	}
+}
+
+func TestProxySecurityContextPlatformManaged(t *testing.T) {
+	sc := proxySecurityContext(&hyperspikeiov1.Valkey{})
+	if sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot || sc.RunAsUser == nil || *sc.RunAsUser != envoyUID {
+		t.Errorf("default proxy context should run as non-root uid %d: %+v", envoyUID, sc)
+	}
+	sc = proxySecurityContext(&hyperspikeiov1.Valkey{Spec: hyperspikeiov1.ValkeySpec{PlatformManagedSecurityContext: true}})
+	if sc.RunAsNonRoot != nil || sc.RunAsUser != nil || sc.RunAsGroup != nil {
+		t.Errorf("platform-managed proxy context should leave the user to the platform: %+v", sc)
+	}
+	if sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation || sc.SeccompProfile == nil {
+		t.Errorf("platform-managed proxy context lost its hardening: %+v", sc)
 	}
 }
