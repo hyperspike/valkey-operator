@@ -82,6 +82,23 @@ var _ = Describe("Pod Security Standards", func() {
 		Entry("with TLS", "vk-psa-tls", hyperspikeiov1.ValkeySpec{TLS: true}),
 	)
 
+	// The password path used to replace the container command wholesale and
+	// drop the announce flag, so check the StatefulSet as built, not just
+	// valkeyCommand.
+	It("announces pod hostnames with password auth", func() {
+		valkey := create("vk-announce-auth", hyperspikeiov1.ValkeySpec{ClusterPreferredEndpointType: "hostname"})
+		r := newReconciler()
+		Expect(r.validateValkeySpec(valkey)).To(Succeed())
+		Expect(r.upsertStatefulSet(ctx, valkey)).To(Succeed())
+
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "vk-announce-auth", Namespace: "default"}, sts)).To(Succeed())
+		cmd := sts.Spec.Template.Spec.Containers[0].Command
+		Expect(cmd).To(ContainElement("--requirepass"))
+		Expect(cmd).To(ContainElements("--cluster-announce-hostname",
+			"$(POD_NAME).vk-announce-auth-headless.default.svc.cluster.local"))
+	})
+
 	It("the proxy pods meet restricted", func() {
 		valkey := create("vk-psa-proxy", hyperspikeiov1.ValkeySpec{
 			ExternalAccess: &hyperspikeiov1.ExternalAccess{Enabled: true, Type: "Proxy"},

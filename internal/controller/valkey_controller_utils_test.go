@@ -356,20 +356,89 @@ func TestPodAnnotationsUserConfigHash(t *testing.T) {
 }
 
 func TestValkeyCommandAnnounceHostname(t *testing.T) {
-	valkey := &hyperspikeiov1.Valkey{
-		ObjectMeta: metav1.ObjectMeta{Name: "cache", Namespace: "apps"},
-		Spec:       hyperspikeiov1.ValkeySpec{ClusterDomain: "cluster.local"},
+	const want = "$(POD_NAME).cache-headless.apps.svc.cluster.local"
+	tests := []struct {
+		name     string
+		spec     hyperspikeiov1.ValkeySpec
+		announce bool
+		auth     bool
+	}{
+		{name: "ip with auth", spec: hyperspikeiov1.ValkeySpec{}, auth: true},
+		{name: "ip anonymous", spec: hyperspikeiov1.ValkeySpec{AnonymousAuth: true}},
+		{name: "hostname with auth", spec: hyperspikeiov1.ValkeySpec{ClusterPreferredEndpointType: "hostname"}, announce: true, auth: true},
+		{name: "hostname anonymous", spec: hyperspikeiov1.ValkeySpec{ClusterPreferredEndpointType: "hostname", AnonymousAuth: true}, announce: true},
+		{name: "TLS implies hostname", spec: hyperspikeiov1.ValkeySpec{TLS: true, ClusterPreferredEndpointType: "ip"}, announce: true, auth: true},
 	}
-	if slices.Contains(valkeyCommand(valkey), "--cluster-announce-hostname") {
-		t.Error("announce hostname set with ip endpoints")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.spec.ClusterDomain = "cluster.local"
+			cmd := valkeyCommand(&hyperspikeiov1.Valkey{
+				ObjectMeta: metav1.ObjectMeta{Name: "cache", Namespace: "apps"},
+				Spec:       tt.spec,
+			})
+			if got := slices.Contains(cmd, "--requirepass"); got != tt.auth {
+				t.Errorf("--requirepass present = %v, want %v: %v", got, tt.auth, cmd)
+			}
+			i := slices.Index(cmd, "--cluster-announce-hostname")
+			if !tt.announce {
+				if i >= 0 {
+					t.Errorf("announce hostname set with ip endpoints: %v", cmd)
+				}
+				return
+			}
+			if i < 0 || i+1 >= len(cmd) {
+				t.Fatalf("announce hostname missing from %v", cmd)
+			}
+			if cmd[i+1] != want {
+				t.Errorf("announce hostname = %q, want %q", cmd[i+1], want)
+			}
+		})
 	}
-	valkey.Spec.ClusterPreferredEndpointType = "hostname"
-	cmd := valkeyCommand(valkey)
-	i := slices.Index(cmd, "--cluster-announce-hostname")
-	if i < 0 || i+1 >= len(cmd) {
-		t.Fatalf("announce hostname missing from %v", cmd)
+}
+
+// The ip command lines must stay byte-for-byte what they were before the
+// announce flag existed, or every cluster restarts on upgrade.
+func TestValkeyCommandUnchangedForIP(t *testing.T) {
+	auth := valkeyCommand(&hyperspikeiov1.Valkey{Spec: hyperspikeiov1.ValkeySpec{}})
+	if want := []string{"valkey-server", valkeyConfPath, "--requirepass", "$(VALKEY_PASSWORD)", "--primaryauth", "$(VALKEY_PASSWORD)"}; !slices.Equal(auth, want) {
+		t.Errorf("auth command = %v, want %v", auth, want)
 	}
-	if want := "$(POD_NAME).cache-headless.apps.svc.cluster.local"; cmd[i+1] != want {
-		t.Errorf("announce hostname = %q, want %q", cmd[i+1], want)
+	anon := valkeyCommand(&hyperspikeiov1.Valkey{Spec: hyperspikeiov1.ValkeySpec{AnonymousAuth: true}})
+	if want := []string{"valkey-server", valkeyConfPath, "--protected-mode", "no"}; !slices.Equal(anon, want) {
+		t.Errorf("anonymous command = %v, want %v", anon, want)
+	}
+}
+
+func TestRenderValkeyConfEndpointType(t *testing.T) {
+	tests := []struct {
+		spec hyperspikeiov1.ValkeySpec
+		want string
+	}{
+		{hyperspikeiov1.ValkeySpec{ClusterPreferredEndpointType: "ip"}, "ip"},
+		{hyperspikeiov1.ValkeySpec{ClusterPreferredEndpointType: "hostname"}, "hostname"},
+		{hyperspikeiov1.ValkeySpec{TLS: true, ClusterPreferredEndpointType: "ip"}, "hostname"},
+	}
+	for _, tt := range tests {
+		conf, err := renderValkeyConf(&hyperspikeiov1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "test"}, Spec: tt.spec})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if line := "\ncluster-preferred-endpoint-type " + tt.want + "\n"; !strings.Contains(conf, line) {
+			t.Errorf("spec %+v: conf missing %q", tt.spec, strings.TrimSpace(line))
+		}
+	}
+}
+
+func TestProxySecurityContextPlatformManaged(t *testing.T) {
+	sc := proxySecurityContext(&hyperspikeiov1.Valkey{})
+	if sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot || sc.RunAsUser == nil || *sc.RunAsUser != envoyUID {
+		t.Errorf("default proxy context should run as non-root uid %d: %+v", envoyUID, sc)
+	}
+	sc = proxySecurityContext(&hyperspikeiov1.Valkey{Spec: hyperspikeiov1.ValkeySpec{PlatformManagedSecurityContext: true}})
+	if sc.RunAsNonRoot != nil || sc.RunAsUser != nil || sc.RunAsGroup != nil {
+		t.Errorf("platform-managed proxy context should leave the user to the platform: %+v", sc)
+	}
+	if sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation || sc.SeccompProfile == nil {
+		t.Errorf("platform-managed proxy context lost its hardening: %+v", sc)
 	}
 }

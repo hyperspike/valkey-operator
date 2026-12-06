@@ -354,15 +354,30 @@ func resolveEndpointType(valkey *hyperv1.Valkey) string {
 }
 
 // valkeyCommand is the valkey-server command line. With hostname endpoints
-// each node announces its stable per-pod DNS name, which kubelet expands from
-// POD_NAME; without it a restarted pod keeps being advertised under its old IP.
+// (set explicitly, or implied by TLS) each node announces its stable per-pod
+// DNS name, which kubelet expands from POD_NAME; without it valkey reports
+// "?" as the endpoint and clients can't reach the node.
+//
+// The auth and anonymous command lines are kept exactly as they were before
+// the announce flag was added, so clusters on ip endpoints don't restart on
+// upgrade.
 func valkeyCommand(valkey *hyperv1.Valkey) []string {
-	cmd := []string{
-		"valkey-server",
-		valkeyConfPath,
-		"--protected-mode", "no",
+	var cmd []string
+	if valkey.Spec.AnonymousAuth {
+		cmd = []string{
+			"valkey-server",
+			valkeyConfPath,
+			"--protected-mode", "no",
+		}
+	} else {
+		cmd = []string{
+			"valkey-server",
+			valkeyConfPath,
+			"--requirepass", "$(VALKEY_PASSWORD)",
+			"--primaryauth", "$(VALKEY_PASSWORD)",
+		}
 	}
-	if valkey.Spec.ClusterPreferredEndpointType == "hostname" {
+	if resolveEndpointType(valkey) == "hostname" {
 		cmd = append(cmd, "--cluster-announce-hostname",
 			fmt.Sprintf("$(POD_NAME).%s-headless.%s.svc.%s", valkey.Name, valkey.Namespace, valkey.Spec.ClusterDomain))
 	}
@@ -579,7 +594,9 @@ func renderValkeyConf(valkey *hyperv1.Valkey) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("reading valkey.conf: %w", err)
 	}
-	confTmpl, err := template.New("valkey.conf").Parse(string(tmpl))
+	confTmpl, err := template.New("valkey.conf").Funcs(template.FuncMap{
+		"endpointType": resolveEndpointType,
+	}).Parse(string(tmpl))
 	if err != nil {
 		return "", fmt.Errorf("parsing valkey.conf: %w", err)
 	}
@@ -2547,15 +2564,20 @@ const envoyUID int64 = 101
 // capabilityAll drops every Linux capability.
 const capabilityAll corev1.Capability = "ALL"
 
+// proxySecurityContext is the Envoy container's securityContext. With
+// platformManagedSecurityContext the UID and runAsNonRoot are left to the
+// platform: the Envoy image's default user is root, so forcing runAsNonRoot
+// without a UID would stop the container on any platform that doesn't
+// assign one.
 func proxySecurityContext(valkey *hyperv1.Valkey) *corev1.SecurityContext {
 	sc := &corev1.SecurityContext{
 		AllowPrivilegeEscalation: func(b bool) *bool { return &b }(false),
 		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{capabilityAll}},
-		RunAsNonRoot:             func(b bool) *bool { return &b }(true),
 		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 	}
 	if !valkey.Spec.PlatformManagedSecurityContext {
 		uid := envoyUID
+		sc.RunAsNonRoot = func(b bool) *bool { return &b }(true)
 		sc.RunAsUser = &uid
 		sc.RunAsGroup = &uid
 	}
@@ -2899,12 +2921,6 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 				},
 			},
 		})
-		sts.Spec.Template.Spec.Containers[0].Command = []string{
-			"valkey-server",
-			valkeyConfPath,
-			"--requirepass", "$(VALKEY_PASSWORD)",
-			"--primaryauth", "$(VALKEY_PASSWORD)",
-		}
 	}
 	if valkey.Spec.ExternalAccess != nil && valkey.Spec.ExternalAccess.Enabled {
 		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{

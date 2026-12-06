@@ -140,7 +140,14 @@ type ValkeySpec struct {
 	Modules []ModuleConfig `json:"modules,omitempty"`
 
 	// ExtraConfig is appended verbatim to the end of valkey.conf.
-	// Use for arbitrary directives like maxmemory, save, appendonly, etc.
+	// Use for arbitrary directives like maxmemory, maxmemory-policy or
+	// appendonly. Single-value directives override the defaults. Multi-value
+	// directives such as save are added to the default rules instead of
+	// replacing them: start with `save ""` to clear the defaults first.
+	// Changing this field rolls the pods.
+	//
+	// The operator relies on dir, port, cluster-enabled and the tls-* settings.
+	// Overriding them can break the cluster.
 	// +optional
 	ExtraConfig string `json:"extraConfig,omitempty"`
 
@@ -165,6 +172,8 @@ type ValkeySpec struct {
 // ModuleConfig defines a Valkey module to load at startup.
 type ModuleConfig struct {
 	// Path to the module shared library.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:Pattern=`^[^\s]+$`
 	Path string `json:"path"`
 	// Args are optional arguments passed to the module at load time.
 	// +optional
