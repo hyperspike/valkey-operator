@@ -294,11 +294,11 @@ func TestCoversAllSlots(t *testing.T) {
 func TestClusterConverged(t *testing.T) {
 	a := &valkeyNode{name: "a", id: "a", knownIDs: map[string]bool{"a": true, "b": true}}
 	b := &valkeyNode{name: "b", id: "b", knownIDs: map[string]bool{"b": true}}
-	if err := clusterConverged([]*valkeyNode{a, b}); err == nil {
+	if err := clusterConverged([]*valkeyNode{a, b}, true); err == nil {
 		t.Fatal("b does not know a yet; want not ready")
 	}
 	b.knownIDs["a"] = true
-	if err := clusterConverged([]*valkeyNode{a, b}); err != nil {
+	if err := clusterConverged([]*valkeyNode{a, b}, true); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -620,5 +620,28 @@ func TestReadInfo(t *testing.T) {
 	syncing := &valkeyNode{}
 	if err := syncing.readInfo("role:slave\r\nmaster_link_status:up\r\nmaster_sync_in_progress:1\r\n"); err != nil || syncing.synced {
 		t.Fatalf("syncing replica: synced=%v err=%v", syncing.synced, err)
+	}
+}
+
+// After every pod restarts at once the nodes know each other's IDs at their
+// old addresses: the cluster is not converged until they are told the new ones.
+func TestClusterConvergedStaleAddress(t *testing.T) {
+	a := &valkeyNode{name: "a", id: "a", ip: "10.0.0.20", knownIDs: map[string]bool{"a": true, "b": true},
+		peerAddrs: map[string]string{"b": "10.0.0.11"}}
+	b := &valkeyNode{name: "b", id: "b", ip: "10.0.0.21", knownIDs: map[string]bool{"a": true, "b": true},
+		peerAddrs: map[string]string{"a": "10.0.0.20"}}
+	if !staleAddress(a, b) || staleAddress(b, a) {
+		t.Fatalf("staleAddress: a→b %v, b→a %v", staleAddress(a, b), staleAddress(b, a))
+	}
+	if err := clusterConverged([]*valkeyNode{a, b}, true); err == nil {
+		t.Fatal("converged with a stale address")
+	}
+	// LoadBalancer access announces other addresses: not compared.
+	if err := clusterConverged([]*valkeyNode{a, b}, false); err != nil {
+		t.Fatalf("LoadBalancer addresses compared: %v", err)
+	}
+	a.peerAddrs["b"] = "10.0.0.21"
+	if err := clusterConverged([]*valkeyNode{a, b}, true); err != nil {
+		t.Fatal(err)
 	}
 }

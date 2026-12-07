@@ -287,9 +287,12 @@ spec:
 		ready, err := kubectl("get", "valkey", clusterName, "-o", "jsonpath={.status.ready}")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ready).To(Equal("false"))
+		// Earlier scale-downs retain the removed pods' claims too.
 		pvcs, err := kubectl("get", "pvc", "-l", "app.kubernetes.io/instance="+clusterName, "-o", "name")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(utils.GetNonEmptyLines(pvcs)).To(HaveLen(3))
+		for i := 0; i < 3; i++ {
+			Expect(utils.GetNonEmptyLines(pvcs)).To(ContainElement(fmt.Sprintf("persistentvolumeclaim/valkey-data-%s-%d", clusterName, i)))
+		}
 
 		By("waking the cluster")
 		_, err = kubectl("annotate", "valkey", clusterName, "hyperspike.io/hibernation-")
