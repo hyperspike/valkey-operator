@@ -167,7 +167,7 @@ jobs:
         if-no-files-found: error
         retention-days: 1
   merge:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs:
       - build-and-push-image
     permissions:
