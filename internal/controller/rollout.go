@@ -104,6 +104,12 @@ func (r *ValkeyReconciler) advanceRollout(ctx context.Context, valkey *hyperv1.V
 	if err := r.setPartition(ctx, sts, next); err != nil {
 		return true, err
 	}
+	if valkey.Spec.Standalone {
+		// There is no replica to resync from: the new pod starts empty.
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "Rolling", "Rollout", "%s",
+			fmt.Sprintf("Replacing pod %s-%d; standalone with emptyDir has no replica, so its data is lost", valkey.Name, next))
+		return true, nil
+	}
 	r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Rolling", "Rollout", "%s",
 		fmt.Sprintf("Replacing pod %s-%d; its data is resynced from its shard", valkey.Name, next))
 	return true, nil
@@ -174,8 +180,8 @@ func (r *ValkeyReconciler) replicationBlocked(ctx context.Context, valkey *hyper
 			return fmt.Sprintf("%s reports role %q", pod, f["role"]), nil
 		}
 	}
-	if primaries != int(valkey.Spec.Shards) {
-		return fmt.Sprintf("%d primaries, want %d", primaries, valkey.Spec.Shards), nil
+	if primaries != int(shardCount(valkey)) {
+		return fmt.Sprintf("%d primaries, want %d", primaries, shardCount(valkey)), nil
 	}
 	return "", nil
 }

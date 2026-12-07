@@ -430,7 +430,28 @@ var _ = Describe("Valkey Controller", func() {
 			Entry("retention policy", "vk-val-4", hyperspikeiov1.ValkeySpec{
 				PersistentVolumeClaimRetentionPolicy: &hyperspikeiov1.PVCRetentionPolicy{WhenScaled: "Delete"},
 			}, ""),
+			Entry("standalone", "vk-val-5", hyperspikeiov1.ValkeySpec{Standalone: true}, ""),
+			Entry("standalone with replicas", "vk-val-6", hyperspikeiov1.ValkeySpec{
+				Standalone: true, Replicas: 1,
+			}, "replicas must be 0 when standalone is true"),
 		)
+
+		It("refuses to change standalone after creation", func() {
+			nn := createValkey("vk-standalone-switch", hyperspikeiov1.ValkeySpec{})
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			valkey.Spec.Standalone = true
+			err := k8sClient.Update(ctx, valkey)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("standalone cannot be changed"))
+
+			nn = createValkey("vk-standalone-switch-2", hyperspikeiov1.ValkeySpec{Standalone: true})
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			valkey.Spec.Standalone = false
+			err = k8sClient.Update(ctx, valkey)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("standalone cannot be changed"))
+		})
 
 		It("refuses to add or remove emptyDir after creation", func() {
 			nn := createValkey("vk-emptydir-switch", hyperspikeiov1.ValkeySpec{})

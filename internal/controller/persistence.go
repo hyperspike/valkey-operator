@@ -664,7 +664,7 @@ func (r *ValkeyReconciler) reconcilePersistence(ctx context.Context, valkey *hyp
 		}
 	}
 
-	clients, err := r.persistenceClients(ctx, valkey, int(valkey.Spec.Shards*(valkey.Spec.Replicas+1)))
+	clients, err := r.persistenceClients(ctx, valkey, int(podCount(valkey)))
 	if err != nil {
 		r.updatePersistenceStatus(ctx, valkey)
 		return err

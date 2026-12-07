@@ -236,13 +236,15 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err = r.upsertPodDisruptionBudget(ctx, valkey); err != nil {
 		return ctrl.Result{}, err
 	}
+	// A standalone server has no cluster to drain, bootstrap or balance.
+	standalone := valkey.Spec.Standalone
 	// When the cluster shrinks, move every slot (and its keys) off the pods
 	// that are about to be removed before the StatefulSet deletes them.
 	shrinking, err := r.isShrinking(ctx, valkey)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if shrinking {
+	if shrinking && !standalone {
 		if err = r.initCluster(ctx, valkey); err != nil {
 			// Still roll out unrelated changes (an image fix, say) while the
 			// drain waits, or a broken pod could block its own repair.
@@ -255,12 +257,14 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err = r.upsertStatefulSet(ctx, valkey); err != nil {
 		return ctrl.Result{}, err
 	}
-	if err = r.initCluster(ctx, valkey); err != nil {
-		return r.requeueIfNotReady(ctx, valkey, err)
+	if !standalone {
+		if err = r.initCluster(ctx, valkey); err != nil {
+			return r.requeueIfNotReady(ctx, valkey, err)
+		}
 	}
 	// balanceNodes meets new pods and forgets removed ones, so it runs before
 	// checkState, which requires the cluster to know exactly the desired nodes.
-	if externalType != LoadBalancer {
+	if !standalone && externalType != LoadBalancer {
 		if err := r.balanceNodes(ctx, valkey); err != nil {
 			return r.requeueIfNotReady(ctx, valkey, err)
 		}
@@ -277,7 +281,7 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if externalAccess && externalType == LoadBalancer {
+	if !standalone && externalAccess && externalType == LoadBalancer {
 		if err := r.setClusterAnnounceIp(ctx, valkey); err != nil {
 			return ctrl.Result{RequeueAfter: time.Second * 5}, nil
 		}
@@ -322,8 +326,32 @@ func (r *ValkeyReconciler) isShrinking(ctx context.Context, valkey *hyperv1.Valk
 	if err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: valkey.Name}, sts); err != nil {
 		return false, client.IgnoreNotFound(err)
 	}
-	desired := valkey.Spec.Shards * (valkey.Spec.Replicas + 1)
+	desired := podCount(valkey)
 	return sts.Spec.Replicas != nil && *sts.Spec.Replicas > desired, nil
+}
+
+// shardCount is the number of primaries the Valkey runs. A standalone server
+// always has exactly one, whatever spec.nodes says: nodes defaults to 3, and
+// pinning it on the in-memory spec doesn't hold, because every
+// Status().Update decodes the stored spec back into the object.
+func shardCount(valkey *hyperv1.Valkey) int32 {
+	if valkey.Spec.Standalone {
+		return 1
+	}
+	return valkey.Spec.Shards
+}
+
+// replicaCount is the number of replicas per shard; 0 for standalone.
+func replicaCount(valkey *hyperv1.Valkey) int32 {
+	if valkey.Spec.Standalone {
+		return 0
+	}
+	return valkey.Spec.Replicas
+}
+
+// podCount is the number of pods the Valkey runs.
+func podCount(valkey *hyperv1.Valkey) int32 {
+	return shardCount(valkey) * (replicaCount(valkey) + 1)
 }
 
 func (r *ValkeyReconciler) validateValkeySpec(valkey *hyperv1.Valkey) error {
@@ -405,7 +433,7 @@ func valkeyCommand(valkey *hyperv1.Valkey) []string {
 			"--primaryauth", "$(VALKEY_PASSWORD)",
 		}
 	}
-	if resolveEndpointType(valkey) == "hostname" {
+	if !valkey.Spec.Standalone && resolveEndpointType(valkey) == "hostname" {
 		cmd = append(cmd, "--cluster-announce-hostname",
 			fmt.Sprintf("$(POD_NAME).%s-headless.%s.svc.%s", valkey.Name, valkey.Namespace, valkey.Spec.ClusterDomain))
 	}
@@ -513,7 +541,7 @@ func (r *ValkeyReconciler) checkState(ctx context.Context, valkey *hyperv1.Valke
 
 	// Every node must agree: right after a scale-down a removed node can
 	// linger in some nodes' views while others have already forgotten it.
-	expected := int(valkey.Spec.Shards * (valkey.Spec.Replicas + 1))
+	expected := int(podCount(valkey))
 	pods, err := r.getPodIPs(ctx, valkey)
 	if err != nil {
 		return err
@@ -527,6 +555,14 @@ func (r *ValkeyReconciler) checkState(ctx context.Context, valkey *hyperv1.Valke
 		if err != nil {
 			healthy, reason = false, fmt.Sprintf("%s unreachable: %v", pod, err)
 			break
+		}
+		if valkey.Spec.Standalone {
+			err = vClient.Do(ctx, vClient.B().Ping().Build()).Error()
+			vClient.Close()
+			if err != nil {
+				healthy, reason = false, fmt.Sprintf("%s: ping: %v", pod, err)
+			}
+			continue
 		}
 		info, err := vClient.Do(ctx, vClient.B().ClusterInfo().Build()).ToString()
 		vClient.Close()
@@ -722,12 +758,12 @@ func (r *ValkeyReconciler) GetPassword(ctx context.Context, valkey *hyperv1.Valk
 func (r *ValkeyReconciler) buildCluster(ctx context.Context, valkey *hyperv1.Valkey) (*valkeyCluster, func(), error) {
 
 	nodes, closeNodes, err := r.getClusterNodes(ctx, valkey)
-	shards := make([]*valkeyShard, valkey.Spec.Shards)
-	for i := 0; i < int(valkey.Spec.Shards); i++ {
+	shards := make([]*valkeyShard, shardCount(valkey))
+	for i := 0; i < int(shardCount(valkey)); i++ {
 		shards[i] = &valkeyShard{
 			id:      i,
-			slotMin: i * 16384 / int(valkey.Spec.Shards),
-			slotMax: (i+1)*16384/int(valkey.Spec.Shards) - 1,
+			slotMin: i * 16384 / int(shardCount(valkey)),
+			slotMax: (i+1)*16384/int(shardCount(valkey)) - 1,
 			nodes:   make([]*valkeyNode, 0),
 		}
 	}
@@ -796,7 +832,7 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	// Slot ownership is only changed with a complete view of the cluster.
 	// Acting on a partial one (a pod still starting) is how slots used to be
 	// reassigned to the wrong nodes and left unowned.
-	expectedNodeCount := int(valkey.Spec.Shards * (valkey.Spec.Replicas + 1))
+	expectedNodeCount := int(podCount(valkey))
 	allNodes := make([]*valkeyNode, 0, expectedNodeCount)
 	unreachableRemoved := make([]string, 0)
 	survivors := 0
@@ -884,7 +920,7 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	}
 
 	// Pick each shard's primary among the pods that survive the desired size.
-	primaries, failover := selectPrimaries(allNodes, int(valkey.Spec.Shards), expectedNodeCount)
+	primaries, failover := selectPrimaries(allNodes, int(shardCount(valkey)), expectedNodeCount)
 	for i, primary := range primaries {
 		if primary == nil {
 			return notReadyf("shard %d has no eligible node", i)
@@ -923,7 +959,7 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 
 	// Configure replicas, keeping existing primary/replica pairs where the
 	// shard has room.
-	for node, master := range assignReplicas(allNodes, primaries, expectedNodeCount, int(valkey.Spec.Replicas)) {
+	for node, master := range assignReplicas(allNodes, primaries, expectedNodeCount, int(replicaCount(valkey))) {
 		err = node.client.Do(ctx, node.client.B().ClusterReplicate().NodeId(master.id).Build()).Error()
 		if err != nil {
 			// A primary that was just drained may still be deleting the
@@ -982,7 +1018,7 @@ func (r *ValkeyReconciler) getClusterNodes(ctx context.Context, valkey *hyperv1.
 			logger.Error(err, "failed to extract number from node name")
 			return nil, func() {}, err
 		}
-		shard := num % int(valkey.Spec.Shards)
+		shard := num % int(shardCount(valkey))
 
 		nodes[pod.Name] = &valkeyNode{
 			name:     pod.Name,
@@ -1234,7 +1270,7 @@ func (r *ValkeyReconciler) upsertExternalAccessLBSvc(ctx context.Context, valkey
 
 	logger.Info("upserting external access (NodePort/LoadBalancer)")
 
-	for i := 0; i < int(valkey.Spec.Shards); i++ {
+	for i := 0; i < int(shardCount(valkey)); i++ {
 		podSelector := selectorLabels(valkey)
 		podSelector["apps.kubernetes.io/pod-index"] = fmt.Sprintf("%d", i)
 		svcLabels := labels(valkey)
@@ -1417,7 +1453,7 @@ func (r *ValkeyReconciler) upsertExternalAccessProxySecret(ctx context.Context, 
 	logger.Info("upserting external proxy configmap")
 
 	endpoints := []string{}
-	for i := 0; i < int(valkey.Spec.Shards); i++ {
+	for i := 0; i < int(shardCount(valkey)); i++ {
 		host := fmt.Sprintf("%s-%d.%s-headless.%s.svc", valkey.Name, i, valkey.Name, valkey.Namespace)
 		endpoints = append(endpoints, `        - endpoint:
             address:
@@ -1470,6 +1506,30 @@ func (r *ValkeyReconciler) upsertExternalAccessProxySecret(ctx context.Context, 
           - inline_string: "` + password + `"`
 		upstreamPassword = `            inline_string: "` + password + `"`
 	}
+	// envoy.clusters.redis discovers the topology with CLUSTER SLOTS, which a
+	// standalone server rejects; it is reached as a plain DNS upstream instead.
+	upstreamCluster := `    lb_policy: CLUSTER_PROVIDED
+    load_assignment:
+      cluster_name: redis_cluster
+      endpoints:
+      - lb_endpoints:
+` + strings.Join(endpoints, "\n") + `
+    cluster_type:
+      name: envoy.clusters.redis
+      typed_config:
+        "@type": type.googleapis.com/google.protobuf.Struct
+        value:
+          cluster_refresh_rate: 1s
+          cluster_refresh_timeout: 4s`
+	if valkey.Spec.Standalone {
+		upstreamCluster = `    type: STRICT_DNS
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+      cluster_name: redis_cluster
+      endpoints:
+      - lb_endpoints:
+` + strings.Join(endpoints, "\n")
+	}
 	proxyLabels := labels(valkey)
 	proxyLabels["app.kubernetes.io/component"] = ValkeyProxy
 	secret := &corev1.Secret{
@@ -1504,19 +1564,7 @@ static_resources:
   clusters:
   - name: redis_cluster
     # type: STRICT_DNS  # static
-    lb_policy: CLUSTER_PROVIDED
-    load_assignment:
-      cluster_name: redis_cluster
-      endpoints:
-      - lb_endpoints:
-` + strings.Join(endpoints, "\n") + `
-    cluster_type:
-      name: envoy.clusters.redis
-      typed_config:
-        "@type": type.googleapis.com/google.protobuf.Struct
-        value:
-          cluster_refresh_rate: 1s
-          cluster_refresh_timeout: 4s
+` + upstreamCluster + `
     typed_extension_protocol_options:
       envoy.filters.network.redis_proxy:
         "@type": type.googleapis.com/google.protobuf.Struct
@@ -2137,7 +2185,7 @@ func (r *ValkeyReconciler) balanceNodes(ctx context.Context, valkey *hyperv1.Val
 		//namespace := strings.Split(addrs[0], ".")[1]
 		ids[addr] = id
 	}
-	expectedPodsLen := int(valkey.Spec.Shards * (valkey.Spec.Replicas + 1))
+	expectedPodsLen := int(podCount(valkey))
 	pods, err := r.getPodIPs(ctx, valkey)
 	if err != nil {
 		logger.Error(err, "failed to get pod ips")
@@ -2322,7 +2370,7 @@ func preserveNodesEnv(existing, desired []corev1.EnvVar) {
 
 func getNodeNames(valkey *hyperv1.Valkey) string {
 	var nodes []string
-	for i := 0; i < int(valkey.Spec.Shards)*(int(valkey.Spec.Replicas)+1); i++ {
+	for i := 0; i < int(podCount(valkey)); i++ {
 		nodes = append(nodes, valkey.Name+"-"+fmt.Sprint(i)+"."+valkey.Name+"-headless")
 	}
 	return strings.Join(nodes, " ")
@@ -2681,7 +2729,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 			Labels:    labels(valkey),
 		},
 		Spec: appsv1.StatefulSetSpec{
-			Replicas: func(i int32) *int32 { return &i }(valkey.Spec.Shards * (valkey.Spec.Replicas + 1)),
+			Replicas: func(i int32) *int32 { return &i }(podCount(valkey)),
 			Selector: &metav1.LabelSelector{
 				MatchLabels: selectorLabels(valkey),
 			},
@@ -3049,7 +3097,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		updateReasons = append(updateReasons, "config")
 	}
 
-	desiredReplicas := valkey.Spec.Shards * (valkey.Spec.Replicas + 1)
+	desiredReplicas := podCount(valkey)
 	switch {
 	case holdReplicas && *existingSts.Spec.Replicas > desiredReplicas:
 		// Keep the pods until their slots have moved; apply everything else.
@@ -3346,6 +3394,27 @@ func (r *ValkeyReconciler) setStorageCondition(ctx context.Context, valkey *hype
 		return err
 	}
 	return nil
+}
+
+// UncachedObjects are the types the reconciler reads but never watches. The
+// manager's client reads them straight from the API server: a cached read
+// would start a cluster-wide informer for each type on first use, and while
+// that informer can't sync (missing list/watch RBAC, say) every read blocks
+// for good instead of returning an error. See #404.
+func UncachedObjects() []client.Object {
+	return []client.Object{
+		&corev1.Pod{},
+		&corev1.Service{},
+		&corev1.PersistentVolumeClaim{},
+		&corev1.Secret{},
+		&corev1.ConfigMap{},
+		&corev1.ServiceAccount{},
+		&appsv1.Deployment{},
+		&policyv1.PodDisruptionBudget{},
+		&storagev1.StorageClass{},
+		&certv1.Certificate{},
+		&monitoringv1.ServiceMonitor{},
+	}
 }
 
 // SetupWithManager sets up the controller with the Manager.

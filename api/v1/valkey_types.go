@@ -30,6 +30,8 @@ import (
 // +kubebuilder:validation:XValidation:rule="!has(self.storage) || !has(self.emptyDir)",message="storage and emptyDir are mutually exclusive"
 // +kubebuilder:validation:XValidation:rule="!has(self.emptyDir) || !has(self.persistentVolumeClaimRetentionPolicy)",message="persistentVolumeClaimRetentionPolicy does not apply with emptyDir"
 // +kubebuilder:validation:XValidation:rule="has(self.emptyDir) == has(oldSelf.emptyDir)",message="emptyDir cannot be added or removed after creation: the StatefulSet's volumes are immutable"
+// +kubebuilder:validation:XValidation:rule="!has(self.standalone) || !self.standalone || !has(self.replicas) || self.replicas == 0",message="replicas must be 0 when standalone is true"
+// +kubebuilder:validation:XValidation:rule="(has(self.standalone) && self.standalone) == (has(oldSelf.standalone) && oldSelf.standalone)",message="standalone cannot be changed after creation"
 type ValkeySpec struct {
 	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
@@ -57,6 +59,16 @@ type ValkeySpec struct {
 	//
 	// +kubebuilder:default:=0
 	Replicas int32 `json:"replicas,omitempty"`
+
+	// Standalone runs a single Valkey server with cluster mode disabled
+	// (cluster-enabled no) instead of a Valkey Cluster. The operator deploys
+	// one pod and skips the cluster bootstrap (CLUSTER MEET, slot assignment,
+	// rebalancing and cluster-announce-ip). nodes is ignored (it still shows
+	// in kubectl get, as it defaults to 3) and replicas must be 0. It cannot
+	// be changed after creation.
+	// +kubebuilder:default:=false
+	// +optional
+	Standalone bool `json:"standalone,omitempty"`
 
 	// Turn on an init container to set permissions on the persistent volume.
 	// The init container runs as root, so it can't run under the "restricted"
@@ -107,7 +119,9 @@ type ValkeySpec struct {
 	// PersistentVolumeClaim, for caches that need no persistent storage. The
 	// data survives a container restart but not the pod being deleted or
 	// rescheduled: a rolling update empties every node, unless replicas
-	// take over its slots first. Pair it with persistence mode none.
+	// take over its slots first. A standalone server has no replica, so with
+	// emptyDir every pod template change (image, resources, config) loses all
+	// of its data. Pair it with persistence mode none.
 	//
 	// The volume counts toward the pod's ephemeral-storage limit, or its
 	// memory limit with medium Memory, so size the resources to match.

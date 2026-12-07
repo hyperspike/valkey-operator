@@ -37,6 +37,24 @@ make quickstart TLS=1 PROMETHEUS=1
 make minikube-delete
 ```
 
+### Standalone
+
+A `Valkey` is a Valkey Cluster by default. Set `spec.standalone` to run a single
+server with cluster mode off (`cluster-enabled no`), for clients that don't
+speak the cluster protocol:
+
+```yaml
+apiVersion: hyperspike.io/v1
+kind: Valkey
+metadata:
+  name: valkey
+spec:
+  standalone: true
+```
+
+The operator runs one pod and skips the cluster bootstrap; `nodes` is ignored
+and `replicas` must be 0. `standalone` can't be changed after creation.
+
 ### Persistence
 
 By default each node takes RDB snapshots. Choose a mode with `spec.persistence`:
