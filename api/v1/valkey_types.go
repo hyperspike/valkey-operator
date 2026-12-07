@@ -17,6 +17,7 @@ limitations under the License.
 package v1
 
 import (
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -26,6 +27,9 @@ import (
 
 // ValkeySpec defines the desired state of Valkey
 // +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(self.extraConfig) || !self.extraConfig.matches('(?im)^[ \\t]*(save|appendonly|appendfsync)[ \\t]')",message="extraConfig must not set save, appendonly or appendfsync when persistence is set"
+// +kubebuilder:validation:XValidation:rule="!has(self.storage) || !has(self.emptyDir)",message="storage and emptyDir are mutually exclusive"
+// +kubebuilder:validation:XValidation:rule="!has(self.emptyDir) || !has(self.persistentVolumeClaimRetentionPolicy)",message="persistentVolumeClaimRetentionPolicy does not apply with emptyDir"
+// +kubebuilder:validation:XValidation:rule="has(self.emptyDir) == has(oldSelf.emptyDir)",message="emptyDir cannot be added or removed after creation: the StatefulSet's volumes are immutable"
 type ValkeySpec struct {
 	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
@@ -35,6 +39,12 @@ type ValkeySpec struct {
 
 	// Exporter Image to use
 	ExporterImage string `json:"exporterImage,omitempty"`
+
+	// ExporterResources are the resource requests and limits of the metrics
+	// exporter container. Defaults to 50m CPU and 64Mi memory requested,
+	// 100m and 128Mi limit.
+	// +optional
+	ExporterResources *corev1.ResourceRequirements `json:"exporterResources,omitempty"`
 
 	// Number of shards. Each node is a primary
 	// +kubebuilder:default:=3
@@ -92,6 +102,25 @@ type ValkeySpec struct {
 	// is necessary.
 	// +optional
 	Storage *corev1.PersistentVolumeClaim `json:"storage,omitempty"`
+
+	// EmptyDir keeps the data directory in an emptyDir volume instead of a
+	// PersistentVolumeClaim, for caches that need no persistent storage. The
+	// data survives a container restart but not the pod being deleted or
+	// rescheduled: a rolling update empties every node, unless replicas
+	// take over its slots first. Pair it with persistence mode none.
+	//
+	// The volume counts toward the pod's ephemeral-storage limit, or its
+	// memory limit with medium Memory, so size the resources to match.
+	// Mutually exclusive with storage, and can only be set at creation.
+	// +optional
+	EmptyDir *corev1.EmptyDirVolumeSource `json:"emptyDir,omitempty"`
+
+	// PersistentVolumeClaimRetentionPolicy controls whether the data volumes
+	// are deleted when the Valkey is deleted (whenDeleted) or when the
+	// cluster scales down (whenScaled). Both default to Retain, which keeps
+	// them. Changing it does not restart the pods.
+	// +optional
+	PersistentVolumeClaimRetentionPolicy *PVCRetentionPolicy `json:"persistentVolumeClaimRetentionPolicy,omitempty"`
 
 	// Persistence configures RDB snapshots and the append-only file. When it
 	// is unset the operator leaves persistence alone: RDB snapshots with the
@@ -174,6 +203,25 @@ type ValkeySpec struct {
 	// +kubebuilder:default:=false
 	// +optional
 	PlatformManagedSecurityContext bool `json:"platformManagedSecurityContext,omitempty"`
+}
+
+// PVCRetentionPolicy says what happens to the data volumes when the Valkey
+// is deleted or scaled down.
+type PVCRetentionPolicy struct {
+	// WhenDeleted is Retain or Delete: whether the volumes are deleted
+	// along with the Valkey.
+	// +kubebuilder:validation:Enum=Retain;Delete
+	// +kubebuilder:default:=Retain
+	// +optional
+	WhenDeleted appsv1.PersistentVolumeClaimRetentionPolicyType `json:"whenDeleted,omitempty"`
+
+	// WhenScaled is Retain or Delete: whether the volumes of the pods
+	// removed by a scale-down are deleted. The operator moves their slots
+	// off before the pods go.
+	// +kubebuilder:validation:Enum=Retain;Delete
+	// +kubebuilder:default:=Retain
+	// +optional
+	WhenScaled appsv1.PersistentVolumeClaimRetentionPolicyType `json:"whenScaled,omitempty"`
 }
 
 // PersistenceMode selects how Valkey saves its dataset to disk.

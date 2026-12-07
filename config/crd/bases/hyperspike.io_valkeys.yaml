@@ -95,9 +95,116 @@ spec:
                 - hostname
                 - unknown-endpoint
                 type: string
+              emptyDir:
+                description: |-
+                  EmptyDir keeps the data directory in an emptyDir volume instead of a
+                  PersistentVolumeClaim, for caches that need no persistent storage. The
+                  data survives a container restart but not the pod being deleted or
+                  rescheduled: a rolling update empties every node, unless replicas
+                  take over its slots first. Pair it with persistence mode none.
+
+                  The volume counts toward the pod's ephemeral-storage limit, or its
+                  memory limit with medium Memory, so size the resources to match.
+                  Mutually exclusive with storage, and can only be set at creation.
+                properties:
+                  medium:
+                    description: |-
+                      medium represents what type of storage medium should back this directory.
+                      The default is "" which means to use the node's default medium.
+                      Must be an empty string (default) or Memory.
+                      More info: https://kubernetes.io/docs/concepts/storage/volumes#emptydir
+                    type: string
+                  mode:
+                    description: |-
+                      mode specifies the permission bits for the emptyDir directory, in numeric
+                      notation (e.g., 0755, 01777). Must be a value between 0000 and 01777.
+                      If not specified, defaults to 0777.
+                      This might be in conflict with other options that affect the file
+                      mode, like fsGroup. If fsGroup is specified, the fsGroup permissions
+                      will override the mode specified here.
+                      This field has no effect on Windows.
+                      This field is alpha and requires EmptyDirVolumeMode featuregate to be enabled.
+                    format: int32
+                    type: integer
+                  sizeLimit:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: |-
+                      sizeLimit is the total amount of local storage required for this EmptyDir volume.
+                      The size limit is also applicable for memory medium.
+                      The maximum usage on memory medium EmptyDir would be the minimum value between
+                      the SizeLimit specified here and the sum of memory limits of all containers in a pod.
+                      The default is nil which means that the limit is undefined.
+                      More info: https://kubernetes.io/docs/concepts/storage/volumes#emptydir
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                type: object
               exporterImage:
                 description: Exporter Image to use
                 type: string
+              exporterResources:
+                description: |-
+                  ExporterResources are the resource requests and limits of the metrics
+                  exporter container. Defaults to 50m CPU and 64Mi memory requested,
+                  100m and 128Mi limit.
+                properties:
+                  claims:
+                    description: |-
+                      Claims lists the names of resources, defined in spec.resourceClaims,
+                      that are used by this container.
+
+                      This field depends on the
+                      DynamicResourceAllocation feature gate.
+
+                      This field is immutable. It can only be set for containers.
+                    items:
+                      description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                      properties:
+                        name:
+                          description: |-
+                            Name must match the name of one entry in pod.spec.resourceClaims of
+                            the Pod where this field is used. It makes that resource available
+                            inside a container.
+                          type: string
+                        request:
+                          description: |-
+                            Request is the name chosen for a request in the referenced claim.
+                            If empty, everything from the claim is made available, otherwise
+                            only the result of this request.
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  limits:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: |-
+                      Limits describes the maximum amount of compute resources allowed.
+                      More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                    type: object
+                  requests:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: |-
+                      Requests describes the minimum amount of compute resources required.
+                      If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                      otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                      More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                    type: object
+                type: object
               externalAccess:
                 description: External access configuration
                 properties:
@@ -345,6 +452,33 @@ spec:
                   rule: '!has(self.rdb) || self.mode in [''rdb'', ''rdb+aof'']'
                 - message: aof settings require mode aof or rdb+aof
                   rule: '!has(self.aof) || self.mode in [''aof'', ''rdb+aof'']'
+              persistentVolumeClaimRetentionPolicy:
+                description: |-
+                  PersistentVolumeClaimRetentionPolicy controls whether the data volumes
+                  are deleted when the Valkey is deleted (whenDeleted) or when the
+                  cluster scales down (whenScaled). Both default to Retain, which keeps
+                  them. Changing it does not restart the pods.
+                properties:
+                  whenDeleted:
+                    default: Retain
+                    description: |-
+                      WhenDeleted is Retain or Delete: whether the volumes are deleted
+                      along with the Valkey.
+                    enum:
+                    - Retain
+                    - Delete
+                    type: string
+                  whenScaled:
+                    default: Retain
+                    description: |-
+                      WhenScaled is Retain or Delete: whether the volumes of the pods
+                      removed by a scale-down are deleted. The operator moves their slots
+                      off before the pods go.
+                    enum:
+                    - Retain
+                    - Delete
+                    type: string
+                type: object
               platformManagedSecurityContext:
                 default: false
                 description: |-
@@ -985,6 +1119,13 @@ spec:
                 persistence is set
               rule: '!has(self.persistence) || !has(self.extraConfig) || !self.extraConfig.matches(''(?im)^[
                 \t]*(save|appendonly|appendfsync)[ \t]'')'
+            - message: storage and emptyDir are mutually exclusive
+              rule: '!has(self.storage) || !has(self.emptyDir)'
+            - message: persistentVolumeClaimRetentionPolicy does not apply with emptyDir
+              rule: '!has(self.emptyDir) || !has(self.persistentVolumeClaimRetentionPolicy)'
+            - message: 'emptyDir cannot be added or removed after creation: the StatefulSet''s
+                volumes are immutable'
+              rule: has(self.emptyDir) == has(oldSelf.emptyDir)
           status:
             description: ValkeyStatus defines the observed state of Valkey
             properties:

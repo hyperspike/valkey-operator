@@ -271,6 +271,12 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if !valkey.Status.Ready {
 		return ctrl.Result{RequeueAfter: time.Second * 5}, nil
 	}
+	// A held emptyDir rollout moves one pod further while the cluster is
+	// healthy; the rest of the reconcile still runs meanwhile.
+	rolling, err := r.advanceRollout(ctx, valkey)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	if externalAccess && externalType == LoadBalancer {
 		if err := r.setClusterAnnounceIp(ctx, valkey); err != nil {
 			return ctrl.Result{RequeueAfter: time.Second * 5}, nil
@@ -284,6 +290,9 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 		}
 		return ctrl.Result{}, err
+	}
+	if rolling {
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 
 	return ctrl.Result{}, nil
@@ -833,6 +842,29 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 			}
 		}
 	}
+	// A primary whose pod came back with a new ID still has its data on its
+	// replicas: promote one before the old ID is forgotten.
+	if promote := replicasToPromote(allNodes, stale); len(promote) > 0 {
+		names := make([]string, 0, len(promote))
+		for _, node := range promote {
+			// A TAKEOVER sent by an earlier reconcile may already have
+			// promoted the node before gossip shows it: ask the node itself
+			// rather than send it (and report it) again.
+			if role, err := nodeRole(ctx, node); err == nil && role == "master" {
+				names = append(names, node.name)
+				continue
+			}
+			// TAKEOVER needs no agreement from the old primary, whose ID no
+			// pod has any more.
+			if err := node.client.Do(ctx, node.client.B().ClusterFailover().Takeover().Build()).Error(); err != nil {
+				return fmt.Errorf("promoting %s to replace vanished primary %s: %w", node.name, node.primary, err)
+			}
+			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Failover", "Failover", "%s",
+				fmt.Sprintf("Promoted %s to replace primary %s, whose pod restarted without its data", node.name, node.primary))
+			names = append(names, node.name)
+		}
+		return notReadyf("waiting for %v to take over from vanished primaries", names)
+	}
 	for id := range stale {
 		for _, node := range allNodes {
 			if !node.knownIDs[id] {
@@ -998,6 +1030,11 @@ func (r *ValkeyReconciler) getClusterNodes(ctx context.Context, valkey *hyperv1.
 			parts := strings.Split(line, ":")
 			if parts[0] == "valkey_version" && len(parts) > 1 {
 				node.majorVersion = parseMajorVersion(parts[1])
+			}
+			if parts[0] == "slave_repl_offset" && len(parts) > 1 {
+				if off, err := strconv.ParseInt(parts[1], 10, 64); err == nil {
+					node.replOffset = off
+				}
 			}
 			if parts[0] == "tcp_port" {
 				if port, err := strconv.Atoi(parts[1]); err == nil {
@@ -2370,7 +2407,7 @@ func (r *ValkeyReconciler) exporter(valkey *hyperv1.Valkey) corev1.Container {
 			"/sidecar",
 			"daemon",
 		},
-		Resources: getExporterResourceRequirements(),
+		Resources: getExporterResourceRequirements(valkey),
 		SecurityContext: &corev1.SecurityContext{
 			AllowPrivilegeEscalation: func(b bool) *bool { return &b }(false),
 			Capabilities: &corev1.Capabilities{
@@ -2510,7 +2547,10 @@ func getResourceRequirements(valkey *hyperv1.Valkey) corev1.ResourceRequirements
 	}
 }
 
-func getExporterResourceRequirements() corev1.ResourceRequirements {
+func getExporterResourceRequirements(valkey *hyperv1.Valkey) corev1.ResourceRequirements {
+	if valkey.Spec.ExporterResources != nil {
+		return *valkey.Spec.ExporterResources
+	}
 	return corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{
 			corev1.ResourceCPU:              resource.MustParse("50m"),
@@ -2645,11 +2685,10 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 			Selector: &metav1.LabelSelector{
 				MatchLabels: selectorLabels(valkey),
 			},
-			ServiceName:         valkey.Name + "-headless",
-			PodManagementPolicy: appsv1.ParallelPodManagement,
-			VolumeClaimTemplates: []corev1.PersistentVolumeClaim{
-				generatePVC(valkey),
-			},
+			ServiceName:                          valkey.Name + "-headless",
+			PodManagementPolicy:                  appsv1.ParallelPodManagement,
+			VolumeClaimTemplates:                 volumeClaimTemplates(valkey),
+			PersistentVolumeClaimRetentionPolicy: pvcRetentionPolicy(valkey),
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels:      labels(valkey),
@@ -2853,6 +2892,12 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 			},
 		},
 	}
+	if valkey.Spec.EmptyDir != nil {
+		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, corev1.Volume{
+			Name:         dataVolumeName,
+			VolumeSource: corev1.VolumeSource{EmptyDir: valkey.Spec.EmptyDir.DeepCopy()},
+		})
+	}
 	if valkey.Spec.VolumePermissions {
 		sts.Spec.Template.Spec.InitContainers = []corev1.Container{
 			{
@@ -3014,9 +3059,27 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		sts.Spec.Replicas = &desiredReplicas
 		updateReasons = append(updateReasons, "replicas")
 	}
-	if (valkey.Spec.Prometheus || valkey.Spec.ServiceMonitor) && len(existingSts.Spec.Template.Spec.Containers) == 1 {
-		sts.Spec.Template.Spec.Containers = append(sts.Spec.Template.Spec.Containers, r.exporter(valkey))
-		updateReasons = append(updateReasons, "exporter")
+	// sts already carries the exporter when it is wanted (it was added
+	// above); note when it is added, removed or changed.
+	if reason := exporterChange(existingSts.Spec.Template.Spec.Containers, sts.Spec.Template.Spec.Containers); reason != "" {
+		updateReasons = append(updateReasons, reason)
+	}
+	if !equality.Semantic.DeepEqual(dataEmptyDir(existingSts), dataEmptyDir(sts)) {
+		updateReasons = append(updateReasons, "emptyDir")
+	}
+	desiredPolicy := normalizeRetentionPolicy(sts.Spec.PersistentVolumeClaimRetentionPolicy)
+	policyDiffers := !equality.Semantic.DeepEqual(
+		normalizeRetentionPolicy(existingSts.Spec.PersistentVolumeClaimRetentionPolicy), desiredPolicy)
+	// A server that drops the field (StatefulSetAutoDeletePVC off) stores
+	// Retain whatever is sent; once that is recorded for this generation,
+	// don't update the StatefulSet again for it on every reconcile.
+	if policyDiffers && !retentionPolicyDropped(valkey) {
+		updateReasons = append(updateReasons, "pvcRetentionPolicy")
+	}
+	if !policyDiffers {
+		if err := r.setRetentionPolicyCondition(ctx, valkey, true); err != nil {
+			return err
+		}
 	}
 	if existingSts.Spec.Template.Spec.Containers[0].Image != image {
 		sts.Spec.Template.Spec.Containers[0].Image = image
@@ -3025,59 +3088,22 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		}
 		updateReasons = append(updateReasons, "image")
 	}
-	// generatePVC always yields exactly one claim template (a default one when
-	// spec.storage is unset), so compare against that rather than spec.storage.
-	if len(existingSts.Spec.VolumeClaimTemplates) != 1 {
-		err = fmt.Errorf("statefulset has %d volume claim templates, expected 1; volume claim templates cannot be updated in a statefulset",
-			len(existingSts.Spec.VolumeClaimTemplates))
-		logger.Error(err, "unable to update storage in statefulset")
+	if err := r.checkStorageSpec(ctx, valkey, existingSts); err != nil {
 		return err
-	} else if defaultStorageClass, err := r.defaultStorageClass(ctx); err != nil {
-		// Without the default class a claim template that leaves it unset
-		// can't be compared reliably; skip the check rather than report a
-		// mismatch that isn't there.
-		logger.Error(err, "failed to look up the default storage class; skipping the storage spec check")
-	} else {
-		currentPVCSpec := existingSts.Spec.VolumeClaimTemplates[0].Spec
-		definedPVCSpec := generatePVC(valkey).Spec
-		if definedPVCSpec.VolumeMode == nil {
-			// The default is Filesystem
-			fs := corev1.PersistentVolumeFilesystem
-			definedPVCSpec.VolumeMode = &fs
-		}
-		if definedPVCSpec.StorageClassName == nil {
-			definedPVCSpec.StorageClassName = &defaultStorageClass
-		}
-		if currentPVCSpec.StorageClassName == nil {
-			currentPVCSpec.StorageClassName = &defaultStorageClass
-		}
-		// Volume claim templates are immutable. On a mismatch keep the
-		// existing ones (copied onto sts above) and carry on, so the rest of
-		// the spec and cluster initialization still go through; report the
-		// difference in a status condition instead of failing the reconcile.
-		if err := r.setStorageCondition(ctx, valkey, currentPVCSpec, definedPVCSpec); err != nil {
-			return err
-		}
 	}
-	exporterImage := r.GlobalConfig.SidecarImage
-	if valkey.Spec.ExporterImage != "" {
-		exporterImage = valkey.Spec.ExporterImage
-	}
-	if (valkey.Spec.Prometheus || valkey.Spec.ServiceMonitor) && len(existingSts.Spec.Template.Spec.Containers) > 1 &&
-		existingSts.Spec.Template.Spec.Containers[1].Image != exporterImage {
-		sts.Spec.Template.Spec.Containers[1].Image = exporterImage
-		if err := r.Update(ctx, sts); err != nil {
-			logger.Error(err, "failed to update statefulset exporter image")
-			return err
-		}
-		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Update", "%s",
-			fmt.Sprintf("StatefulSet %s/%s is updated (exporter image)", valkey.Namespace, valkey.Name))
-	}
-
+	holdRollout(valkey, existingSts, sts, updateReasons)
 	if len(updateReasons) > 0 {
 		if err := r.Update(ctx, sts); err != nil {
 			logger.Error(err, "failed to update statefulset")
 			return err
+		}
+		// Update fills sts with what the server stored.
+		if policyDiffers {
+			stored := normalizeRetentionPolicy(sts.Spec.PersistentVolumeClaimRetentionPolicy)
+			if err := r.setRetentionPolicyCondition(ctx, valkey,
+				equality.Semantic.DeepEqual(stored, desiredPolicy)); err != nil {
+				return err
+			}
 		}
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Update", "%s",
 			fmt.Sprintf("StatefulSet %s/%s is updated (%s)",
@@ -3089,6 +3115,136 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	}
 
 	return nil
+}
+
+// checkStorageSpec compares the storage the spec asks for with the
+// StatefulSet's (immutable) volume claim templates. volumeClaimTemplates
+// yields exactly one claim template (a default one when spec.storage is
+// unset) or, with emptyDir, none; compare against that rather than
+// spec.storage.
+func (r *ValkeyReconciler) checkStorageSpec(ctx context.Context, valkey *hyperv1.Valkey, existingSts *appsv1.StatefulSet) error {
+	logger := log.FromContext(ctx)
+	if want := len(volumeClaimTemplates(valkey)); len(existingSts.Spec.VolumeClaimTemplates) != want {
+		err := fmt.Errorf("statefulset has %d volume claim templates, expected %d; volume claim templates cannot be updated in a statefulset",
+			len(existingSts.Spec.VolumeClaimTemplates), want)
+		logger.Error(err, "unable to update storage in statefulset")
+		return err
+	}
+	if valkey.Spec.EmptyDir != nil {
+		// No claim template to compare; a sizeLimit or medium change is
+		// rolled out with the pod template.
+		return nil
+	}
+	defaultStorageClass, err := r.defaultStorageClass(ctx)
+	if err != nil {
+		// Without the default class a claim template that leaves it unset
+		// can't be compared reliably; skip the check rather than report a
+		// mismatch that isn't there.
+		logger.Error(err, "failed to look up the default storage class; skipping the storage spec check")
+		return nil
+	}
+	currentPVCSpec := existingSts.Spec.VolumeClaimTemplates[0].Spec
+	definedPVCSpec := generatePVC(valkey).Spec
+	if definedPVCSpec.VolumeMode == nil {
+		// The default is Filesystem
+		fs := corev1.PersistentVolumeFilesystem
+		definedPVCSpec.VolumeMode = &fs
+	}
+	if definedPVCSpec.StorageClassName == nil {
+		definedPVCSpec.StorageClassName = &defaultStorageClass
+	}
+	if currentPVCSpec.StorageClassName == nil {
+		currentPVCSpec.StorageClassName = &defaultStorageClass
+	}
+	// Volume claim templates are immutable. On a mismatch keep the existing
+	// ones (copied onto the desired StatefulSet) and carry on, so the rest of
+	// the spec and cluster initialization still go through; report the
+	// difference in a status condition instead of failing the reconcile.
+	return r.setStorageCondition(ctx, valkey, currentPVCSpec, definedPVCSpec)
+}
+
+// volumeClaimTemplates returns the StatefulSet's claim templates: the data
+// volume, or none when it is an emptyDir.
+func volumeClaimTemplates(valkey *hyperv1.Valkey) []corev1.PersistentVolumeClaim {
+	if valkey.Spec.EmptyDir != nil {
+		return nil
+	}
+	return []corev1.PersistentVolumeClaim{generatePVC(valkey)}
+}
+
+// pvcRetentionPolicy maps spec.persistentVolumeClaimRetentionPolicy onto the
+// StatefulSet's, filling in Retain for an unset field.
+func pvcRetentionPolicy(valkey *hyperv1.Valkey) *appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy {
+	p := valkey.Spec.PersistentVolumeClaimRetentionPolicy
+	if p == nil || valkey.Spec.EmptyDir != nil {
+		return nil
+	}
+	return normalizeRetentionPolicy(&appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{
+		WhenDeleted: p.WhenDeleted,
+		WhenScaled:  p.WhenScaled,
+	})
+}
+
+// normalizeRetentionPolicy spells out the API server's defaults (Retain for
+// both), so an unset policy compares equal to the one the server stores.
+func normalizeRetentionPolicy(p *appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy) *appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy {
+	out := &appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{
+		WhenDeleted: appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
+		WhenScaled:  appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
+	}
+	if p != nil && p.WhenDeleted != "" {
+		out.WhenDeleted = p.WhenDeleted
+	}
+	if p != nil && p.WhenScaled != "" {
+		out.WhenScaled = p.WhenScaled
+	}
+	return out
+}
+
+// dataEmptyDir returns the data volume's emptyDir source, or nil when the
+// data volume is a claim.
+func dataEmptyDir(sts *appsv1.StatefulSet) *corev1.EmptyDirVolumeSource {
+	for _, v := range sts.Spec.Template.Spec.Volumes {
+		if v.Name == dataVolumeName {
+			return v.EmptyDir
+		}
+	}
+	return nil
+}
+
+// exporterChange names what differs between the existing and desired
+// metrics containers, or returns "" when nothing does.
+func exporterChange(existing, desired []corev1.Container) string {
+	find := func(cs []corev1.Container) *corev1.Container {
+		for i := range cs {
+			if cs[i].Name == Metrics {
+				return &cs[i]
+			}
+		}
+		return nil
+	}
+	have, want := find(existing), find(desired)
+	switch {
+	case have == nil && want == nil:
+		return ""
+	case have == nil:
+		return "exporter added"
+	case want == nil:
+		return "exporter removed"
+	case have.Image != want.Image:
+		return "exporter image"
+	case !equality.Semantic.DeepEqual(have.Resources, want.Resources):
+		return "exporter resources"
+	case !equality.Semantic.DeepEqual(have.Env, want.Env):
+		return "exporter env"
+	case !equality.Semantic.DeepEqual(have.Command, want.Command):
+		return "exporter command"
+	case !equality.Semantic.DeepEqual(have.VolumeMounts, want.VolumeMounts):
+		return "exporter volumeMounts"
+	case !equality.Semantic.DeepEqual(have.SecurityContext, want.SecurityContext):
+		return "exporter securityContext"
+	}
+	return ""
 }
 
 // defaultStorageClass returns the default storage class for the cluster, or
@@ -3104,6 +3260,52 @@ func (r *ValkeyReconciler) defaultStorageClass(ctx context.Context) (string, err
 		}
 	}
 	return "", nil
+}
+
+// ConditionPVCRetentionPolicyApplied reports whether the StatefulSet stores
+// spec.persistentVolumeClaimRetentionPolicy. It is False when the API server
+// drops the field (the StatefulSetAutoDeletePVC feature gate is off).
+const ConditionPVCRetentionPolicyApplied = "PVCRetentionPolicyApplied"
+
+// retentionPolicyDropped reports whether the server was seen dropping the
+// retention policy for the current generation of the spec.
+func retentionPolicyDropped(valkey *hyperv1.Valkey) bool {
+	c := meta.FindStatusCondition(valkey.Status.Conditions, ConditionPVCRetentionPolicyApplied)
+	return c != nil && c.Status == metav1.ConditionFalse && c.ObservedGeneration == valkey.Generation
+}
+
+// setRetentionPolicyCondition records whether the retention policy took
+// effect. A True condition is only written to clear an earlier False one, so
+// Valkeys that never hit the problem don't gain a condition.
+func (r *ValkeyReconciler) setRetentionPolicyCondition(ctx context.Context, valkey *hyperv1.Valkey, applied bool) error {
+	existing := meta.FindStatusCondition(valkey.Status.Conditions, ConditionPVCRetentionPolicyApplied)
+	if applied && existing == nil {
+		return nil
+	}
+	cond := metav1.Condition{
+		Type:               ConditionPVCRetentionPolicyApplied,
+		Status:             metav1.ConditionTrue,
+		Reason:             "Applied",
+		Message:            "the StatefulSet stores spec.persistentVolumeClaimRetentionPolicy",
+		ObservedGeneration: valkey.Generation,
+	}
+	if !applied {
+		cond.Status = metav1.ConditionFalse
+		cond.Reason = "NotSupported"
+		cond.Message = "the API server dropped the StatefulSet's persistentVolumeClaimRetentionPolicy " +
+			"(is the StatefulSetAutoDeletePVC feature gate off?); volume claims are retained"
+	}
+	if !meta.SetStatusCondition(&valkey.Status.Conditions, cond) {
+		return nil
+	}
+	if !applied {
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "PVCRetentionPolicyIgnored", "Reconcile", "%s", cond.Message)
+	}
+	if err := r.Client.Status().Update(ctx, valkey); err != nil {
+		log.FromContext(ctx).Error(err, "Valkey status update failed.")
+		return err
+	}
+	return nil
 }
 
 // ConditionStorageSynced reports whether spec.storage matches the

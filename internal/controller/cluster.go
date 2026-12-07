@@ -51,6 +51,9 @@ type valkeyNode struct {
 	knownIPs map[string]bool
 	// majorVersion is the Valkey major version the node runs (0 if unknown).
 	majorVersion int
+	// replOffset is the replication offset a replica has processed
+	// (slave_repl_offset), 0 for a primary or when unknown.
+	replOffset int64
 }
 
 // isPrimary checks if this node is a primary node for the shard in the Valkey cluster.
