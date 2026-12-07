@@ -57,6 +57,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -126,6 +127,8 @@ type ValkeyReconciler struct {
 
 	// zones caches each Kubernetes node's zone label (see hostZones).
 	zones zoneCache
+	// failovers times the planned failovers of rollouts (see handOffPrimary).
+	failovers failoverTracker
 }
 
 // zoneTTL is how long a node's zone label is trusted before it is read again.
@@ -297,8 +300,8 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if !valkey.Status.Ready {
 		return ctrl.Result{RequeueAfter: time.Second * 5}, nil
 	}
-	// A held emptyDir rollout moves one pod further while the cluster is
-	// healthy; the rest of the reconcile still runs meanwhile.
+	// A held rollout moves one pod further while the cluster is healthy;
+	// the rest of the reconcile still runs meanwhile.
 	rolling, err := r.advanceRollout(ctx, valkey)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -716,6 +719,11 @@ func (r *ValkeyReconciler) upsertConfigMap(ctx context.Context, valkey *hyperv1.
 		logger.Error(err, "failed to read ping_liveness_local.sh")
 		return err
 	}
+	preStop, err := scripts.ReadFile("scripts/prestop.sh")
+	if err != nil {
+		logger.Error(err, "failed to read prestop.sh")
+		return err
+	}
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      valkey.Name,
@@ -726,6 +734,7 @@ func (r *ValkeyReconciler) upsertConfigMap(ctx context.Context, valkey *hyperv1.
 			"valkey.conf":             conf,
 			"ping_readiness_local.sh": string(pingReadinessLocal),
 			"ping_liveness_local.sh":  string(pingLivenessLocal),
+			"prestop.sh":              string(preStop),
 		},
 	}
 	if valkey.Spec.TLS {
@@ -2853,12 +2862,13 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 						SupplementalGroups:  getSupplementalGroups(valkey),
 						Sysctls:             []corev1.Sysctl{},
 					},
-					AutomountServiceAccountToken: func(b bool) *bool { return &b }(false),
-					Affinity:                     podAffinity(valkey),
-					TopologySpreadConstraints:    topologySpreadConstraints(valkey),
-					Tolerations:                  valkey.Spec.Tolerations,
-					NodeSelector:                 valkey.Spec.NodeSelector,
-					ImagePullSecrets:             valkey.Spec.ImagePullSecrets,
+					AutomountServiceAccountToken:  func(b bool) *bool { return &b }(false),
+					TerminationGracePeriodSeconds: ptr.To(terminationGracePeriod(valkey)),
+					Affinity:                      podAffinity(valkey),
+					TopologySpreadConstraints:     topologySpreadConstraints(valkey),
+					Tolerations:                   valkey.Spec.Tolerations,
+					NodeSelector:                  valkey.Spec.NodeSelector,
+					ImagePullSecrets:              valkey.Spec.ImagePullSecrets,
 					Containers: []corev1.Container{
 						{
 							Image: image,
@@ -2911,6 +2921,17 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 								{
 									Name:  "VALKEY_PORT_NUMBER",
 									Value: fmt.Sprintf("%d", ValkeyPort),
+								},
+								{
+									Name:  "VALKEY_PRESTOP_FAILOVER_WAIT",
+									Value: strconv.FormatInt(preStopFailoverWait(valkey), 10),
+								},
+							},
+							Lifecycle: &corev1.Lifecycle{
+								PreStop: &corev1.LifecycleHandler{
+									Exec: &corev1.ExecAction{
+										Command: []string{"sh", "-c", "/scripts/prestop.sh"},
+									},
 								},
 							},
 							Ports: []corev1.ContainerPort{
@@ -3182,6 +3203,12 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	if schedulingChanged(&existingSts.Spec.Template.Spec, &sts.Spec.Template.Spec) {
 		updateReasons = append(updateReasons, "scheduling")
 	}
+	if !equality.Semantic.DeepEqual(existingSts.Spec.Template.Spec.Containers[0].Lifecycle, sts.Spec.Template.Spec.Containers[0].Lifecycle) {
+		updateReasons = append(updateReasons, "lifecycle")
+	}
+	if !equality.Semantic.DeepEqual(existingSts.Spec.Template.Spec.TerminationGracePeriodSeconds, sts.Spec.Template.Spec.TerminationGracePeriodSeconds) {
+		updateReasons = append(updateReasons, "terminationGracePeriod")
+	}
 	if existingSts.Spec.Template.Annotations[userConfigHashAnnotation] != sts.Spec.Template.Annotations[userConfigHashAnnotation] {
 		updateReasons = append(updateReasons, "config")
 	}
@@ -3252,6 +3279,24 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	}
 
 	return nil
+}
+
+// defaultTerminationGracePeriod covers a preStop failover plus a shutdown save.
+const defaultTerminationGracePeriod int64 = 60
+
+// terminationGracePeriod is spec.terminationGracePeriodSeconds, or 60s.
+func terminationGracePeriod(valkey *hyperv1.Valkey) int64 {
+	if p := valkey.Spec.TerminationGracePeriodSeconds; p != nil && *p > 0 {
+		return *p
+	}
+	return defaultTerminationGracePeriod
+}
+
+// preStopFailoverWait is how long the preStop hook waits for a primary's
+// failover: half the grace period, so the shutdown save keeps the rest, and
+// at most 30s.
+func preStopFailoverWait(valkey *hyperv1.Valkey) int64 {
+	return max(1, min(30, terminationGracePeriod(valkey)/2))
 }
 
 // podAffinity is spec.affinity, or by default a preferred anti-affinity that

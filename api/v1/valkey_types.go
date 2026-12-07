@@ -211,6 +211,14 @@ type ValkeySpec struct {
 	// +listMapKey=whenUnsatisfiable
 	TopologySpreadConstraints []corev1.TopologySpreadConstraint `json:"topologySpreadConstraints,omitempty"`
 
+	// TerminationGracePeriodSeconds is how long a pod gets to stop. A
+	// primary first hands its slots to an in-sync replica (its preStop hook
+	// waits up to half of this, at most 30s), then Valkey saves and exits.
+	// Defaults to 60. Changing it rolls the pods.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	TerminationGracePeriodSeconds *int64 `json:"terminationGracePeriodSeconds,omitempty"`
+
 	// Image Pull Secrets
 	// +optional
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
