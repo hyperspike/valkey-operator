@@ -349,6 +349,36 @@ spec:
 		expectAllKeys(password())
 	})
 
+	It("hibernates and wakes with every key", func() {
+		By("hibernating the cluster")
+		_, err := kubectl("annotate", "valkey", clusterName, "hyperspike.io/hibernation=on", "--overwrite")
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func(g Gomega) {
+			names, err := kubectl("get", "pods", "-l", "app.kubernetes.io/instance="+clusterName, "-o", "name")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(utils.GetNonEmptyLines(names)).To(BeEmpty())
+			cond, err := kubectl("get", "valkey", clusterName, "-o",
+				`jsonpath={.status.conditions[?(@.type=="Hibernated")].status}`)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(cond).To(Equal("True"))
+		}, 5*time.Minute, 5*time.Second).Should(Succeed())
+		ready, err := kubectl("get", "valkey", clusterName, "-o", "jsonpath={.status.ready}")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ready).To(Equal("false"))
+		// Earlier scale-downs retain the removed pods' claims too.
+		pvcs, err := kubectl("get", "pvc", "-l", "app.kubernetes.io/instance="+clusterName, "-o", "name")
+		Expect(err).NotTo(HaveOccurred())
+		for i := 0; i < 3; i++ {
+			Expect(utils.GetNonEmptyLines(pvcs)).To(ContainElement(fmt.Sprintf("persistentvolumeclaim/valkey-data-%s-%d", clusterName, i)))
+		}
+
+		By("waking the cluster")
+		_, err = kubectl("annotate", "valkey", clusterName, "hyperspike.io/hibernation-")
+		Expect(err).NotTo(HaveOccurred())
+		waitForCluster(3)
+		expectAllKeys(password())
+	})
+
 	It("runs a standalone server with cluster mode off", func() {
 		manifest := fmt.Sprintf(`apiVersion: hyperspike.io/v1
 kind: Valkey

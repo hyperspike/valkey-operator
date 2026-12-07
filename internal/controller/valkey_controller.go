@@ -185,6 +185,12 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// A hibernating Valkey keeps its objects and volumes but runs no pods,
+	// so nothing below (which reads from or starts the nodes) may run.
+	hibernating, err := r.reconcileHibernation(ctx, valkey)
+	if err != nil || hibernating {
+		return ctrl.Result{}, err
+	}
 
 	// status.persistence must hold the mode the nodes' files are in before
 	// valkey.conf is rendered from it or the pods are rolled.
@@ -840,6 +846,11 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 		}
 	}
 
+	// With LoadBalancer external access the nodes announce the LoadBalancer
+	// IPs, so the address a peer is listed under is not its pod IP.
+	podIPAddrs := valkey.Spec.ExternalAccess == nil || !valkey.Spec.ExternalAccess.Enabled ||
+		valkey.Spec.ExternalAccess.Type != LoadBalancer
+
 	// ensure that all nodes in the cluster are connected to each other
 	for _, node := range connectedNodes {
 		if !node.connected {
@@ -852,7 +863,20 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 			// one it announces (a LoadBalancer IP with external access), not
 			// necessarily its pod IP. knownIPs still catches a handshake that
 			// an earlier MEET to the pod IP started and has not finished.
-			if node == peer || node.knownIDs[peer.id] || node.knownIPs[peer.ip] {
+			//
+			// A known peer listed at an old pod IP is met again at its new
+			// one: Valkey updates the address of a node it already knows when
+			// the handshake reaches it there.
+			if node == peer {
+				continue
+			}
+			if node.knownIDs[peer.id] {
+				if !podIPAddrs || !staleAddress(node, peer) || node.handshakeIPs[peer.ip] {
+					continue
+				}
+				logger.Info("peer moved, meeting it at its new address", "node", node.name,
+					"peer", peer.name, "old", node.peerAddrs[peer.id], "new", peer.ip)
+			} else if node.knownIPs[peer.ip] {
 				continue
 			}
 			if err = node.client.Do(ctx,
@@ -949,7 +973,7 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Forget", "%s",
 			fmt.Sprintf("Node %s removed from %s/%s", id, valkey.Namespace, valkey.Name))
 	}
-	if err := clusterConverged(allNodes); err != nil {
+	if err := clusterConverged(allNodes, podIPAddrs); err != nil {
 		return err
 	}
 
@@ -1055,13 +1079,15 @@ func (r *ValkeyReconciler) getClusterNodes(ctx context.Context, valkey *hyperv1.
 		shard := num % int(shardCount(valkey))
 
 		nodes[pod.Name] = &valkeyNode{
-			name:     pod.Name,
-			shard:    shard,
-			index:    num,
-			ip:       pod.Status.PodIP,
-			host:     pod.Spec.NodeName,
-			knownIDs: map[string]bool{},
-			knownIPs: map[string]bool{},
+			name:         pod.Name,
+			shard:        shard,
+			index:        num,
+			ip:           pod.Status.PodIP,
+			host:         pod.Spec.NodeName,
+			knownIDs:     map[string]bool{},
+			knownIPs:     map[string]bool{},
+			peerAddrs:    map[string]string{},
+			handshakeIPs: map[string]bool{},
 		}
 	}
 	zones := r.hostZones(ctx, nodes)
@@ -1117,14 +1143,18 @@ func (r *ValkeyReconciler) getClusterNodes(ctx context.Context, valkey *hyperv1.
 				logger.Error(fmt.Errorf("invalid cluster node info"), "invalid cluster node info", "line", line)
 				continue
 			}
-			if ip := removePort(parts[1]); ip != "" {
+			ip := removePort(parts[1])
+			if ip != "" {
 				node.knownIPs[ip] = true
 			}
 			flags := strings.Split(parts[2], ",")
 			// A handshake entry carries a random placeholder ID that is
 			// replaced once the MEET completes; it is not a cluster member.
-			if !slices.Contains(flags, "handshake") {
+			if slices.Contains(flags, "handshake") {
+				node.handshakeIPs[ip] = true
+			} else {
 				node.knownIDs[parts[0]] = true
+				node.peerAddrs[parts[0]] = ip
 			}
 			if slices.Contains(flags, "myself") {
 				if !slices.Contains(flags, "master") {
