@@ -372,15 +372,15 @@ func (r *ValkeyReconciler) reconcileSurge(ctx context.Context, valkey *hyperv1.V
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	partition := 0
+	partition := int32(0)
 	if ru := sts.Spec.UpdateStrategy.RollingUpdate; ru != nil && ru.Partition != nil {
-		partition = int(min(*ru.Partition, mainCount))
+		partition = min(*ru.Partition, mainCount)
 	}
 	if sts.Status.ObservedGeneration < sts.Generation {
 		return requeue, nil
 	}
 
-	step := planSurge(byOrdinal(mainNodes, mainCount), byOrdinal(surgeNodes, surgeCount), updated, partition)
+	step := planSurge(byOrdinal(mainNodes, mainCount), byOrdinal(surgeNodes, surgeCount), updated, int(partition))
 	all := make([]*valkeyNode, 0, len(mainNodes)+len(surgeNodes))
 	for _, n := range mainNodes {
 		all = append(all, n)
@@ -393,7 +393,7 @@ func (r *ValkeyReconciler) reconcileSurge(ctx context.Context, valkey *hyperv1.V
 
 // runSurgeStep carries out one planned step and says when to come back.
 func (r *ValkeyReconciler) runSurgeStep(ctx context.Context, valkey *hyperv1.Valkey, step surgeStep, all []*valkeyNode,
-	sts, surgeSts *appsv1.StatefulSet, partition int) (ctrl.Result, error) {
+	sts, surgeSts *appsv1.StatefulSet, partition int32) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 	requeue := ctrl.Result{RequeueAfter: 3 * time.Second}
 	switch step.action {
@@ -438,7 +438,7 @@ func (r *ValkeyReconciler) runSurgeStep(ctx context.Context, valkey *hyperv1.Val
 		}
 		logger.Info("surge: forgot removed node", "id", step.id)
 	case surgeLower:
-		next := int32(partition - 1)
+		next := partition - 1
 		if err := r.setPartition(ctx, sts, next); err != nil {
 			return ctrl.Result{}, err
 		}
