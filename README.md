@@ -208,10 +208,24 @@ curl -sL https://github.com/hyperspike/valkey-operator/releases/download/$LATEST
 
 ### Helm
 
+The chart is published as an OCI artifact:
+
 ```sh
 LATEST=$(curl -s https://api.github.com/repos/hyperspike/valkey-operator/releases/latest | jq -cr .tag_name)
 helm install valkey-operator --namespace valkey-operator-system --create-namespace oci://ghcr.io/hyperspike/valkey-operator --version ${LATEST}-chart
 ```
+
+and in a classic Helm repository, for tools that don't support OCI:
+
+```sh
+LATEST=$(curl -s https://api.github.com/repos/hyperspike/valkey-operator/releases/latest | jq -cr .tag_name)
+helm repo add valkey-operator https://hyperspike.github.io/valkey-operator
+helm repo update
+helm install valkey-operator valkey-operator/valkey-operator --namespace valkey-operator-system --create-namespace --version ${LATEST}-chart
+```
+
+Chart versions carry a `-chart` suffix, which Helm treats as a pre-release:
+pass `--version` (or `--devel`) or Helm won't find one.
 
 ### Verifying the container image
 

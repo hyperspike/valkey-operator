@@ -36,3 +36,4 @@ cilium/
 /sidecar
 valkey-operator/
 valkey-operator-*-chart.tgz
+/gh-pages/

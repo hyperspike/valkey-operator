@@ -268,6 +268,19 @@ helm-package: helm-gen helm ## Package Helm chart
 helm-publish: helm-package ## Publish Helm chart
 	$Q$(HELM) push valkey-operator-$(VERSION)-chart.tgz oci://ghcr.io/hyperspike
 
+# The classic (non-OCI) Helm repository: index.yaml is served from GitHub
+# Pages (the gh-pages branch) and points at the chart attached to the release.
+HELM_REPO_URL ?= https://github.com/hyperspike/valkey-operator/releases/download/$(VERSION)
+HELM_INDEX_DIR ?= gh-pages
+
+helm-index: helm ## Merge the packaged chart into $(HELM_INDEX_DIR)/index.yaml (run helm-package first)
+	$Qtest -f valkey-operator-$(VERSION)-chart.tgz || { echo "valkey-operator-$(VERSION)-chart.tgz not found: run make helm-package"; exit 1; }
+	$Qrm -rf .helm-index && mkdir -p .helm-index $(HELM_INDEX_DIR)
+	$Qcp valkey-operator-$(VERSION)-chart.tgz .helm-index/
+	$Q$(HELM) repo index .helm-index --url $(HELM_REPO_URL) --merge $(HELM_INDEX_DIR)/index.yaml
+	$Qcp .helm-index/index.yaml $(HELM_INDEX_DIR)/index.yaml
+	$Qrm -rf .helm-index
+
 .PHONY: tunnel registry-proxy prometheus-proxy
 tunnel: ## turn on minikube's tunnel to test ingress and get UI access
 	$Q$(MINIKUBE) tunnel -p north
