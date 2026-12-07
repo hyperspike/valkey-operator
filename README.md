@@ -225,6 +225,17 @@ same form as `spec.resources`.
 
 ## Project Distribution
 
+### CRDs
+
+The operator installs and upgrades its CustomResourceDefinitions itself at
+startup, with server-side apply, so the schema always matches the running
+version. That includes Helm installs, where Helm would otherwise never
+upgrade a chart's CRDs. The manifests and the chart still ship the CRDs for
+the first install. When the operator is rolled back, it leaves a CRD that a
+newer version applied untouched. Pass `--install-crds=false` when something
+else manages the CRDs (OLM, say); the operator then needs no RBAC on
+`customresourcedefinitions` beyond what you grant it.
+
 ### Vanilla Kubernetes Manifests
 
 To install the valkey-operator, all you need to do is run the following command:

@@ -311,6 +311,15 @@ var _ = Describe("valkey-operator", Ordered, func() {
 		}
 	})
 
+	It("applies its own CRD at startup", func() {
+		crd, err := kubectl("get", "crd", "valkeys.hyperspike.io", "-o",
+			`jsonpath={.metadata.annotations.hyperspike\.io/operator-version} {.metadata.managedFields[*].manager}`)
+		Expect(err).NotTo(HaveOccurred())
+		f := strings.Fields(crd)
+		Expect(f).NotTo(BeEmpty())
+		Expect(f[1:]).To(ContainElement("valkey-operator"))
+	})
+
 	It("forms a cluster from an unlabeled CR", func() {
 		manifest := fmt.Sprintf(`apiVersion: hyperspike.io/v1
 kind: Valkey
