@@ -211,6 +211,10 @@ type ValkeySpec struct {
 	// +listMapKey=whenUnsatisfiable
 	TopologySpreadConstraints []corev1.TopologySpreadConstraint `json:"topologySpreadConstraints,omitempty"`
 
+	// Rollout configures how pod template changes are rolled out.
+	// +optional
+	Rollout *RolloutSpec `json:"rollout,omitempty"`
+
 	// TerminationGracePeriodSeconds is how long a pod gets to stop. A
 	// primary first hands its slots to an in-sync replica (its preStop hook
 	// waits up to half of this, at most 30s), then Valkey saves and exits.
@@ -255,6 +259,21 @@ type ValkeySpec struct {
 	// +kubebuilder:default:=false
 	// +optional
 	PlatformManagedSecurityContext bool `json:"platformManagedSecurityContext,omitempty"`
+}
+
+// RolloutSpec configures how pod template changes are rolled out.
+type RolloutSpec struct {
+	// Surge, for a cluster with no replicas, starts a temporary emptyDir
+	// replica of every primary (a separate <name>-surge StatefulSet on the
+	// new pod template), fails each shard over to it, rolls the pods, fails
+	// back and removes the temporary pods. Each shard then only pauses for a
+	// graceful failover instead of being down while its pod restarts. It
+	// doubles the pods (and their resource requests) while the rollout runs.
+	// Set it to false to roll the pods one at a time instead. It has no effect
+	// with replicas, which are failed over to directly, or with external
+	// access, whose clients can't reach the temporary pods. Defaults to true.
+	// +optional
+	Surge *bool `json:"surge,omitempty"`
 }
 
 // PVCRetentionPolicy says what happens to the data volumes when the Valkey

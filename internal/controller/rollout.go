@@ -116,6 +116,11 @@ func (r *ValkeyReconciler) advanceRollout(ctx context.Context, valkey *hyperv1.V
 	if next < 0 {
 		next = 0
 	}
+	if surgeEligible(valkey) {
+		// No replica to fail over to: start temporary ones. Reconcile hands
+		// the rollout to reconcileSurge from here on.
+		return true, r.startSurge(ctx, valkey, sts)
+	}
 	if !valkey.Spec.Standalone {
 		if reason, err := r.handOffPrimary(ctx, valkey, sts, int(next)); err != nil || reason != "" {
 			if reason != "" {
@@ -160,7 +165,7 @@ const failoverTimeout = 30 * time.Second
 // replaced yet, or "": the failover is never escalated to a TAKEOVER or a
 // plain delete.
 func (r *ValkeyReconciler) handOffPrimary(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet, idx int) (string, error) {
-	nodes, closeNodes, err := r.getClusterNodes(ctx, valkey)
+	nodes, closeNodes, err := r.getClusterNodes(ctx, valkey, selectorLabels(valkey))
 	defer closeNodes()
 	if err != nil {
 		return "", err

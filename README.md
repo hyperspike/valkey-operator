@@ -134,6 +134,29 @@ toward the pod's `ephemeral-storage` limit (its memory limit with
 when the Valkey is created, and it can't be combined with `storage` or a
 retention policy.
 
+### Rollouts
+
+Changing the pod template (image, resources, config, scheduling, or an
+operator upgrade) rolls the pods one at a time, and only while the cluster is
+healthy and every replica is in sync:
+
+- A primary is never deleted. Before its pod is replaced the operator fails
+  its shard over gracefully (`CLUSTER FAILOVER`) to a synced replica, so a
+  shard pauses for well under a second instead of failing writes until
+  `cluster-node-timeout` promotes a replica.
+- A cluster without replicas gets temporary ones: a `<name>-surge`
+  StatefulSet on the new pod template, with emptyDir storage, starts one pod
+  per primary. Each shard fails over to its surge pod, the pods are rolled,
+  the shards fail back, and the surge pods are removed. This doubles the pods
+  (and their resource requests) while the rollout runs. Set
+  `spec.rollout.surge: false` to roll the pods one at a time instead, with
+  each shard down while its pod restarts. Clusters with external access
+  can't use surge pods, since their clients couldn't reach them.
+- A preStop hook hands a primary's slots to a replica when its pod is
+  deleted or evicted outside a rollout (a node drain, say).
+  `spec.terminationGracePeriodSeconds` (default 60) bounds the handoff and
+  the shutdown save.
+
 ### Scheduling
 
 By default the pods prefer to run on different nodes. `spec.affinity` replaces
