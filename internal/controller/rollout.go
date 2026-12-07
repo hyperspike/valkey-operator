@@ -115,26 +115,26 @@ func (r *ValkeyReconciler) rolloutBlocked(ctx context.Context, valkey *hyperv1.V
 	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(selectorLabels(valkey))); err != nil {
 		return "", err
 	}
-	replicas := int32(0)
+	replicas := 0
 	if sts.Spec.Replicas != nil {
-		replicas = *sts.Spec.Replicas
+		replicas = int(*sts.Spec.Replicas)
 	}
 	seen := 0
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		idx, err := stsPodIndex(pod.Name)
-		if err != nil || int32(idx) >= replicas {
+		if err != nil || idx >= replicas {
 			continue
 		}
 		seen++
 		if pod.DeletionTimestamp != nil || !podReady(pod) {
 			return pod.Name + " is not Ready", nil
 		}
-		if int32(idx) >= partition && pod.Labels[appsv1.ControllerRevisionHashLabelKey] != sts.Status.UpdateRevision {
+		if idx >= int(partition) && pod.Labels[appsv1.ControllerRevisionHashLabelKey] != sts.Status.UpdateRevision {
 			return pod.Name + " has not been updated yet", nil
 		}
 	}
-	if seen != int(replicas) {
+	if seen != replicas {
 		return fmt.Sprintf("%d of %d pods exist", seen, replicas), nil
 	}
 	return r.replicationBlocked(ctx, valkey)
