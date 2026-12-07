@@ -80,6 +80,49 @@ The operator records the mode on each data volume (the
 `hyperspike.io/persistence` annotation). If a Valkey is deleted and recreated
 over its retained volumes, it starts in the recorded mode and switches live.
 
+### Storage
+
+Each node keeps its data on a PersistentVolumeClaim, 8Gi by default. Set
+`spec.storage` to change the claim. Claim templates are immutable, so
+`spec.storage` only takes effect for new Valkeys; a later change is reported in
+the `StorageSynced` condition and otherwise ignored.
+
+The claims outlive the Valkey by default. To delete them along with it, or when
+a scale-down removes their pods, set a retention policy. Changing it does not
+restart the pods:
+
+```yaml
+spec:
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Delete   # Retain | Delete (default: Retain)
+    whenScaled: Delete    # Retain | Delete (default: Retain)
+```
+
+For a cache, skip the claims and keep the data in an `emptyDir`:
+
+```yaml
+spec:
+  emptyDir:
+    sizeLimit: 2Gi        # optional; medium: Memory for a tmpfs
+  persistence:
+    mode: none
+```
+
+The data survives a container restart but not the pod being deleted or
+rescheduled, which includes every rolling update. A node that comes back empty
+loses its data unless a replica takes over its slots first. The volume counts
+toward the pod's `ephemeral-storage` limit (its memory limit with
+`medium: Memory`), so raise `spec.resources` to fit. `emptyDir` can only be set
+when the Valkey is created, and it can't be combined with `storage` or a
+retention policy.
+
+### Metrics
+
+`spec.prometheus: true` adds a metrics exporter to each pod, and
+`spec.serviceMonitor: true` also creates a ServiceMonitor for it. Set the
+exporter's requests and limits with `spec.exporterResources`, which takes the
+same form as `spec.resources`.
+
 ## Project Distribution
 
 ### Vanilla Kubernetes Manifests

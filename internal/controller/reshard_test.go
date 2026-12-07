@@ -437,3 +437,36 @@ func TestMergeLabelsDoesNotMutate(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 }
+
+func TestReplicasToPromote(t *testing.T) {
+	half := []slotRange{{0, 8191}}
+	p0 := &valkeyNode{name: "vk-0", id: "p0", index: 0, flags: []string{"master"}, slots: half}
+	// vk-1 restarted without its data: a new, empty primary under a new ID.
+	fresh := &valkeyNode{name: "vk-1", id: "new1", index: 1, flags: []string{"master"}}
+	r0 := &valkeyNode{name: "vk-2", id: "r0", index: 2, flags: []string{"slave"}, primary: "p0"}
+	r1 := &valkeyNode{name: "vk-3", id: "r1", index: 3, flags: []string{"slave"}, primary: "old1"}
+	r1b := &valkeyNode{name: "vk-5", id: "r1b", index: 5, flags: []string{"slave"}, primary: "old1"}
+	stale := map[string]bool{"old1": true}
+
+	got := replicasToPromote([]*valkeyNode{r1b, fresh, r0, p0, r1}, stale)
+	if len(got) != 1 || got[0] != r1 {
+		t.Fatalf("want the lowest-ordinal replica of the vanished primary, got %v", got)
+	}
+
+	// Once the promoted replica owns the slots nothing else is promoted,
+	// even while the other replica still points at the old ID.
+	promoted := &valkeyNode{name: "vk-3", id: "r1", index: 3, flags: []string{"master"}, slots: []slotRange{{8192, clusterSlots - 1}}}
+	if got := replicasToPromote([]*valkeyNode{r1b, fresh, r0, p0, promoted}, stale); len(got) != 0 {
+		t.Fatalf("slots are covered, want no promotion, got %v", got)
+	}
+
+	// A vanished primary without replicas has nothing to promote.
+	if got := replicasToPromote([]*valkeyNode{fresh, r0, p0}, stale); len(got) != 0 {
+		t.Fatalf("want no promotion, got %v", got)
+	}
+
+	// Nothing is stale on a cluster that is still being built.
+	if got := replicasToPromote([]*valkeyNode{fresh, r1}, nil); len(got) != 0 {
+		t.Fatalf("want no promotion without stale IDs, got %v", got)
+	}
+}

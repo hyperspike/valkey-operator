@@ -148,6 +148,32 @@ func coversAllSlots(nodes []*valkeyNode) bool {
 	return ownsAll(owned, []slotRange{{0, clusterSlots - 1}})
 }
 
+// replicasToPromote picks, for each vanished primary, the live replica to
+// take over its slots before its ID is forgotten. A pod whose data directory
+// did not survive (an emptyDir, a lost volume) comes back with a new node ID;
+// forgetting the old one first leaves its slots unowned, they are handed to
+// the empty node, and the replica holding the data resyncs from it. Nothing
+// is promoted once the live nodes own every slot: Valkey moves the other
+// replicas of a taken-over primary to the new one itself.
+func replicasToPromote(nodes []*valkeyNode, stale map[string]bool) []*valkeyNode {
+	if len(stale) == 0 || coversAllSlots(nodes) {
+		return nil
+	}
+	sorted := make([]*valkeyNode, len(nodes))
+	copy(sorted, nodes)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].index < sorted[j].index })
+	promoted := map[string]bool{}
+	out := make([]*valkeyNode, 0)
+	for _, n := range sorted {
+		if n.isPrimary() || !stale[n.primary] || promoted[n.primary] {
+			continue
+		}
+		promoted[n.primary] = true
+		out = append(out, n)
+	}
+	return out
+}
+
 // survivorsOf returns the nodes that survive the desired StatefulSet size
 // (index < keep), ordered by index.
 func survivorsOf(nodes []*valkeyNode, keep int) []*valkeyNode {

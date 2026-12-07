@@ -299,6 +299,155 @@ var _ = Describe("Valkey Controller", func() {
 			Expect(sts.Spec.Template.Labels).To(HaveKeyWithValue("team", "a"), "template must keep matching the selector")
 			Expect(sts.Spec.Template.Spec.Containers[0].Image).To(Equal("valkey:test-2"))
 		})
+
+		upsert := func(r *ValkeyReconciler, valkey *hyperspikeiov1.Valkey) *appsv1.StatefulSet {
+			Expect(r.validateValkeySpec(valkey)).To(Succeed())
+			Expect(r.upsertStatefulSet(ctx, valkey)).To(Succeed())
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: valkey.Name, Namespace: valkey.Namespace}, sts)).To(Succeed())
+			return sts
+		}
+		// edit changes the stored spec: upsertStatefulSet may update the
+		// status, which reloads the CR and drops edits made only in memory.
+		edit := func(valkey *hyperspikeiov1.Valkey, change func(*hyperspikeiov1.ValkeySpec)) {
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: valkey.Name, Namespace: valkey.Namespace}, valkey)).To(Succeed())
+			change(&valkey.Spec)
+			Expect(k8sClient.Update(ctx, valkey)).To(Succeed())
+		}
+		metricsContainer := func(sts *appsv1.StatefulSet) *corev1.Container {
+			for i := range sts.Spec.Template.Spec.Containers {
+				if sts.Spec.Template.Spec.Containers[i].Name == Metrics {
+					return &sts.Spec.Template.Spec.Containers[i]
+				}
+			}
+			return nil
+		}
+
+		It("adds, resizes and removes the exporter", func() {
+			nn := createValkey("vk-exporter", hyperspikeiov1.ValkeySpec{})
+			r := newReconciler()
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			Expect(metricsContainer(upsert(r, valkey))).To(BeNil())
+
+			edit(valkey, func(s *hyperspikeiov1.ValkeySpec) { s.Prometheus = true })
+			exporter := metricsContainer(upsert(r, valkey))
+			Expect(exporter).NotTo(BeNil(), "turning on prometheus adds the exporter")
+			Expect(exporter.Resources.Limits.Memory().String()).To(Equal("128Mi"), "default resources")
+
+			edit(valkey, func(s *hyperspikeiov1.ValkeySpec) {
+				s.ExporterResources = &corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("32Mi")},
+					Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("256Mi")},
+				}
+			})
+			sts := upsert(r, valkey)
+			Expect(sts.Spec.Template.Spec.Containers).To(HaveLen(2))
+			exporter = metricsContainer(sts)
+			Expect(exporter.Resources.Limits.Memory().String()).To(Equal("256Mi"))
+			Expect(exporter.Resources.Requests.Memory().String()).To(Equal("32Mi"))
+			Expect(exporter.Resources.Limits.Cpu().IsZero()).To(BeTrue(), "the field replaces the defaults")
+
+			edit(valkey, func(s *hyperspikeiov1.ValkeySpec) { s.Prometheus = false })
+			Expect(metricsContainer(upsert(r, valkey))).To(BeNil(), "turning off prometheus removes the exporter")
+		})
+
+		It("sets and updates the PVC retention policy", func() {
+			nn := createValkey("vk-retention", hyperspikeiov1.ValkeySpec{})
+			r := newReconciler()
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			sts := upsert(r, valkey)
+			Expect(normalizeRetentionPolicy(sts.Spec.PersistentVolumeClaimRetentionPolicy).WhenDeleted).
+				To(Equal(appsv1.RetainPersistentVolumeClaimRetentionPolicyType))
+
+			edit(valkey, func(s *hyperspikeiov1.ValkeySpec) {
+				s.PersistentVolumeClaimRetentionPolicy = &hyperspikeiov1.PVCRetentionPolicy{
+					WhenDeleted: appsv1.DeletePersistentVolumeClaimRetentionPolicyType,
+				}
+			})
+			sts = upsert(r, valkey)
+			Expect(sts.Spec.PersistentVolumeClaimRetentionPolicy).NotTo(BeNil())
+			Expect(sts.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted).To(Equal(appsv1.DeletePersistentVolumeClaimRetentionPolicyType))
+			Expect(sts.Spec.PersistentVolumeClaimRetentionPolicy.WhenScaled).To(Equal(appsv1.RetainPersistentVolumeClaimRetentionPolicyType))
+			generation := sts.Generation
+
+			Expect(upsert(r, valkey).Generation).To(Equal(generation), "an unchanged policy is not rewritten")
+		})
+
+		It("keeps the data in an emptyDir without a claim template", func() {
+			limit := resource.MustParse("1Gi")
+			nn := createValkey("vk-emptydir", hyperspikeiov1.ValkeySpec{
+				EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: &limit},
+			})
+			r := newReconciler()
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			sts := upsert(r, valkey)
+			Expect(sts.Spec.VolumeClaimTemplates).To(BeEmpty())
+			data := dataEmptyDir(sts)
+			Expect(data).NotTo(BeNil())
+			Expect(data.SizeLimit.String()).To(Equal("1Gi"))
+			generation := sts.Generation
+
+			Expect(upsert(r, valkey).Generation).To(Equal(generation), "idempotent")
+
+			bigger := resource.MustParse("2Gi")
+			edit(valkey, func(s *hyperspikeiov1.ValkeySpec) { s.EmptyDir.SizeLimit = &bigger })
+			Expect(dataEmptyDir(upsert(r, valkey)).SizeLimit.String()).To(Equal("2Gi"))
+		})
+
+		DescribeTable("validates the storage fields",
+			func(name string, spec hyperspikeiov1.ValkeySpec, wantErr string) {
+				err := k8sClient.Create(ctx, &hyperspikeiov1.Valkey{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+					Spec:       spec,
+				})
+				if err == nil {
+					DeferCleanup(func() {
+						Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &hyperspikeiov1.Valkey{
+							ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+						}))).To(Succeed())
+					})
+				}
+				if wantErr == "" {
+					Expect(err).NotTo(HaveOccurred())
+					return
+				}
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring(wantErr))
+			},
+			Entry("emptyDir and storage", "vk-val-1", hyperspikeiov1.ValkeySpec{
+				EmptyDir: &corev1.EmptyDirVolumeSource{}, Storage: &corev1.PersistentVolumeClaim{},
+			}, "mutually exclusive"),
+			Entry("emptyDir and retention policy", "vk-val-2", hyperspikeiov1.ValkeySpec{
+				EmptyDir:                             &corev1.EmptyDirVolumeSource{},
+				PersistentVolumeClaimRetentionPolicy: &hyperspikeiov1.PVCRetentionPolicy{WhenDeleted: "Delete"},
+			}, "does not apply with emptyDir"),
+			Entry("unknown retention policy", "vk-val-3", hyperspikeiov1.ValkeySpec{
+				PersistentVolumeClaimRetentionPolicy: &hyperspikeiov1.PVCRetentionPolicy{WhenScaled: "Keep"},
+			}, "Unsupported value"),
+			Entry("retention policy", "vk-val-4", hyperspikeiov1.ValkeySpec{
+				PersistentVolumeClaimRetentionPolicy: &hyperspikeiov1.PVCRetentionPolicy{WhenScaled: "Delete"},
+			}, ""),
+		)
+
+		It("refuses to add or remove emptyDir after creation", func() {
+			nn := createValkey("vk-emptydir-switch", hyperspikeiov1.ValkeySpec{})
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			valkey.Spec.EmptyDir = &corev1.EmptyDirVolumeSource{}
+			err := k8sClient.Update(ctx, valkey)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("emptyDir cannot be added or removed"))
+
+			nn = createValkey("vk-emptydir-switch-2", hyperspikeiov1.ValkeySpec{EmptyDir: &corev1.EmptyDirVolumeSource{}})
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			valkey.Spec.EmptyDir = nil
+			err = k8sClient.Update(ctx, valkey)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("emptyDir cannot be added or removed"))
+		})
 	})
 
 	Context("Persistence", func() {
