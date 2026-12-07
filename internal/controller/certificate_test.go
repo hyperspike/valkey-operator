@@ -107,3 +107,39 @@ func TestIssuerRefs(t *testing.T) {
 		})
 	}
 }
+
+func TestWarnIssuerKind(t *testing.T) {
+	s := runtime.NewScheme()
+	if err := hyperv1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := certv1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"}}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(
+		&certv1.ClusterIssuer{ObjectMeta: metav1.ObjectMeta{Name: "cluster-only"}},
+		&certv1.ClusterIssuer{ObjectMeta: metav1.ObjectMeta{Name: "both"}},
+		&certv1.Issuer{ObjectMeta: metav1.ObjectMeta{Name: "both", Namespace: "default"}},
+	).Build()
+	for _, tc := range []struct {
+		name string
+		ref  cmetav1.IssuerReference
+		warn bool
+	}{
+		{"no kind, only a ClusterIssuer", cmetav1.IssuerReference{Name: "cluster-only"}, true},
+		{"no kind, Issuer exists", cmetav1.IssuerReference{Name: "both"}, false},
+		{"kind set", cmetav1.IssuerReference{Name: "cluster-only", Kind: "Issuer"}, false},
+		{"external group", cmetav1.IssuerReference{Name: "cluster-only", Group: "awspca.cert-manager.io"}, false},
+		{"nothing exists", cmetav1.IssuerReference{Name: "missing"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := events.NewFakeRecorder(10)
+			r := &ValkeyReconciler{Client: c, Scheme: s, Recorder: rec}
+			r.warnIssuerKind(context.Background(), vk, "spec.issuerRef", tc.ref)
+			if got := len(rec.Events) > 0; got != tc.warn {
+				t.Fatalf("warned = %v, want %v", got, tc.warn)
+			}
+		})
+	}
+}

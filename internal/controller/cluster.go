@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 
 	valkeyClient "github.com/valkey-io/valkey-go"
 )
@@ -54,6 +55,9 @@ type valkeyNode struct {
 	// replOffset is the replication offset a replica has processed
 	// (slave_repl_offset), 0 for a primary or when unknown.
 	replOffset int64
+	// synced is true for a replica with a live, fully synced link to its
+	// primary (master_link_status up, no sync in progress).
+	synced bool
 	// host is the Kubernetes node the pod runs on ("" if unscheduled).
 	host string
 	// zone is the host's topology.kubernetes.io/zone ("" if unknown).
@@ -73,6 +77,29 @@ func separation(a, b *valkeyNode) int {
 		return 2
 	}
 	return 1
+}
+
+// readInfo fills in what the node's INFO output reports: its version,
+// replication offset and sync state, and port.
+func (vn *valkeyNode) readInfo(info string) error {
+	f := infoFields(info)
+	if v, ok := f["valkey_version"]; ok {
+		vn.majorVersion = parseMajorVersion(v)
+	}
+	if v, ok := f["slave_repl_offset"]; ok {
+		if off, err := strconv.ParseInt(v, 10, 64); err == nil {
+			vn.replOffset = off
+		}
+	}
+	vn.synced = f["role"] == "slave" && f["master_link_status"] == "up" && f["master_sync_in_progress"] == "0"
+	if v, ok := f["tcp_port"]; ok {
+		port, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("parsing tcp_port %q: %w", v, err)
+		}
+		vn.port = port
+	}
+	return nil
 }
 
 // isPrimary checks if this node is a primary node for the shard in the Valkey cluster.

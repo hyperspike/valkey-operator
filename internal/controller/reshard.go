@@ -335,6 +335,10 @@ func selectPrimaries(nodes []*valkeyNode, shards, keep int) (primaries []*valkey
 // room has its primary on the node's own host, the node swaps places with a
 // replica of another shard if that separates both pairs. It returns only the
 // nodes that must be told to replicate a new primary.
+//
+// Re-pointing a synced replica of a chosen primary drops it into a full
+// resync, leaving its shard one replica short until it catches up, so such
+// moves are throttled by limitRelocations.
 func assignReplicas(nodes, primaries []*valkeyNode, keep, replicas int) map[*valkeyNode]*valkeyNode {
 	shardOf := map[string]int{}
 	isChosen := map[*valkeyNode]bool{}
@@ -380,7 +384,71 @@ func assignReplicas(nodes, primaries []*valkeyNode, keep, replicas int) map[*val
 			out[n] = primaries[j]
 		}
 	}
-	return out
+	return limitRelocations(out, survivorsOf(nodes, keep), primaries, shardOf, replicas)
+}
+
+// limitRelocations throttles moves of synced replicas between chosen
+// primaries. Each such move costs a full resync, so:
+//
+//   - a move must separate the replica from its primary strictly better than
+//     today, unless it leaves a shard with more replicas than wanted;
+//   - it waits until every other change is done and every replica is synced;
+//   - only one happens per reconcile, preferring one whose shard keeps another
+//     synced replica, then one whose replica shares its primary's host.
+//
+// A swap of two shards' replicas therefore happens in two steps, and at no
+// point do two shards lose their synced replica at once.
+func limitRelocations(out map[*valkeyNode]*valkeyNode, survivors, primaries []*valkeyNode, shardOf map[string]int, replicas int) map[*valkeyNode]*valkeyNode {
+	attached := make([]int, len(primaries))
+	for _, n := range survivors {
+		if j, ok := shardOf[n.primary]; ok && !n.isPrimary() {
+			attached[j]++
+		}
+	}
+	relocations := make([]*valkeyNode, 0)
+	targets := map[*valkeyNode]*valkeyNode{}
+	for n, p := range out {
+		j, ok := shardOf[n.primary]
+		if n.isPrimary() || !n.synced || !ok {
+			continue
+		}
+		delete(out, n)
+		if separation(n, p) > separation(n, primaries[j]) || attached[j] > replicas {
+			relocations = append(relocations, n)
+			targets[n] = p
+		}
+	}
+	if len(relocations) == 0 || len(out) > 0 {
+		return out
+	}
+	for _, n := range survivors {
+		if _, ok := shardOf[n.primary]; ok && !n.isPrimary() && !n.synced {
+			return out
+		}
+	}
+	keepsPeer := func(n *valkeyNode) bool {
+		for _, m := range survivors {
+			if m != n && m.synced && m.primary == n.primary && !slices.Contains(relocations, m) {
+				return true
+			}
+		}
+		return false
+	}
+	coLocated := func(n *valkeyNode) bool {
+		return separation(n, primaries[shardOf[n.primary]]) == 0
+	}
+	sort.Slice(relocations, func(a, b int) bool {
+		ra, rb := relocations[a], relocations[b]
+		if ka, kb := keepsPeer(ra), keepsPeer(rb); ka != kb {
+			return ka
+		}
+		if ca, cb := coLocated(ra), coLocated(rb); ca != cb {
+			return ca
+		}
+		return ra.index < rb.index
+	})
+	n := relocations[0]
+	return map[*valkeyNode]*valkeyNode{n: targets[n]}
 }
 
 // swapPartner finds a placed replica of another shard that could take n's

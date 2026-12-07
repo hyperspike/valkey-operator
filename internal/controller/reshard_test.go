@@ -555,3 +555,70 @@ func TestSeparation(t *testing.T) {
 		}
 	}
 }
+
+func TestAssignReplicasSwapsSyncedReplicasOneAtATime(t *testing.T) {
+	// Both replicas are synced: only the co-located one moves first, so p1
+	// keeps r3 in sync while r2 catches up.
+	p0 := &valkeyNode{name: "p0", id: "p0", index: 0, host: "a", flags: []string{"master"}}
+	p1 := &valkeyNode{name: "p1", id: "p1", index: 1, host: "b", flags: []string{"master"}}
+	r2 := &valkeyNode{name: "r2", id: "r2", index: 2, host: "a", flags: []string{"slave"}, primary: "p0", synced: true}
+	r3 := &valkeyNode{name: "r3", id: "r3", index: 3, host: "c", flags: []string{"slave"}, primary: "p1", synced: true}
+	nodes := []*valkeyNode{p0, p1, r2, r3}
+	primaries := []*valkeyNode{p0, p1}
+	got := names(assignReplicas(nodes, primaries, 4, 1))
+	if diff := cmp.Diff(map[string]string{"r2": "p1"}, got); diff != "" {
+		t.Fatalf("step 1 (-want +got):\n%s", diff)
+	}
+
+	// r2 now replicates p1 but is still syncing: nothing else moves.
+	r2.primary, r2.synced = "p1", false
+	if got := assignReplicas(nodes, primaries, 4, 1); len(got) != 0 {
+		t.Fatalf("want no moves while r2 syncs, got %v", names(got))
+	}
+
+	// Once r2 is synced, r3 leaves the over-full shard for p0.
+	r2.synced = true
+	got = names(assignReplicas(nodes, primaries, 4, 1))
+	if diff := cmp.Diff(map[string]string{"r3": "p0"}, got); diff != "" {
+		t.Fatalf("step 2 (-want +got):\n%s", diff)
+	}
+}
+
+func TestAssignReplicasSyncedMoveWaitsForOtherChanges(t *testing.T) {
+	// n4 is a fresh node that must be attached; r2's placement move waits.
+	p0 := &valkeyNode{name: "p0", id: "p0", index: 0, host: "a", flags: []string{"master"}}
+	p1 := &valkeyNode{name: "p1", id: "p1", index: 1, host: "b", flags: []string{"master"}}
+	r2 := &valkeyNode{name: "r2", id: "r2", index: 2, host: "a", flags: []string{"slave"}, primary: "p0", synced: true}
+	r3 := &valkeyNode{name: "r3", id: "r3", index: 3, host: "c", flags: []string{"slave"}, primary: "p1", synced: true}
+	n4 := &valkeyNode{name: "n4", id: "n4", index: 4, host: "d", flags: []string{"master"}}
+	got := names(assignReplicas([]*valkeyNode{p0, p1, r2, r3, n4}, []*valkeyNode{p0, p1}, 6, 2))
+	if diff := cmp.Diff(map[string]string{"n4": "p0"}, got); diff != "" {
+		t.Fatalf("assignments (-want +got):\n%s", diff)
+	}
+}
+
+func TestAssignReplicasSyncedMoveNeedsBetterSeparation(t *testing.T) {
+	// r2 is synced and shares p0's host; p1 has room but is on that host
+	// too. Moving would cost a resync for nothing.
+	p0 := &valkeyNode{name: "p0", id: "p0", index: 0, host: "a", flags: []string{"master"}}
+	p1 := &valkeyNode{name: "p1", id: "p1", index: 1, host: "a", flags: []string{"master"}}
+	r2 := &valkeyNode{name: "r2", id: "r2", index: 2, host: "a", flags: []string{"slave"}, primary: "p0", synced: true}
+	if got := assignReplicas([]*valkeyNode{p0, p1, r2}, []*valkeyNode{p0, p1}, 3, 1); len(got) != 0 {
+		t.Fatalf("want no moves, got %v", names(got))
+	}
+}
+
+func TestReadInfo(t *testing.T) {
+	info := "txt:# Server\r\nvalkey_version:8.1.2\r\ntcp_port:6379\r\n# Replication\r\nrole:slave\r\nmaster_link_status:up\r\nmaster_sync_in_progress:0\r\nslave_repl_offset:42\r\n"
+	n := &valkeyNode{}
+	if err := n.readInfo(info); err != nil {
+		t.Fatal(err)
+	}
+	if n.majorVersion != 8 || n.port != 6379 || n.replOffset != 42 || !n.synced {
+		t.Fatalf("got version %d port %d offset %d synced %v", n.majorVersion, n.port, n.replOffset, n.synced)
+	}
+	syncing := &valkeyNode{}
+	if err := syncing.readInfo("role:slave\r\nmaster_link_status:up\r\nmaster_sync_in_progress:1\r\n"); err != nil || syncing.synced {
+		t.Fatalf("syncing replica: synced=%v err=%v", syncing.synced, err)
+	}
+}

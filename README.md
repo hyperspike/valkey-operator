@@ -176,7 +176,17 @@ spec:
 certificate; without it the server's issuer is used. `issuerRef` replaces the
 deprecated `certIssuer` and `certIssuerType`, which still work. Set one or the
 other, not both. Unlike `certIssuerType`, which defaults to `ClusterIssuer`,
-`issuerRef.kind` defaults to `Issuer`, as in cert-manager.
+`issuerRef.kind` defaults to `Issuer`, as in cert-manager. When migrating
+`certIssuer: my-issuer` without a `certIssuerType`, write:
+
+```yaml
+issuerRef:
+  name: my-issuer
+  kind: ClusterIssuer
+```
+
+The operator emits an `IssuerKind` warning event when an `issuerRef` without a
+kind names a ClusterIssuer but no Issuer exists in the namespace.
 
 ### Metrics
 
