@@ -21,6 +21,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"strconv"
 	"strings"
 
@@ -399,6 +400,77 @@ var _ = Describe("Valkey Controller", func() {
 			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
 			Expect(valkey.Status.Persistence).To(BeNil())
 			Expect(conf(name)).To(ContainSubstring("\nappendonly no\n"))
+			cond := meta.FindStatusCondition(valkey.Status.Conditions, PersistenceAppliedCondition)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Reason).To(Equal("WaitingForNodes"))
+		})
+
+		volume := func(name string, recorded *hyperspikeiov1.PersistenceSpec) {
+			pvc := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: dataVolumeName + "-" + name + "-0", Namespace: "default"},
+				Spec: corev1.PersistentVolumeClaimSpec{
+					AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+					Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{
+						corev1.ResourceStorage: resource.MustParse("1Gi"),
+					}},
+				},
+			}
+			if recorded != nil {
+				b, err := json.Marshal(recorded)
+				Expect(err).NotTo(HaveOccurred())
+				pvc.Annotations = map[string]string{persistenceAnnotation: string(b)}
+			}
+			Expect(k8sClient.Create(ctx, pvc)).To(Succeed())
+			DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pvc))).To(Succeed()) })
+		}
+
+		It("starts over retained volumes in the mode they were written in", func() {
+			const name = "vk-persist-retained"
+			nn := types.NamespacedName{Name: name, Namespace: "default"}
+			volume(name, normalizePersistence(&hyperspikeiov1.PersistenceSpec{Mode: hyperspikeiov1.PersistenceAOF}))
+			Expect(create(name, hyperspikeiov1.ValkeySpec{Persistence: &hyperspikeiov1.PersistenceSpec{
+				Mode: hyperspikeiov1.PersistenceRDB}})).To(Succeed())
+			_, err := reconciler().Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			Expect(valkey.Status.Persistence).NotTo(BeNil())
+			Expect(valkey.Status.Persistence.Mode).To(Equal(hyperspikeiov1.PersistenceAOF))
+			Expect(meta.IsStatusConditionTrue(valkey.Status.Conditions, PersistenceAppliedCondition)).To(BeFalse())
+			Expect(conf(name)).To(ContainSubstring("\nappendonly yes\n"))
+		})
+
+		It("starts over unrecorded retained volumes in the default mode", func() {
+			const name = "vk-persist-unrecorded"
+			nn := types.NamespacedName{Name: name, Namespace: "default"}
+			volume(name, nil)
+			Expect(create(name, hyperspikeiov1.ValkeySpec{Persistence: aof})).To(Succeed())
+			_, err := reconciler().Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			Expect(valkey.Status.Persistence).To(BeNil())
+			Expect(conf(name)).To(ContainSubstring("\nappendonly no\n"))
+		})
+
+		It("records the persistence mode on the data volumes", func() {
+			const name = "vk-persist-record"
+			nn := types.NamespacedName{Name: name, Namespace: "default"}
+			Expect(create(name, hyperspikeiov1.ValkeySpec{Persistence: aof})).To(Succeed())
+			r := reconciler()
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+			volume(name, nil)
+
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			Expect(r.recordPersistenceOnVolumes(ctx, valkey)).To(Succeed())
+			recorded, found, err := r.persistenceFromVolumes(ctx, valkey)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(found).To(BeTrue())
+			Expect(recorded).To(Equal(valkey.Status.Persistence))
 		})
 	})
 })

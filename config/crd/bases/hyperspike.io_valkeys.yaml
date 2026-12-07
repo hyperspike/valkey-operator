@@ -316,8 +316,8 @@ spec:
 
                       Changing the mode is applied to running nodes without a restart. The
                       operator waits for every node to write its data in the new format
-                      before it updates valkey.conf. Switching to none leaves the last
-                      snapshot on disk, and a node that restarts later loads it.
+                      before it updates valkey.conf. Switching to none takes a last snapshot,
+                      and a node that restarts later loads the data as of the switch.
                     enum:
                     - none
                     - rdb
@@ -1076,8 +1076,8 @@ spec:
 
                       Changing the mode is applied to running nodes without a restart. The
                       operator waits for every node to write its data in the new format
-                      before it updates valkey.conf. Switching to none leaves the last
-                      snapshot on disk, and a node that restarts later loads it.
+                      before it updates valkey.conf. Switching to none takes a last snapshot,
+                      and a node that restarts later loads the data as of the switch.
                     enum:
                     - none
                     - rdb
@@ -1105,6 +1105,101 @@ spec:
                   rule: '!has(self.rdb) || self.mode in [''rdb'', ''rdb+aof'']'
                 - message: aof settings require mode aof or rdb+aof
                   rule: '!has(self.aof) || self.mode in [''aof'', ''rdb+aof'']'
+              persistenceSwitch:
+                description: |-
+                  PersistenceSwitch tracks a persistence change that is in progress. It
+                  is cleared once every node runs status.persistence alone.
+                properties:
+                  configUpdatedAt:
+                    description: |-
+                      ConfigUpdatedAt is when status.persistence and valkey.conf moved to
+                      Target. The settings Target drops are only turned off once pods have
+                      had time to see the new valkey.conf.
+                    format: date-time
+                    type: string
+                  snapshots:
+                    additionalProperties:
+                      description: PersistenceSnapshotStatus is the snapshot a switch
+                        waits for on one node.
+                      properties:
+                        done:
+                          description: Done is set once the node has completed a snapshot
+                            after Saves.
+                          type: boolean
+                        runID:
+                          description: |-
+                            RunID identifies the Valkey process the count belongs to. A node that
+                            restarts gets a new one and needs a new snapshot.
+                          type: string
+                        saves:
+                          description: |-
+                            Saves is the node's rdb_saves count when the wait began. Any later
+                            snapshot on the same process counts.
+                          format: int64
+                          type: integer
+                      required:
+                      - runID
+                      - saves
+                      type: object
+                    description: Snapshots records, per pod, the snapshot the switch
+                      waits for.
+                    type: object
+                  target:
+                    description: Target is the configuration being switched to.
+                    properties:
+                      aof:
+                        description: AOF settings.
+                        properties:
+                          fsync:
+                            default: everysec
+                            description: |-
+                              Fsync is how often the AOF is flushed to disk: always (after every
+                              write), everysec (lose at most about a second) or no (when the OS
+                              decides).
+                            enum:
+                            - always
+                            - everysec
+                            - "no"
+                            type: string
+                        type: object
+                      mode:
+                        default: rdb
+                        description: |-
+                          Mode is none, rdb, aof or rdb+aof. With none, a restarted node comes back
+                          empty, so use it only for caches.
+
+                          Changing the mode is applied to running nodes without a restart. The
+                          operator waits for every node to write its data in the new format
+                          before it updates valkey.conf. Switching to none takes a last snapshot,
+                          and a node that restarts later loads the data as of the switch.
+                        enum:
+                        - none
+                        - rdb
+                        - aof
+                        - rdb+aof
+                        type: string
+                      rdb:
+                        description: RDB snapshot settings.
+                        properties:
+                          saveRules:
+                            description: |-
+                              SaveRules are "<seconds> <changes>" pairs: snapshot when at least
+                              <changes> writes happened in the last <seconds>. Defaults to
+                              ["900 1", "300 10", "60 10000"].
+                            items:
+                              pattern: ^[0-9]+ [0-9]+$
+                              type: string
+                            maxItems: 16
+                            minItems: 1
+                            type: array
+                        type: object
+                    type: object
+                    x-kubernetes-validations:
+                    - message: rdb settings require mode rdb or rdb+aof
+                      rule: '!has(self.rdb) || self.mode in [''rdb'', ''rdb+aof'']'
+                    - message: aof settings require mode aof or rdb+aof
+                      rule: '!has(self.aof) || self.mode in [''aof'', ''rdb+aof'']'
+                type: object
               ready:
                 type: boolean
             required:

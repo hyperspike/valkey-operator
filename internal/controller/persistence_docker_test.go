@@ -110,36 +110,44 @@ func TestPersistenceSwitchKeepsDataDocker(t *testing.T) { // nolint:gocyclo
 			t.Fatal(err)
 		}
 	}
-	// phaseOne mirrors reconcilePersistence up to the status update.
-	phaseOne := func(to persistenceConfig) {
+	// sw is the switch progress reconcilePersistence keeps in status.
+	var sw *hyperv1.PersistenceSwitchStatus
+	prepare := func(to persistenceConfig) {
 		t.Helper()
 		deadline := time.Now().Add(30 * time.Second)
 		for {
-			done, err := enablePersistence(ctx, vc, to)
+			waiting, err := prepareNodes(ctx, map[string]valkeyClient.Client{"node": vc}, to, sw)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if done {
-				break
+			if waiting == "" {
+				return
 			}
 			if time.Now().After(deadline) {
-				t.Fatal("AOF rewrite did not finish")
+				t.Fatalf("still waiting for %s", waiting)
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
-		if to.save != "" {
-			if done, err := snapshot(ctx, map[string]valkeyClient.Client{"node": vc}, 30*time.Second); err != nil || !done {
-				t.Fatalf("snapshot: done=%v err=%v", done, err)
-			}
-		}
 	}
-	phaseTwo := func(from, to persistenceConfig) {
+	// phaseOne mirrors reconcilePersistence up to the status update.
+	phaseOne := func(to persistenceConfig) {
 		t.Helper()
-		if err := configSet(ctx, vc, disableSettings(from, to)); err != nil {
-			t.Fatal(err)
-		}
+		sw = &hyperv1.PersistenceSwitchStatus{}
+		prepare(to)
+	}
+	// phaseTwo mirrors reconcilePersistence after valkey.conf changed: it
+	// prepares the nodes again, then turns off the old settings.
+	phaseTwo := func(to persistenceConfig) {
+		t.Helper()
+		prepare(to)
 		live, err := getLivePersistence(ctx, vc)
 		if err != nil {
+			t.Fatal(err)
+		}
+		if err := configSet(ctx, vc, disableSettings(live, to)); err != nil {
+			t.Fatal(err)
+		}
+		if live, err = getLivePersistence(ctx, vc); err != nil {
 			t.Fatal(err)
 		}
 		if live != to {
@@ -149,7 +157,8 @@ func TestPersistenceSwitchKeepsDataDocker(t *testing.T) { // nolint:gocyclo
 	cfg := func(mode hyperv1.PersistenceMode) persistenceConfig {
 		return persistenceConfigFor(normalizePersistence(&hyperv1.PersistenceSpec{Mode: mode}))
 	}
-	rdb, aof, both := cfg(hyperv1.PersistenceRDB), cfg(hyperv1.PersistenceAOF), cfg(hyperv1.PersistenceRDBAndAOF)
+	rdb, aof, both, none := cfg(hyperv1.PersistenceRDB), cfg(hyperv1.PersistenceAOF), cfg(hyperv1.PersistenceRDBAndAOF),
+		cfg(hyperv1.PersistenceNone)
 
 	// A legacy node: RDB with the default rules, data already snapshotted.
 	start(rdb)
@@ -166,7 +175,12 @@ func TestPersistenceSwitchKeepsDataDocker(t *testing.T) { // nolint:gocyclo
 	start(rdb)
 	expectKeys("restart during rdb->aof", "k1", "k2")
 	phaseOne(aof)
-	phaseTwo(rdb, aof)
+	// Crash after status changed but before the pod sees the new
+	// valkey.conf: it comes back with the old one and without the AOF.
+	// Phase two must turn the AOF back on before it turns snapshots off.
+	saveNow()
+	start(rdb)
+	phaseTwo(aof)
 	set("k3")
 	start(aof)
 	expectKeys("restart after rdb->aof", "k1", "k2", "k3")
@@ -177,7 +191,7 @@ func TestPersistenceSwitchKeepsDataDocker(t *testing.T) { // nolint:gocyclo
 	start(aof) // crash mid-switch: valkey.conf still says aof
 	expectKeys("restart during aof->rdb", "k1", "k2", "k3", "k4")
 	phaseOne(rdb)
-	phaseTwo(aof, rdb)
+	phaseTwo(rdb)
 	set("k5")
 	saveNow()
 	start(rdb)
@@ -185,8 +199,56 @@ func TestPersistenceSwitchKeepsDataDocker(t *testing.T) { // nolint:gocyclo
 
 	// rdb -> rdb+aof.
 	phaseOne(both)
-	phaseTwo(rdb, both)
+	phaseTwo(both)
 	set("k6")
 	start(both)
 	expectKeys("restart after rdb->rdb+aof", "k1", "k2", "k3", "k4", "k5", "k6")
+
+	// rdb+aof -> none: the snapshot taken at the switch has every key, so a
+	// node restarted later does not load an older dump.rdb.
+	phaseOne(none)
+	phaseTwo(none)
+	start(none)
+	expectKeys("restart after rdb+aof->none", "k1", "k2", "k3", "k4", "k5", "k6")
+
+	// A snapshot slower than one call's timeout is waited for across calls,
+	// not started again on each.
+	if err := configSet(ctx, vc, [][2]string{{"rdb-key-save-delay", "500000"}}); err != nil {
+		t.Fatal(err)
+	}
+	before, _, _, err := rdbSaves(ctx, vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracked := map[string]hyperv1.PersistenceSnapshotStatus{}
+	clients := map[string]valkeyClient.Client{"node": vc}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		done, err := snapshot(ctx, clients, tracked, 50*time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if done {
+			info, err := persistenceInfo(ctx, vc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info["rdb_bgsave_in_progress"] != "0" {
+				t.Fatal("snapshot reported done while the save is still running")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("slow snapshot never counted")
+		}
+		// The gap between reconciles, long enough for a save to end in it.
+		time.Sleep(time.Second)
+	}
+	after, _, _, err := rdbSaves(ctx, vc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != before+1 {
+		t.Errorf("took %d snapshots, want 1", after-before)
+	}
 }

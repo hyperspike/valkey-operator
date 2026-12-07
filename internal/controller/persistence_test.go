@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
@@ -135,4 +136,45 @@ func TestRenderValkeyConfPersistence(t *testing.T) {
 	both := normalizePersistence(&hyperv1.PersistenceSpec{Mode: hyperv1.PersistenceRDBAndAOF,
 		RDB: &hyperv1.RDBSpec{SaveRules: []string{"60 1", "10 100"}}})
 	expect(render(both, both), "save 60 1 10 100", "appendonly yes", "appendfsync everysec")
+}
+
+func TestSpecFromLive(t *testing.T) {
+	tests := []struct {
+		live persistenceConfig
+		want hyperv1.PersistenceSpec
+	}{
+		{persistenceConfig{save: "900 1 300 10 60 10000", fsync: "everysec"},
+			hyperv1.PersistenceSpec{Mode: hyperv1.PersistenceRDB}},
+		{persistenceConfig{save: "60 1", fsync: "always"},
+			hyperv1.PersistenceSpec{Mode: hyperv1.PersistenceRDB, RDB: &hyperv1.RDBSpec{SaveRules: []string{"60 1"}}}},
+		{persistenceConfig{appendOnly: true, fsync: "always"},
+			hyperv1.PersistenceSpec{Mode: hyperv1.PersistenceAOF, AOF: &hyperv1.AOFSpec{Fsync: "always"}}},
+		{persistenceConfig{save: "3600 1", appendOnly: true, fsync: "everysec"},
+			hyperv1.PersistenceSpec{Mode: hyperv1.PersistenceRDBAndAOF, RDB: &hyperv1.RDBSpec{SaveRules: []string{"3600 1"}}}},
+		{persistenceConfig{fsync: "everysec"}, hyperv1.PersistenceSpec{Mode: hyperv1.PersistenceNone}},
+	}
+	for _, tt := range tests {
+		got := specFromLive(tt.live)
+		if want := normalizePersistence(&tt.want); !equality.Semantic.DeepEqual(got, want) {
+			t.Errorf("specFromLive(%+v) = %s, want %s", tt.live, modeName(got), modeName(want))
+		}
+		// Seeding status from a node must render the directives it runs.
+		if c := persistenceConfigFor(got); c.save != tt.live.save || c.appendOnly != tt.live.appendOnly ||
+			(c.appendOnly && c.fsync != tt.live.fsync) {
+			t.Errorf("round trip of %+v gives %+v", tt.live, c)
+		}
+	}
+}
+
+func TestNeedsSnapshot(t *testing.T) {
+	for mode, want := range map[hyperv1.PersistenceMode]bool{
+		hyperv1.PersistenceNone:      true,
+		hyperv1.PersistenceRDB:       true,
+		hyperv1.PersistenceAOF:       false,
+		hyperv1.PersistenceRDBAndAOF: false,
+	} {
+		if got := needsSnapshot(persistenceConfigFor(normalizePersistence(&hyperv1.PersistenceSpec{Mode: mode}))); got != want {
+			t.Errorf("needsSnapshot(%s) = %v, want %v", mode, got, want)
+		}
+	}
 }

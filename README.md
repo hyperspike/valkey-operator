@@ -60,12 +60,25 @@ spec:
 
 Changing the mode does not restart pods. The operator switches running nodes
 with `CONFIG SET`, waits until each has written its data in the new format, and
-only then updates `valkey.conf`. Restarting a node straight into a new mode
-would make it load nothing or stale data. `kubectl get valkey <name> -o yaml`
-shows progress in the `PersistenceApplied` condition.
+only then updates `valkey.conf`. It turns off what the old mode wrote about two
+minutes later, once a restarting pod is sure to get the new `valkey.conf`.
+Restarting a node straight into a new mode would make it load nothing or stale
+data. `kubectl get valkey <name> -o yaml` shows progress in the
+`PersistenceApplied` condition and `status.persistenceSwitch`.
+
+Switching to `none` takes one last snapshot: a node that restarts later loads
+the data as of the switch.
 
 When `persistence` is set, `extraConfig` cannot also set `save`, `appendonly` or
-`appendfsync`.
+`appendfsync`. To move those settings out of `extraConfig`, set `persistence`
+and remove them in the same edit. The operator first reads the mode the running
+nodes use, so if the edit restarts the pods they come back in the mode their
+files are in, then switches them live. It waits until it can reach every pod
+before it applies the edit.
+
+The operator records the mode on each data volume (the
+`hyperspike.io/persistence` annotation). If a Valkey is deleted and recreated
+over its retained volumes, it starts in the recorded mode and switches live.
 
 ## Project Distribution
 

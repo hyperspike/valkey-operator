@@ -201,8 +201,8 @@ type PersistenceSpec struct {
 	//
 	// Changing the mode is applied to running nodes without a restart. The
 	// operator waits for every node to write its data in the new format
-	// before it updates valkey.conf. Switching to none leaves the last
-	// snapshot on disk, and a node that restarts later loads it.
+	// before it updates valkey.conf. Switching to none takes a last snapshot,
+	// and a node that restarts later loads the data as of the switch.
 	// +kubebuilder:default:=rdb
 	// +optional
 	Mode PersistenceMode `json:"mode,omitempty"`
@@ -335,6 +335,40 @@ type ValkeyStatus struct {
 	// configuration that matches the files on its disk.
 	// +optional
 	Persistence *PersistenceSpec `json:"persistence,omitempty"`
+
+	// PersistenceSwitch tracks a persistence change that is in progress. It
+	// is cleared once every node runs status.persistence alone.
+	// +optional
+	PersistenceSwitch *PersistenceSwitchStatus `json:"persistenceSwitch,omitempty"`
+}
+
+// PersistenceSwitchStatus tracks a persistence change across reconciles.
+type PersistenceSwitchStatus struct {
+	// Target is the configuration being switched to.
+	Target *PersistenceSpec `json:"target,omitempty"`
+
+	// Snapshots records, per pod, the snapshot the switch waits for.
+	// +optional
+	Snapshots map[string]PersistenceSnapshotStatus `json:"snapshots,omitempty"`
+
+	// ConfigUpdatedAt is when status.persistence and valkey.conf moved to
+	// Target. The settings Target drops are only turned off once pods have
+	// had time to see the new valkey.conf.
+	// +optional
+	ConfigUpdatedAt *metav1.Time `json:"configUpdatedAt,omitempty"`
+}
+
+// PersistenceSnapshotStatus is the snapshot a switch waits for on one node.
+type PersistenceSnapshotStatus struct {
+	// RunID identifies the Valkey process the count belongs to. A node that
+	// restarts gets a new one and needs a new snapshot.
+	RunID string `json:"runID"`
+	// Saves is the node's rdb_saves count when the wait began. Any later
+	// snapshot on the same process counts.
+	Saves int64 `json:"saves"`
+	// Done is set once the node has completed a snapshot after Saves.
+	// +optional
+	Done bool `json:"done,omitempty"`
 }
 
 // +kubebuilder:object:root=true
