@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   publish:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     if: github.event_name == 'push' && github.ref_type == 'tag'
     steps:
     - run: |
@@ -25,7 +25,7 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
   upload-assets:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: publish
     name: Upload release assets
     permissions:
@@ -58,7 +58,7 @@ jobs:
         tag: ${{ github.ref }}
         overwrite: true
   publish-helm:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: publish
     name: Publish Helm Chart
     permissions:

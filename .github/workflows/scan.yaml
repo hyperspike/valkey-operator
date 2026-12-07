@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   hadolint:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
     - uses: actions/checkout@v6
     - uses: hadolint/hadolint-action@v3.3.0
@@ -31,7 +31,7 @@ jobs:
       with:
         dockerfile: Dockerfile.sidecar
   gosec:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
     - name: Check out code into the Go module directory
       uses: actions/checkout@v6
@@ -48,7 +48,7 @@ jobs:
         sarif_file: results.sarif
   golangci:
     name: lint
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
     - uses: actions/checkout@v6
     - uses: actions/setup-go@v6
@@ -80,7 +80,7 @@ jobs:
         # Optional: if set to true then the action don't cache or restore ~/.cache/go-build.
         # skip-build-cache: true
   trivy:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
     - uses: actions/checkout@v6
 
