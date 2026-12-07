@@ -37,6 +37,36 @@ make quickstart TLS=1 PROMETHEUS=1
 make minikube-delete
 ```
 
+### Persistence
+
+By default each node takes RDB snapshots. Choose a mode with `spec.persistence`:
+
+```yaml
+spec:
+  persistence:
+    mode: rdb+aof        # none | rdb | aof | rdb+aof (default: rdb)
+    rdb:
+      saveRules: ["900 1", "300 10", "60 10000"]
+    aof:
+      fsync: everysec    # always | everysec | no
+```
+
+| Mode | On restart a node loses | Use for |
+|---|---|---|
+| `none` | everything | caches |
+| `rdb` | writes since the last snapshot | data you can afford to lose minutes of |
+| `aof` | at most about a second of writes with `everysec` | durable data |
+| `rdb+aof` | as `aof`, and keeps snapshots for backups | durable data |
+
+Changing the mode does not restart pods. The operator switches running nodes
+with `CONFIG SET`, waits until each has written its data in the new format, and
+only then updates `valkey.conf`. Restarting a node straight into a new mode
+would make it load nothing or stale data. `kubectl get valkey <name> -o yaml`
+shows progress in the `PersistenceApplied` condition.
+
+When `persistence` is set, `extraConfig` cannot also set `save`, `appendonly` or
+`appendfsync`.
+
 ## Project Distribution
 
 ### Vanilla Kubernetes Manifests

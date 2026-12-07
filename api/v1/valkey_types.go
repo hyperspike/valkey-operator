@@ -25,6 +25,7 @@ import (
 // NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
 
 // ValkeySpec defines the desired state of Valkey
+// +kubebuilder:validation:XValidation:rule="!has(self.persistence) || !has(self.extraConfig) || !self.extraConfig.matches('(?im)^[ \\t]*(save|appendonly|appendfsync)[ \\t]')",message="extraConfig must not set save, appendonly or appendfsync when persistence is set"
 type ValkeySpec struct {
 	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
@@ -91,6 +92,12 @@ type ValkeySpec struct {
 	// is necessary.
 	// +optional
 	Storage *corev1.PersistentVolumeClaim `json:"storage,omitempty"`
+
+	// Persistence configures RDB snapshots and the append-only file. When it
+	// is unset the operator leaves persistence alone: RDB snapshots with the
+	// default save rules, unless extraConfig says otherwise.
+	// +optional
+	Persistence *PersistenceSpec `json:"persistence,omitempty"`
 
 	// Resources requirements and limits for the Valkey Server container
 	// +optional
@@ -167,6 +174,69 @@ type ValkeySpec struct {
 	// +kubebuilder:default:=false
 	// +optional
 	PlatformManagedSecurityContext bool `json:"platformManagedSecurityContext,omitempty"`
+}
+
+// PersistenceMode selects how Valkey saves its dataset to disk.
+// +kubebuilder:validation:Enum=none;rdb;aof;rdb+aof
+type PersistenceMode string
+
+const (
+	// PersistenceNone keeps the dataset in memory only: a restarted node comes
+	// back empty.
+	PersistenceNone PersistenceMode = "none"
+	// PersistenceRDB writes periodic point-in-time snapshots.
+	PersistenceRDB PersistenceMode = "rdb"
+	// PersistenceAOF logs every write to an append-only file.
+	PersistenceAOF PersistenceMode = "aof"
+	// PersistenceRDBAndAOF uses both snapshots and the append-only file.
+	PersistenceRDBAndAOF PersistenceMode = "rdb+aof"
+)
+
+// PersistenceSpec configures how Valkey persists its dataset.
+// +kubebuilder:validation:XValidation:rule="!has(self.rdb) || self.mode in ['rdb', 'rdb+aof']",message="rdb settings require mode rdb or rdb+aof"
+// +kubebuilder:validation:XValidation:rule="!has(self.aof) || self.mode in ['aof', 'rdb+aof']",message="aof settings require mode aof or rdb+aof"
+type PersistenceSpec struct {
+	// Mode is none, rdb, aof or rdb+aof. With none, a restarted node comes back
+	// empty, so use it only for caches.
+	//
+	// Changing the mode is applied to running nodes without a restart. The
+	// operator waits for every node to write its data in the new format
+	// before it updates valkey.conf. Switching to none leaves the last
+	// snapshot on disk, and a node that restarts later loads it.
+	// +kubebuilder:default:=rdb
+	// +optional
+	Mode PersistenceMode `json:"mode,omitempty"`
+
+	// RDB snapshot settings.
+	// +optional
+	RDB *RDBSpec `json:"rdb,omitempty"`
+
+	// AOF settings.
+	// +optional
+	AOF *AOFSpec `json:"aof,omitempty"`
+}
+
+// RDBSpec configures RDB snapshots.
+type RDBSpec struct {
+	// SaveRules are "<seconds> <changes>" pairs: snapshot when at least
+	// <changes> writes happened in the last <seconds>. Defaults to
+	// ["900 1", "300 10", "60 10000"].
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:Pattern=`^[0-9]+ [0-9]+$`
+	// +optional
+	SaveRules []string `json:"saveRules,omitempty"`
+}
+
+// AOFSpec configures the append-only file.
+type AOFSpec struct {
+	// Fsync is how often the AOF is flushed to disk: always (after every
+	// write), everysec (lose at most about a second) or no (when the OS
+	// decides).
+	// +kubebuilder:validation:Enum=always;everysec;no
+	// +kubebuilder:default:=everysec
+	// +optional
+	Fsync string `json:"fsync,omitempty"`
 }
 
 // ModuleConfig defines a Valkey module to load at startup.
@@ -258,6 +328,13 @@ type ValkeyStatus struct {
 	// Important: Run "make" to regenerate code after modifying this file
 	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type" protobuf:"bytes,1,rep,name=conditions"`
 	Ready      bool               `json:"ready"`
+
+	// Persistence is the persistence configuration every node has switched
+	// to. valkey.conf is rendered from it, not from spec.persistence, so a
+	// node that restarts in the middle of a mode change starts with a
+	// configuration that matches the files on its disk.
+	// +optional
+	Persistence *PersistenceSpec `json:"persistence,omitempty"`
 }
 
 // +kubebuilder:object:root=true
