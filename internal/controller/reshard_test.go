@@ -450,7 +450,15 @@ func TestReplicasToPromote(t *testing.T) {
 
 	got := replicasToPromote([]*valkeyNode{r1b, fresh, r0, p0, r1}, stale)
 	if len(got) != 1 || got[0] != r1 {
-		t.Fatalf("want the lowest-ordinal replica of the vanished primary, got %v", got)
+		t.Fatalf("with equal offsets want the lowest-ordinal replica, got %v", got)
+	}
+
+	// The replica that has processed the most of the stream wins over a
+	// lower ordinal that lags behind.
+	lagging := &valkeyNode{name: "vk-3", id: "r1", index: 3, flags: []string{"slave"}, primary: "old1", replOffset: 100}
+	current := &valkeyNode{name: "vk-5", id: "r1b", index: 5, flags: []string{"slave"}, primary: "old1", replOffset: 5000}
+	if got := replicasToPromote([]*valkeyNode{lagging, fresh, r0, p0, current}, stale); len(got) != 1 || got[0] != current {
+		t.Fatalf("want the most up-to-date replica, got %v", got)
 	}
 
 	// Once the promoted replica owns the slots nothing else is promoted,

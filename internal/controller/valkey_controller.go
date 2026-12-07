@@ -271,6 +271,12 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if !valkey.Status.Ready {
 		return ctrl.Result{RequeueAfter: time.Second * 5}, nil
 	}
+	// A held emptyDir rollout moves one pod further while the cluster is
+	// healthy; the rest of the reconcile still runs meanwhile.
+	rolling, err := r.advanceRollout(ctx, valkey)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	if externalAccess && externalType == LoadBalancer {
 		if err := r.setClusterAnnounceIp(ctx, valkey); err != nil {
 			return ctrl.Result{RequeueAfter: time.Second * 5}, nil
@@ -284,6 +290,9 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 		}
 		return ctrl.Result{}, err
+	}
+	if rolling {
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 
 	return ctrl.Result{}, nil
@@ -838,6 +847,13 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	if promote := replicasToPromote(allNodes, stale); len(promote) > 0 {
 		names := make([]string, 0, len(promote))
 		for _, node := range promote {
+			// A TAKEOVER sent by an earlier reconcile may already have
+			// promoted the node before gossip shows it: ask the node itself
+			// rather than send it (and report it) again.
+			if role, err := nodeRole(ctx, node); err == nil && role == "master" {
+				names = append(names, node.name)
+				continue
+			}
 			// TAKEOVER needs no agreement from the old primary, whose ID no
 			// pod has any more.
 			if err := node.client.Do(ctx, node.client.B().ClusterFailover().Takeover().Build()).Error(); err != nil {
@@ -1014,6 +1030,11 @@ func (r *ValkeyReconciler) getClusterNodes(ctx context.Context, valkey *hyperv1.
 			parts := strings.Split(line, ":")
 			if parts[0] == "valkey_version" && len(parts) > 1 {
 				node.majorVersion = parseMajorVersion(parts[1])
+			}
+			if parts[0] == "slave_repl_offset" && len(parts) > 1 {
+				if off, err := strconv.ParseInt(parts[1], 10, 64); err == nil {
+					node.replOffset = off
+				}
 			}
 			if parts[0] == "tcp_port" {
 				if port, err := strconv.Atoi(parts[1]); err == nil {
@@ -3046,9 +3067,19 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	if !equality.Semantic.DeepEqual(dataEmptyDir(existingSts), dataEmptyDir(sts)) {
 		updateReasons = append(updateReasons, "emptyDir")
 	}
-	if !equality.Semantic.DeepEqual(normalizeRetentionPolicy(existingSts.Spec.PersistentVolumeClaimRetentionPolicy),
-		normalizeRetentionPolicy(sts.Spec.PersistentVolumeClaimRetentionPolicy)) {
+	desiredPolicy := normalizeRetentionPolicy(sts.Spec.PersistentVolumeClaimRetentionPolicy)
+	policyDiffers := !equality.Semantic.DeepEqual(
+		normalizeRetentionPolicy(existingSts.Spec.PersistentVolumeClaimRetentionPolicy), desiredPolicy)
+	// A server that drops the field (StatefulSetAutoDeletePVC off) stores
+	// Retain whatever is sent; once that is recorded for this generation,
+	// don't update the StatefulSet again for it on every reconcile.
+	if policyDiffers && !retentionPolicyDropped(valkey) {
 		updateReasons = append(updateReasons, "pvcRetentionPolicy")
+	}
+	if !policyDiffers {
+		if err := r.setRetentionPolicyCondition(ctx, valkey, true); err != nil {
+			return err
+		}
 	}
 	if existingSts.Spec.Template.Spec.Containers[0].Image != image {
 		sts.Spec.Template.Spec.Containers[0].Image = image
@@ -3060,10 +3091,19 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	if err := r.checkStorageSpec(ctx, valkey, existingSts); err != nil {
 		return err
 	}
+	holdRollout(valkey, existingSts, sts, updateReasons)
 	if len(updateReasons) > 0 {
 		if err := r.Update(ctx, sts); err != nil {
 			logger.Error(err, "failed to update statefulset")
 			return err
+		}
+		// Update fills sts with what the server stored.
+		if policyDiffers {
+			stored := normalizeRetentionPolicy(sts.Spec.PersistentVolumeClaimRetentionPolicy)
+			if err := r.setRetentionPolicyCondition(ctx, valkey,
+				equality.Semantic.DeepEqual(stored, desiredPolicy)); err != nil {
+				return err
+			}
 		}
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Update", "%s",
 			fmt.Sprintf("StatefulSet %s/%s is updated (%s)",
@@ -3195,6 +3235,14 @@ func exporterChange(existing, desired []corev1.Container) string {
 		return "exporter image"
 	case !equality.Semantic.DeepEqual(have.Resources, want.Resources):
 		return "exporter resources"
+	case !equality.Semantic.DeepEqual(have.Env, want.Env):
+		return "exporter env"
+	case !equality.Semantic.DeepEqual(have.Command, want.Command):
+		return "exporter command"
+	case !equality.Semantic.DeepEqual(have.VolumeMounts, want.VolumeMounts):
+		return "exporter volumeMounts"
+	case !equality.Semantic.DeepEqual(have.SecurityContext, want.SecurityContext):
+		return "exporter securityContext"
 	}
 	return ""
 }
@@ -3212,6 +3260,52 @@ func (r *ValkeyReconciler) defaultStorageClass(ctx context.Context) (string, err
 		}
 	}
 	return "", nil
+}
+
+// ConditionPVCRetentionPolicyApplied reports whether the StatefulSet stores
+// spec.persistentVolumeClaimRetentionPolicy. It is False when the API server
+// drops the field (the StatefulSetAutoDeletePVC feature gate is off).
+const ConditionPVCRetentionPolicyApplied = "PVCRetentionPolicyApplied"
+
+// retentionPolicyDropped reports whether the server was seen dropping the
+// retention policy for the current generation of the spec.
+func retentionPolicyDropped(valkey *hyperv1.Valkey) bool {
+	c := meta.FindStatusCondition(valkey.Status.Conditions, ConditionPVCRetentionPolicyApplied)
+	return c != nil && c.Status == metav1.ConditionFalse && c.ObservedGeneration == valkey.Generation
+}
+
+// setRetentionPolicyCondition records whether the retention policy took
+// effect. A True condition is only written to clear an earlier False one, so
+// Valkeys that never hit the problem don't gain a condition.
+func (r *ValkeyReconciler) setRetentionPolicyCondition(ctx context.Context, valkey *hyperv1.Valkey, applied bool) error {
+	existing := meta.FindStatusCondition(valkey.Status.Conditions, ConditionPVCRetentionPolicyApplied)
+	if applied && existing == nil {
+		return nil
+	}
+	cond := metav1.Condition{
+		Type:               ConditionPVCRetentionPolicyApplied,
+		Status:             metav1.ConditionTrue,
+		Reason:             "Applied",
+		Message:            "the StatefulSet stores spec.persistentVolumeClaimRetentionPolicy",
+		ObservedGeneration: valkey.Generation,
+	}
+	if !applied {
+		cond.Status = metav1.ConditionFalse
+		cond.Reason = "NotSupported"
+		cond.Message = "the API server dropped the StatefulSet's persistentVolumeClaimRetentionPolicy " +
+			"(is the StatefulSetAutoDeletePVC feature gate off?); volume claims are retained"
+	}
+	if !meta.SetStatusCondition(&valkey.Status.Conditions, cond) {
+		return nil
+	}
+	if !applied {
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "PVCRetentionPolicyIgnored", "Reconcile", "%s", cond.Message)
+	}
+	if err := r.Client.Status().Update(ctx, valkey); err != nil {
+		log.FromContext(ctx).Error(err, "Valkey status update failed.")
+		return err
+	}
+	return nil
 }
 
 // ConditionStorageSynced reports whether spec.storage matches the

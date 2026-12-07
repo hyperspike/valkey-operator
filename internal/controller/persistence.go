@@ -551,6 +551,12 @@ func (r *ValkeyReconciler) initPersistenceStatus(ctx context.Context, valkey *hy
 // dataVolumes returns the claims the StatefulSet creates for the data
 // volume, which outlive it.
 func (r *ValkeyReconciler) dataVolumes(ctx context.Context, valkey *hyperv1.Valkey) ([]corev1.PersistentVolumeClaim, error) {
+	// An emptyDir Valkey has no claims of its own: any that match the name
+	// were left behind by an earlier Valkey of the same name and say
+	// nothing about this one's data.
+	if valkey.Spec.EmptyDir != nil {
+		return nil, nil
+	}
 	list := &corev1.PersistentVolumeClaimList{}
 	if err := r.List(ctx, list, client.InNamespace(valkey.Namespace)); err != nil {
 		return nil, err
