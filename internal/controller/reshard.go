@@ -625,7 +625,7 @@ func orderMoves(moves []slotMove) []slotMove {
 
 // clusterConverged reports whether every node knows every other node. Slot
 // migration commands reference node IDs, which fail until gossip has spread.
-func clusterConverged(nodes []*valkeyNode) error {
+func clusterConverged(nodes []*valkeyNode, checkAddrs bool) error {
 	for _, n := range nodes {
 		for _, peer := range nodes {
 			if n == peer || peer.id == "" {
@@ -633,6 +633,9 @@ func clusterConverged(nodes []*valkeyNode) error {
 			}
 			if !n.knownIDs[peer.id] {
 				return notReadyf("node %s does not know %s yet", n.name, peer.name)
+			}
+			if checkAddrs && staleAddress(n, peer) {
+				return notReadyf("node %s still lists %s at its old address %s", n.name, peer.name, n.peerAddrs[peer.id])
 			}
 		}
 	}

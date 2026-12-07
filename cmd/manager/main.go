@@ -44,7 +44,9 @@ import (
 	hyperspikeiov1 "hyperspike.io/valkey-operator/api/v1"
 	"hyperspike.io/valkey-operator/cfg"
 	"hyperspike.io/valkey-operator/internal/controller"
+	"hyperspike.io/valkey-operator/internal/crds"
 	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	// +kubebuilder:scaffold:imports
 )
@@ -65,6 +67,7 @@ func init() {
 	utilruntime.Must(hyperspikeiov1.AddToScheme(scheme))
 	utilruntime.Must(monitoringv1.AddToScheme(scheme))
 	utilruntime.Must(certv1.AddToScheme(scheme))
+	utilruntime.Must(apiextensionsv1.AddToScheme(scheme))
 	// +kubebuilder:scaffold:scheme
 }
 
@@ -83,6 +86,7 @@ func main() {
 	var probeAddr string
 	var secureMetrics bool
 	var enableHTTP2 bool
+	var installCRDs bool
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metric endpoint binds to. "+
 		"Use the port :8080. If not set, it will be 0 in order to disable the metrics server")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
@@ -93,6 +97,9 @@ func main() {
 		"If set the metrics endpoint is served securely")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
+	flag.BoolVar(&installCRDs, "install-crds", true,
+		"Install and upgrade the operator's CustomResourceDefinitions at startup. "+
+			"Turn it off when something else manages them, such as OLM.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -123,7 +130,22 @@ func main() {
 		TLSOpts: tlsOpts,
 	})
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	ctx := ctrl.SetupSignalHandler()
+	restCfg := ctrl.GetConfigOrDie()
+	if installCRDs {
+		// Before the manager starts, so its caches find the kinds they watch.
+		c, err := client.New(restCfg, client.Options{Scheme: scheme})
+		if err != nil {
+			setupLog.Error(err, "unable to create a client to install the CRDs")
+			os.Exit(1)
+		}
+		if err := crds.Install(ctx, c, Version, setupLog); err != nil {
+			setupLog.Error(err, "unable to install the CRDs")
+			os.Exit(1)
+		}
+	}
+
+	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme: scheme,
 		Metrics: metricsserver.Options{
 			BindAddress:   metricsAddr,
@@ -154,7 +176,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	ctx := ctrl.SetupSignalHandler()
 	// k8sClient :=
 	instanceName := os.Getenv("INSTANCE_NAME")
 	if instanceName == "" {

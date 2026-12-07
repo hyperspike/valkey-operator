@@ -50,6 +50,11 @@ type valkeyNode struct {
 	knownIDs map[string]bool
 	// knownIPs are the peer addresses this node's CLUSTER NODES lists.
 	knownIPs map[string]bool
+	// peerAddrs maps each peer ID this node knows (handshakes aside) to the
+	// address it lists it under.
+	peerAddrs map[string]string
+	// handshakeIPs are the addresses this node is in a MEET handshake with.
+	handshakeIPs map[string]bool
 	// majorVersion is the Valkey major version the node runs (0 if unknown).
 	majorVersion int
 	// replOffset is the replication offset a replica has processed
@@ -77,6 +82,16 @@ func separation(a, b *valkeyNode) int {
 		return 2
 	}
 	return 1
+}
+
+// staleAddress reports whether n lists peer under an address other than the
+// peer's pod IP. That happens when every pod restarts at once (hibernation, a
+// node reboot): each node comes back knowing the others' IDs at their old
+// addresses, and none of them can reach the others until it is told the new
+// ones. Only meaningful when nodes announce their pod IPs.
+func staleAddress(n, peer *valkeyNode) bool {
+	addr, ok := n.peerAddrs[peer.id]
+	return ok && addr != "" && peer.ip != "" && addr != peer.ip
 }
 
 // readInfo fills in what the node's INFO output reports: its version,

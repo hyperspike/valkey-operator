@@ -157,6 +157,30 @@ healthy and every replica is in sync:
   `spec.terminationGracePeriodSeconds` (default 60) bounds the handoff and
   the shutdown save.
 
+### Hibernation
+
+Annotate a Valkey to stop all of its pods while keeping its volumes, Secrets
+and Services, so an idle cluster costs only its storage:
+
+```sh
+kubectl annotate valkey my-cluster hyperspike.io/hibernation=on
+```
+
+Each node saves its dataset as it stops. Remove the annotation to start the
+pods again on the same volumes; the cluster re-forms with its data:
+
+```sh
+kubectl annotate valkey my-cluster hyperspike.io/hibernation-
+```
+
+The `Hibernated` condition reports progress, and `status.ready` is false while
+hibernating. Hibernation is refused (the cluster keeps running, with a
+`HibernationRefused` event) when stopping the pods would lose the data: with
+`emptyDir` storage, with `persistentVolumeClaimRetentionPolicy.whenScaled:
+Delete`, or with persistence mode `none`.
+A surge rollout under way finishes first, so no shard is left on a surge
+pod's emptyDir.
+
 ### Scheduling
 
 By default the pods prefer to run on different nodes. `spec.affinity` replaces
@@ -195,6 +219,12 @@ spec:
     # group: cert-manager.io (set it for an external issuer)
 ```
 
+Renewed certificates are loaded without restarting anything: Valkey checks its
+certificate files every minute (`tls-auto-reload-interval`), and the external
+access proxy watches its certificate directories. TLS therefore needs Valkey
+9.1 or later when you set `spec.image`; older versions refuse to start with
+that directive.
+
 `spec.externalAccess.issuerRef` sets a different issuer for the external access
 certificate; without it the server's issuer is used. `issuerRef` replaces the
 deprecated `certIssuer` and `certIssuerType`, which still work. Set one or the
@@ -219,6 +249,17 @@ exporter's requests and limits with `spec.exporterResources`, which takes the
 same form as `spec.resources`.
 
 ## Project Distribution
+
+### CRDs
+
+The operator installs and upgrades its CustomResourceDefinitions itself at
+startup, with server-side apply, so the schema always matches the running
+version. That includes Helm installs, where Helm would otherwise never
+upgrade a chart's CRDs. The manifests and the chart still ship the CRDs for
+the first install. When the operator is rolled back, it leaves a CRD that a
+newer version applied untouched. Pass `--install-crds=false` when something
+else manages the CRDs (OLM, say); the operator then needs no RBAC on
+`customresourcedefinitions` beyond what you grant it.
 
 ### Vanilla Kubernetes Manifests
 
