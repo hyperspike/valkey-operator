@@ -38,6 +38,8 @@ const (
 	// no labels on purpose: unlabeled CRs used to crash the operator.
 	clusterName = "e2e-scale"
 	keyCount    = 1000
+	// standaloneName is the Valkey CR run with cluster mode disabled.
+	standaloneName = "e2e-standalone"
 )
 
 func env(key, def string) string {
@@ -202,6 +204,8 @@ var _ = Describe("valkey-operator", Ordered, func() {
 		By("cleaning up")
 		_, _ = kubectl("delete", "valkey", clusterName, "--ignore-not-found", "--wait=true")
 		_, _ = kubectl("delete", "pvc", "-l", "app.kubernetes.io/instance="+clusterName, "--ignore-not-found")
+		_, _ = kubectl("delete", "valkey", standaloneName, "--ignore-not-found", "--wait=true")
+		_, _ = kubectl("delete", "pvc", "-l", "app.kubernetes.io/instance="+standaloneName, "--ignore-not-found")
 		_, _ = kubectl("delete", "ns", namespace, "--ignore-not-found")
 	})
 
@@ -241,6 +245,56 @@ spec:
 	It("keeps every key when scaling down", func() {
 		scaleTo(3)
 		expectAllKeys(password())
+	})
+
+	It("runs a standalone server with cluster mode off", func() {
+		manifest := fmt.Sprintf(`apiVersion: hyperspike.io/v1
+kind: Valkey
+metadata:
+  name: %s
+  namespace: default
+spec:
+  standalone: true
+  volumePermissions: true
+`, standaloneName)
+		apply := exec.Command("kubectl", "apply", "-f", "-")
+		apply.Stdin = strings.NewReader(manifest)
+		_, err := utils.Run(apply)
+		Expect(err).NotTo(HaveOccurred())
+
+		time.Sleep(5 * time.Second)
+		Eventually(func(g Gomega) {
+			ready, err := kubectl("get", "valkey", standaloneName, "-o", "jsonpath={.status.ready}")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(ready).To(Equal("true"))
+			replicas, err := kubectl("get", "sts", standaloneName, "-o", "jsonpath={.status.readyReplicas}")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(replicas).To(Equal("1"))
+		}, 5*time.Minute, 5*time.Second).Should(Succeed())
+
+		enc, err := kubectl("get", "secret", standaloneName, "-o", "jsonpath={.data.password}")
+		Expect(err).NotTo(HaveOccurred())
+		pw, err := base64.StdEncoding.DecodeString(enc)
+		Expect(err).NotTo(HaveOccurred())
+		pod := standaloneName + "-0"
+
+		out, err := valkeyCLI(pod, string(pw), "", "config", "get", "cluster-enabled")
+		Expect(err).NotTo(HaveOccurred(), out)
+		Expect(out).To(ContainSubstring("no"))
+		out, err = valkeyCLI(pod, string(pw), "", "info", "cluster")
+		Expect(err).NotTo(HaveOccurred(), out)
+		Expect(out).To(ContainSubstring("cluster_enabled:0"))
+
+		By("writing keys from every slot to the single server")
+		var b strings.Builder
+		for i := 1; i <= 100; i++ {
+			fmt.Fprintf(&b, "SET key:%d val:%d\n", i, i)
+		}
+		out, err = valkeyCLI(pod, string(pw), b.String())
+		Expect(err).NotTo(HaveOccurred(), out)
+		out, err = valkeyCLI(pod, string(pw), "", "dbsize")
+		Expect(err).NotTo(HaveOccurred(), out)
+		Expect(strings.TrimSpace(out)).To(Equal("100"))
 	})
 
 	It("never panics", func() {

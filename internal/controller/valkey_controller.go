@@ -236,13 +236,15 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err = r.upsertPodDisruptionBudget(ctx, valkey); err != nil {
 		return ctrl.Result{}, err
 	}
+	// A standalone server has no cluster to drain, bootstrap or balance.
+	standalone := valkey.Spec.Standalone
 	// When the cluster shrinks, move every slot (and its keys) off the pods
 	// that are about to be removed before the StatefulSet deletes them.
 	shrinking, err := r.isShrinking(ctx, valkey)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if shrinking {
+	if shrinking && !standalone {
 		if err = r.initCluster(ctx, valkey); err != nil {
 			// Still roll out unrelated changes (an image fix, say) while the
 			// drain waits, or a broken pod could block its own repair.
@@ -255,12 +257,14 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err = r.upsertStatefulSet(ctx, valkey); err != nil {
 		return ctrl.Result{}, err
 	}
-	if err = r.initCluster(ctx, valkey); err != nil {
-		return r.requeueIfNotReady(ctx, valkey, err)
+	if !standalone {
+		if err = r.initCluster(ctx, valkey); err != nil {
+			return r.requeueIfNotReady(ctx, valkey, err)
+		}
 	}
 	// balanceNodes meets new pods and forgets removed ones, so it runs before
 	// checkState, which requires the cluster to know exactly the desired nodes.
-	if externalType != LoadBalancer {
+	if !standalone && externalType != LoadBalancer {
 		if err := r.balanceNodes(ctx, valkey); err != nil {
 			return r.requeueIfNotReady(ctx, valkey, err)
 		}
@@ -277,7 +281,7 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if externalAccess && externalType == LoadBalancer {
+	if !standalone && externalAccess && externalType == LoadBalancer {
 		if err := r.setClusterAnnounceIp(ctx, valkey); err != nil {
 			return ctrl.Result{RequeueAfter: time.Second * 5}, nil
 		}
@@ -327,6 +331,11 @@ func (r *ValkeyReconciler) isShrinking(ctx context.Context, valkey *hyperv1.Valk
 }
 
 func (r *ValkeyReconciler) validateValkeySpec(valkey *hyperv1.Valkey) error {
+	if valkey.Spec.Standalone {
+		// nodes defaults to 3, so it is pinned here rather than rejected.
+		valkey.Spec.Shards = 1
+		valkey.Spec.Replicas = 0
+	}
 	if valkey.Spec.Shards < 1 {
 		valkey.Spec.Shards = r.GlobalConfig.Nodes
 		if valkey.Spec.Shards < 1 {
@@ -405,7 +414,7 @@ func valkeyCommand(valkey *hyperv1.Valkey) []string {
 			"--primaryauth", "$(VALKEY_PASSWORD)",
 		}
 	}
-	if resolveEndpointType(valkey) == "hostname" {
+	if !valkey.Spec.Standalone && resolveEndpointType(valkey) == "hostname" {
 		cmd = append(cmd, "--cluster-announce-hostname",
 			fmt.Sprintf("$(POD_NAME).%s-headless.%s.svc.%s", valkey.Name, valkey.Namespace, valkey.Spec.ClusterDomain))
 	}
@@ -527,6 +536,14 @@ func (r *ValkeyReconciler) checkState(ctx context.Context, valkey *hyperv1.Valke
 		if err != nil {
 			healthy, reason = false, fmt.Sprintf("%s unreachable: %v", pod, err)
 			break
+		}
+		if valkey.Spec.Standalone {
+			err = vClient.Do(ctx, vClient.B().Ping().Build()).Error()
+			vClient.Close()
+			if err != nil {
+				healthy, reason = false, fmt.Sprintf("%s: ping: %v", pod, err)
+			}
+			continue
 		}
 		info, err := vClient.Do(ctx, vClient.B().ClusterInfo().Build()).ToString()
 		vClient.Close()
@@ -1470,6 +1487,30 @@ func (r *ValkeyReconciler) upsertExternalAccessProxySecret(ctx context.Context, 
           - inline_string: "` + password + `"`
 		upstreamPassword = `            inline_string: "` + password + `"`
 	}
+	// envoy.clusters.redis discovers the topology with CLUSTER SLOTS, which a
+	// standalone server rejects; it is reached as a plain DNS upstream instead.
+	upstreamCluster := `    lb_policy: CLUSTER_PROVIDED
+    load_assignment:
+      cluster_name: redis_cluster
+      endpoints:
+      - lb_endpoints:
+` + strings.Join(endpoints, "\n") + `
+    cluster_type:
+      name: envoy.clusters.redis
+      typed_config:
+        "@type": type.googleapis.com/google.protobuf.Struct
+        value:
+          cluster_refresh_rate: 1s
+          cluster_refresh_timeout: 4s`
+	if valkey.Spec.Standalone {
+		upstreamCluster = `    type: STRICT_DNS
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+      cluster_name: redis_cluster
+      endpoints:
+      - lb_endpoints:
+` + strings.Join(endpoints, "\n")
+	}
 	proxyLabels := labels(valkey)
 	proxyLabels["app.kubernetes.io/component"] = ValkeyProxy
 	secret := &corev1.Secret{
@@ -1504,19 +1545,7 @@ static_resources:
   clusters:
   - name: redis_cluster
     # type: STRICT_DNS  # static
-    lb_policy: CLUSTER_PROVIDED
-    load_assignment:
-      cluster_name: redis_cluster
-      endpoints:
-      - lb_endpoints:
-` + strings.Join(endpoints, "\n") + `
-    cluster_type:
-      name: envoy.clusters.redis
-      typed_config:
-        "@type": type.googleapis.com/google.protobuf.Struct
-        value:
-          cluster_refresh_rate: 1s
-          cluster_refresh_timeout: 4s
+` + upstreamCluster + `
     typed_extension_protocol_options:
       envoy.filters.network.redis_proxy:
         "@type": type.googleapis.com/google.protobuf.Struct
@@ -3346,6 +3375,20 @@ func (r *ValkeyReconciler) setStorageCondition(ctx context.Context, valkey *hype
 		return err
 	}
 	return nil
+}
+
+// UncachedObjects are the types the reconciler reads but never watches. The
+// manager's client reads them straight from the API server: a cached read
+// would start a cluster-wide informer for each type on first use, and while
+// that informer can't sync (missing list/watch RBAC, say) every read blocks
+// for good instead of returning an error. See #404.
+func UncachedObjects() []client.Object {
+	return []client.Object{
+		&corev1.Pod{},
+		&corev1.Service{},
+		&corev1.PersistentVolumeClaim{},
+		&storagev1.StorageClass{},
+	}
 }
 
 // SetupWithManager sets up the controller with the Manager.
