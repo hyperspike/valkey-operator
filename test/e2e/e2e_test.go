@@ -40,6 +40,14 @@ const (
 	keyCount    = 1000
 	// standaloneName is the Valkey CR run with cluster mode disabled.
 	standaloneName = "e2e-standalone"
+	// rolloutName is the Valkey CR with replicas whose pods are rolled while
+	// a client keeps writing.
+	rolloutName = "e2e-rollout"
+	writerPod   = "e2e-writer"
+	// maxWriteFailures is how many single writes may fail while the rollout
+	// runs: a graceful failover pauses its shard for well under a second, an
+	// ungraceful one fails writes for the whole cluster-node-timeout.
+	maxWriteFailures = 10
 )
 
 func env(key, def string) string {
@@ -94,6 +102,19 @@ func waitForCluster(pods int) {
 		names, err := kubectl("get", "pods", "-l", "app.kubernetes.io/instance="+clusterName, "-o", "name")
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(utils.GetNonEmptyLines(names)).To(HaveLen(pods))
+	}, 10*time.Minute, 5*time.Second).Should(Succeed())
+}
+
+// waitForReady waits for the named CR to report Ready with `pods` ready pods.
+func waitForReady(name string, pods int) {
+	time.Sleep(5 * time.Second)
+	Eventually(func(g Gomega) {
+		ready, err := kubectl("get", "valkey", name, "-o", "jsonpath={.status.ready}")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(ready).To(Equal("true"))
+		readyReplicas, err := kubectl("get", "sts", name, "-o", "jsonpath={.status.readyReplicas}")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(readyReplicas).To(Equal(strconv.Itoa(pods)))
 	}, 10*time.Minute, 5*time.Second).Should(Succeed())
 }
 
@@ -204,6 +225,9 @@ var _ = Describe("valkey-operator", Ordered, func() {
 		By("cleaning up")
 		_, _ = kubectl("delete", "valkey", clusterName, "--ignore-not-found", "--wait=true")
 		_, _ = kubectl("delete", "pvc", "-l", "app.kubernetes.io/instance="+clusterName, "--ignore-not-found")
+		_, _ = kubectl("delete", "pod", writerPod, "--ignore-not-found", "--wait=false")
+		_, _ = kubectl("delete", "valkey", rolloutName, "--ignore-not-found", "--wait=true")
+		_, _ = kubectl("delete", "pvc", "-l", "app.kubernetes.io/instance="+rolloutName, "--ignore-not-found")
 		_, _ = kubectl("delete", "valkey", standaloneName, "--ignore-not-found", "--wait=true")
 		_, _ = kubectl("delete", "pvc", "-l", "app.kubernetes.io/instance="+standaloneName, "--ignore-not-found")
 		_, _ = kubectl("delete", "ns", namespace, "--ignore-not-found")
@@ -295,6 +319,135 @@ spec:
 		out, err = valkeyCLI(pod, string(pw), "", "dbsize")
 		Expect(err).NotTo(HaveOccurred(), out)
 		Expect(strings.TrimSpace(out)).To(Equal("100"))
+	})
+
+	It("rolls a cluster with replicas without failing writes", func() {
+		manifest := fmt.Sprintf(`apiVersion: hyperspike.io/v1
+kind: Valkey
+metadata:
+  name: %s
+  namespace: default
+spec:
+  nodes: 3
+  replicas: 1
+  volumePermissions: true
+`, rolloutName)
+		apply := exec.Command("kubectl", "apply", "-f", "-")
+		apply.Stdin = strings.NewReader(manifest)
+		_, err := utils.Run(apply)
+		Expect(err).NotTo(HaveOccurred())
+		waitForReady(rolloutName, 6)
+
+		enc, err := kubectl("get", "secret", rolloutName, "-o", "jsonpath={.data.password}")
+		Expect(err).NotTo(HaveOccurred())
+		pwBytes, err := base64.StdEncoding.DecodeString(enc)
+		Expect(err).NotTo(HaveOccurred())
+		pw := string(pwBytes)
+
+		By("starting a client that writes a key every 100ms")
+		// Each write is its own connection through the Service, following
+		// MOVED redirects, so it sees every primary change as a client would.
+		writer := fmt.Sprintf(`i=0; fail=0
+while [ ! -f /tmp/stop ]; do
+  i=$((i+1))
+  out=$(timeout 2 valkey-cli -c -h %s -a "$PW" --no-auth-warning SET w:$i $i 2>&1 | tail -n 1)
+  if [ "$out" != "OK" ]; then fail=$((fail+1)); echo "FAIL $i $out"; fi
+  sleep 0.1
+done
+echo "DONE $i $fail"
+sleep 3600`, rolloutName)
+		_, err = kubectl("run", writerPod, "--image="+valkeyImage, "--image-pull-policy=IfNotPresent",
+			"--restart=Never", "--env=PW="+pw, "--command", "--", "sh", "-c", writer)
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func() error {
+			_, err := kubectl("wait", "pod", writerPod, "--for=condition=Ready", "--timeout=10s")
+			return err
+		}, 3*time.Minute, 5*time.Second).Should(Succeed())
+
+		By("changing the config, which rolls every pod")
+		before, err := kubectl("get", "sts", rolloutName, "-o", "jsonpath={.status.currentRevision}")
+		Expect(err).NotTo(HaveOccurred())
+		_, err = kubectl("patch", "valkey", rolloutName, "--type", "merge",
+			"-p", `{"spec":{"extraConfig":"# e2e rollout\n"}}`)
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func(g Gomega) {
+			cur, err := kubectl("get", "sts", rolloutName, "-o",
+				"jsonpath={.status.currentRevision} {.status.updateRevision} {.status.updatedReplicas}")
+			g.Expect(err).NotTo(HaveOccurred())
+			f := strings.Fields(cur)
+			g.Expect(f).To(HaveLen(3))
+			g.Expect(f[0]).NotTo(Equal(before))
+			g.Expect(f[0]).To(Equal(f[1]))
+			g.Expect(f[2]).To(Equal("6"))
+		}, 20*time.Minute, 5*time.Second).Should(Succeed())
+		waitForReady(rolloutName, 6)
+
+		By("deleting a primary's pod, which hands its slots over in preStop")
+		var primary string
+		for i := 0; i < 6; i++ {
+			pod := fmt.Sprintf("%s-%d", rolloutName, i)
+			out, err := valkeyCLI(pod, pw, "", "role")
+			Expect(err).NotTo(HaveOccurred(), out)
+			if strings.HasPrefix(out, "master") {
+				primary = pod
+				break
+			}
+		}
+		Expect(primary).NotTo(BeEmpty())
+		_, err = kubectl("delete", "pod", primary, "--wait=true")
+		Expect(err).NotTo(HaveOccurred())
+		waitForReady(rolloutName, 6)
+
+		By("checking the writes")
+		_, err = kubectl("exec", writerPod, "--", "touch", "/tmp/stop")
+		Expect(err).NotTo(HaveOccurred())
+		var logs string
+		Eventually(func(g Gomega) {
+			logs, err = kubectl("logs", writerPod)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(logs).To(ContainSubstring("DONE "))
+		}, time.Minute, 2*time.Second).Should(Succeed())
+		var total, failed int
+		failedKeys := map[int]bool{}
+		for _, line := range strings.Split(logs, "\n") {
+			f := strings.Fields(line)
+			switch {
+			case len(f) >= 2 && f[0] == "FAIL":
+				n, _ := strconv.Atoi(f[1])
+				failedKeys[n] = true
+			case len(f) == 3 && f[0] == "DONE":
+				total, _ = strconv.Atoi(f[1])
+				failed, _ = strconv.Atoi(f[2])
+			}
+		}
+		GinkgoWriter.Printf("writes: %d, failed: %d\n", total, failed)
+		Expect(total).To(BeNumerically(">", 100))
+		Expect(failed).To(BeNumerically("<=", maxWriteFailures), logs)
+
+		By("reading back every acknowledged write")
+		var b strings.Builder
+		want := make([]string, 0, total)
+		for i := 1; i <= total; i++ {
+			if failedKeys[i] {
+				continue
+			}
+			fmt.Fprintf(&b, "GET w:%d\n", i)
+			want = append(want, strconv.Itoa(i))
+		}
+		out, err := valkeyCLI(rolloutName+"-0", pw, b.String())
+		Expect(err).NotTo(HaveOccurred(), out)
+		got := make([]string, 0, len(want))
+		for _, l := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
+			if !strings.HasPrefix(l, "-> Redirected") {
+				got = append(got, l)
+			}
+		}
+		Expect(got).To(Equal(want))
+
+		events, err := kubectl("get", "events", "--field-selector", "involvedObject.name="+rolloutName,
+			"-o", "jsonpath={range .items[*]}{.reason}{\"\\n\"}{end}")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(events).NotTo(ContainSubstring("FailoverTimeout"))
 	})
 
 	It("never panics", func() {

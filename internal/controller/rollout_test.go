@@ -43,11 +43,110 @@ func TestHoldRollout(t *testing.T) {
 		t.Fatalf("non-template change: partition = %d, want 2", got)
 	}
 
-	// Claims survive a restart: the default rolling update is left alone.
+	// A PVC-backed cluster is gated too: primaries must be failed over first.
 	desired = &appsv1.StatefulSet{}
 	holdRollout(&hyperv1.Valkey{}, stsWithPartition(6, nil), desired, []string{"image"})
+	if got := partition(desired); got != 6 {
+		t.Fatalf("PVC cluster: partition = %d, want 6", got)
+	}
+
+	// A standalone server on a volume has nothing to wait for or hand over to.
+	desired = &appsv1.StatefulSet{}
+	holdRollout(&hyperv1.Valkey{Spec: hyperv1.ValkeySpec{Standalone: true}}, stsWithPartition(1, nil), desired, []string{"image"})
 	if desired.Spec.UpdateStrategy.RollingUpdate != nil {
-		t.Fatalf("PVC-backed Valkey got a partition")
+		t.Fatalf("PVC-backed standalone got a partition")
+	}
+
+	// A standalone server on an emptyDir is still paced.
+	desired = &appsv1.StatefulSet{}
+	holdRollout(&hyperv1.Valkey{Spec: hyperv1.ValkeySpec{Standalone: true, EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		stsWithPartition(1, nil), desired, []string{"image"})
+	if got := partition(desired); got != 1 {
+		t.Fatalf("emptyDir standalone: partition = %d, want 1", got)
+	}
+}
+
+func TestFailoverCandidate(t *testing.T) {
+	primary := &valkeyNode{id: "p", name: "v-0", index: 0, connected: true, flags: []string{"master"}}
+	replica := func(name string, index int, offset int64, synced bool) *valkeyNode {
+		return &valkeyNode{id: name, name: name, index: index, connected: true, flags: []string{"slave"},
+			primary: "p", replOffset: offset, synced: synced}
+	}
+
+	// 0 replicas: nothing to hand over to.
+	if got := failoverCandidate(primary, []*valkeyNode{primary}, nil); got != nil {
+		t.Fatalf("no replicas: got %s", got.name)
+	}
+
+	// 1 replica: it is chosen once synced, never before.
+	r1 := replica("v-3", 3, 100, false)
+	if got := failoverCandidate(primary, []*valkeyNode{primary, r1}, nil); got != nil {
+		t.Fatalf("unsynced replica chosen")
+	}
+	r1.synced = true
+	if got := failoverCandidate(primary, []*valkeyNode{primary, r1}, nil); got != r1 {
+		t.Fatalf("1 replica: got %v", got)
+	}
+	r1.connected = false
+	if got := failoverCandidate(primary, []*valkeyNode{primary, r1}, nil); got != nil {
+		t.Fatalf("unreachable replica chosen")
+	}
+	r1.connected = true
+
+	// 2 replicas: an updated one wins over a further-ahead one, then the
+	// offset decides, then the ordinal.
+	r2 := replica("v-6", 6, 200, true)
+	nodes := make([]*valkeyNode, 0, 4)
+	nodes = append(nodes, primary, r1, r2)
+	if got := failoverCandidate(primary, nodes, map[string]bool{"v-3": true}); got != r1 {
+		t.Fatalf("updated replica: got %s", got.name)
+	}
+	if got := failoverCandidate(primary, nodes, nil); got != r2 {
+		t.Fatalf("highest offset: got %s", got.name)
+	}
+	r2.replOffset = 100
+	if got := failoverCandidate(primary, nodes, nil); got != r1 {
+		t.Fatalf("lowest ordinal: got %s", got.name)
+	}
+
+	// A replica of another primary is never chosen.
+	other := replica("v-4", 4, 900, true)
+	other.primary = "q"
+	if got := failoverCandidate(primary, append(nodes, other), nil); got == other {
+		t.Fatalf("replica of another shard chosen")
+	}
+}
+
+func TestFailoverTracker(t *testing.T) {
+	var tr failoverTracker
+	v := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "v", Namespace: "ns"}}
+	if _, ok := tr.get(v, "v-0"); ok {
+		t.Fatal("empty tracker reported a failover")
+	}
+	tr.set(v, "v-0")
+	if _, ok := tr.get(v, "v-0"); !ok {
+		t.Fatal("failover not recorded")
+	}
+	if _, ok := tr.get(v, "v-1"); ok {
+		t.Fatal("failover reported for another pod")
+	}
+	tr.clear(v)
+	if _, ok := tr.get(v, "v-0"); ok {
+		t.Fatal("failover not cleared")
+	}
+}
+
+func TestPreStopFailoverWait(t *testing.T) {
+	grace := func(s int64) *hyperv1.Valkey {
+		return &hyperv1.Valkey{Spec: hyperv1.ValkeySpec{TerminationGracePeriodSeconds: &s}}
+	}
+	if got := terminationGracePeriod(&hyperv1.Valkey{}); got != 60 {
+		t.Fatalf("default grace = %d, want 60", got)
+	}
+	for _, c := range []struct{ grace, want int64 }{{60, 30}, {120, 30}, {20, 10}, {1, 1}} {
+		if got := preStopFailoverWait(grace(c.grace)); got != c.want {
+			t.Fatalf("grace %d: wait = %d, want %d", c.grace, got, c.want)
+		}
 	}
 }
 

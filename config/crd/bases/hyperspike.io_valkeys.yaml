@@ -2051,6 +2051,15 @@ spec:
                         type: string
                     type: object
                 type: object
+              terminationGracePeriodSeconds:
+                description: |-
+                  TerminationGracePeriodSeconds is how long a pod gets to stop. A
+                  primary first hands its slots to an in-sync replica (its preStop hook
+                  waits up to half of this, at most 30s), then Valkey saves and exits.
+                  Defaults to 60. Changing it rolls the pods.
+                format: int64
+                minimum: 1
+                type: integer
               tls:
                 default: false
                 description: TLS Support
