@@ -8,6 +8,10 @@
 
 if [ -n "$VALKEY_PASSWORD" ]; then export REDISCLI_AUTH="$VALKEY_PASSWORD"; fi
 WAIT=${VALKEY_PRESTOP_FAILOVER_WAIT:-20}
+# WAIT bounds the whole hook, not just the polling below: each valkey-cli call
+# may take up to 5s, and the rest of the grace period belongs to the shutdown
+# save.
+DEADLINE=$(($(date +%s) + WAIT))
 
 # cli HOST PORT ARGS... runs one valkey-cli command, bounded to 5 seconds.
 cli() {
@@ -54,15 +58,13 @@ port=$(echo "$best" | cut -d' ' -f3)
 echo "handing slots over to $ip:$port"
 cli "$ip" "$port" CLUSTER FAILOVER || exit 0
 
-i=0
-while [ "$i" -lt "$WAIT" ]; do
+while [ "$(date +%s)" -lt "$DEADLINE" ]; do
   role=$(cli localhost "$PORT" ROLE | head -n 1 | tr -d '\r')
   if [ "$role" = "slave" ]; then
     echo "now a replica of $ip:$port"
     exit 0
   fi
   sleep 1
-  i=$((i + 1))
 done
 echo "failover to $ip:$port did not complete within ${WAIT}s"
 exit 0
