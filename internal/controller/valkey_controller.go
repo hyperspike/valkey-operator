@@ -185,6 +185,12 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// A hibernating Valkey keeps its objects and volumes but runs no pods,
+	// so nothing below (which reads from or starts the nodes) may run.
+	hibernating, err := r.reconcileHibernation(ctx, valkey)
+	if err != nil || hibernating {
+		return ctrl.Result{}, err
+	}
 
 	// status.persistence must hold the mode the nodes' files are in before
 	// valkey.conf is rendered from it or the pods are rolled.
