@@ -172,6 +172,12 @@ spec:
     # group: cert-manager.io (set it for an external issuer)
 ```
 
+Renewed certificates are loaded without restarting anything: Valkey checks its
+certificate files every minute (`tls-auto-reload-interval`), and the external
+access proxy watches its certificate directories. TLS therefore needs Valkey
+9.1 or later when you set `spec.image`; older versions refuse to start with
+that directive.
+
 `spec.externalAccess.issuerRef` sets a different issuer for the external access
 certificate; without it the server's issuer is used. `issuerRef` replaces the
 deprecated `certIssuer` and `certIssuerType`, which still work. Set one or the

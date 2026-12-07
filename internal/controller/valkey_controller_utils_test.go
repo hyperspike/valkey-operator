@@ -415,6 +415,20 @@ func TestValkeyCommandUnchangedForIP(t *testing.T) {
 	}
 }
 
+// Renewed certificates are only picked up without a restart when Valkey is
+// told to watch them.
+func TestRenderValkeyConfTLSAutoReload(t *testing.T) {
+	for _, tls := range []bool{false, true} {
+		conf, err := renderValkeyConf(&hyperspikeiov1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "test"}, Spec: hyperspikeiov1.ValkeySpec{TLS: tls}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(conf, "\ntls-auto-reload-interval 60\n"); got != tls {
+			t.Errorf("tls=%v: tls-auto-reload-interval present=%v", tls, got)
+		}
+	}
+}
+
 func TestRenderValkeyConfEndpointType(t *testing.T) {
 	tests := []struct {
 		spec hyperspikeiov1.ValkeySpec
