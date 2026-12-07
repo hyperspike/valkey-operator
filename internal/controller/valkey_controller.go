@@ -216,6 +216,21 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		}
 	}
 
+	if valkey.Spec.TLS {
+		if err = r.upsertCertificate(ctx, valkey); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	// Before external access: the proxy config embeds the password, so a
+	// new CR whose Secret came after it never got past the proxy.
+	if !valkey.Spec.AnonymousAuth {
+		_, err = r.upsertSecret(ctx, valkey, true)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
 	externalAccess := false
 	externalType := ""
 	if valkey.Spec.ExternalAccess != nil && valkey.Spec.ExternalAccess.Enabled {
@@ -246,18 +261,6 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		}
 	}
 
-	if valkey.Spec.TLS {
-		if err = r.upsertCertificate(ctx, valkey); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-
-	if !valkey.Spec.AnonymousAuth {
-		_, err = r.upsertSecret(ctx, valkey, true)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-	}
 	if err = r.upsertPodDisruptionBudget(ctx, valkey); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -1460,9 +1463,9 @@ func (r *ValkeyReconciler) upsertProxyCertificate(ctx context.Context, valkey *h
 			},
 		},
 	}
-	hostname := valkey.Spec.ExternalAccess.Proxy.Hostname
-	if hostname != "" {
-		cert.Spec.DNSNames = append(cert.Spec.DNSNames, hostname)
+	// proxy is optional: externalAccess {enabled, type: Proxy} alone is valid.
+	if p := valkey.Spec.ExternalAccess.Proxy; p != nil && p.Hostname != "" {
+		cert.Spec.DNSNames = append(cert.Spec.DNSNames, p.Hostname)
 	}
 	op, err := r.applyCertificate(ctx, valkey, cert)
 	if err != nil {
@@ -1584,27 +1587,31 @@ func (r *ValkeyReconciler) upsertExternalAccessProxySecret(ctx context.Context, 
           # validation context is set, which would break existing clients.
           require_client_certificate: false # @TODO mtls auth
           common_tls_context:
-            tls_certificates:
-            - certificate_chain:
-                filename: /etc/envoy/certs/tls.crt
-              private_key:
-                filename: /etc/envoy/certs/tls.key
-            validation_context:
-              trusted_ca:
-                filename: /etc/envoy/certs/ca.crt`
+            tls_certificate_sds_secret_configs:
+            - name: ` + proxySDSServerCert + `
+              sds_config:
+                path_config_source:
+                  path: ` + proxySDSMountPath + "/" + proxySDSServerCert + `.yaml
+                  watched_directory:
+                    path: ` + proxySDSMountPath + `
+            validation_context_sds_secret_config:
+              name: ` + proxySDSServerCA + `
+              sds_config:
+                path_config_source:
+                  path: ` + proxySDSMountPath + "/" + proxySDSServerCA + `.yaml
+                  watched_directory:
+                    path: ` + proxySDSMountPath
 		tlsClient = `    transport_socket:
       name: envoy.transport_sockets.tls
       typed_config:
         "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
         common_tls_context:
-          #tls_certificates:
-          #  certificate_chain:
-          #    filename: "certs/client.crt"
-          #  private_key:
-          #    filename: "/etc/valkey/certs/client.key"
+          # Inline, not SDS: Envoy loads SDS secrets only after its clusters
+          # initialize, and this cluster can't initialize without it. Only a
+          # new CA would change it, which renewals don't.
           validation_context:
             trusted_ca:
-              filename: "/etc/valkey/certs/ca.crt"`
+              filename: "` + tlsCertsMountPath + `/ca.crt"`
 	}
 	upstreamPassword := ""
 	downstreamPassword := ""
@@ -1651,7 +1658,11 @@ func (r *ValkeyReconciler) upsertExternalAccessProxySecret(ctx context.Context, 
 			Labels:    proxyLabels,
 		},
 		Data: map[string][]byte{
+			// node is required by the SDS-loaded TLS contexts.
 			"envoy.yaml": []byte(`
+node:
+  id: ` + valkey.Name + `-proxy
+  cluster: ` + valkey.Name + `-proxy
 static_resources:
   listeners:
   - name: redis_listener
@@ -1692,6 +1703,11 @@ admin:
 `),
 		},
 	}
+	if valkey.Spec.TLS {
+		for name, content := range proxySDSSecrets() {
+			secret.Data[name+".yaml"] = []byte(content)
+		}
+	}
 
 	if err := controllerutil.SetControllerReference(valkey, secret, r.Scheme); err != nil {
 		return err
@@ -1710,6 +1726,47 @@ admin:
 			fmt.Sprintf("ConfigMap %s/%s is created", valkey.Namespace, valkey.Name+"-proxy"))
 	}
 	return nil
+}
+
+// Envoy reloads certificates only when they come from SDS: inline
+// tls_certificates and trusted_ca filenames are read once at startup and
+// would be served until the pod restarts, long after cert-manager renewed
+// them. Each SDS file below points at the mounted proxy certificate Secret
+// and watches its directory, where the kubelet swaps the ..data symlink on
+// renewal, so Envoy loads the new files in place. The upstream CA stays
+// inline (see upsertExternalAccessProxySecret).
+const (
+	proxyConfigVolumeName = "envoy-config"
+	proxySDSMountPath     = "/etc/envoy/sds"
+	proxySDSServerCert    = "server-cert"
+	proxySDSServerCA      = "server-ca"
+)
+
+// proxySDSSecrets returns the SDS resource files, by secret name, that the
+// proxy's TLS contexts load.
+func proxySDSSecrets() map[string]string {
+	resource := func(name, body string) string {
+		return `resources:
+- "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
+  name: ` + name + `
+` + body
+	}
+	return map[string]string{
+		proxySDSServerCert: resource(proxySDSServerCert, `  tls_certificate:
+    certificate_chain:
+      filename: /etc/envoy/certs/tls.crt
+    private_key:
+      filename: /etc/envoy/certs/tls.key
+    watched_directory:
+      path: /etc/envoy/certs
+`),
+		proxySDSServerCA: resource(proxySDSServerCA, `  validation_context:
+    trusted_ca:
+      filename: /etc/envoy/certs/ca.crt
+    watched_directory:
+      path: /etc/envoy/certs
+`),
+	}
 }
 
 func (r *ValkeyReconciler) upsertExternalAccessProxyDeployment(ctx context.Context, valkey *hyperv1.Valkey) error {
@@ -1764,7 +1821,7 @@ func (r *ValkeyReconciler) upsertExternalAccessProxyDeployment(ctx context.Conte
 							},
 							VolumeMounts: []corev1.VolumeMount{
 								{
-									Name:      "envoy-config",
+									Name:      proxyConfigVolumeName,
 									MountPath: "/etc/envoy.yaml",
 									SubPath:   "envoy.yaml",
 								},
@@ -1773,7 +1830,7 @@ func (r *ValkeyReconciler) upsertExternalAccessProxyDeployment(ctx context.Conte
 					},
 					Volumes: []corev1.Volume{
 						{
-							Name: "envoy-config",
+							Name: proxyConfigVolumeName,
 							VolumeSource: corev1.VolumeSource{
 								Secret: &corev1.SecretVolumeSource{
 									SecretName: proxyEnvoyConfigMap,
@@ -1786,6 +1843,13 @@ func (r *ValkeyReconciler) upsertExternalAccessProxyDeployment(ctx context.Conte
 		},
 	}
 	if valkey.Spec.TLS {
+		// The whole config Secret, not a subPath, so the SDS files live in a
+		// directory the kubelet keeps up to date.
+		proxyDeployment.Spec.Template.Spec.Containers[0].VolumeMounts = append(proxyDeployment.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
+			Name:      proxyConfigVolumeName,
+			MountPath: proxySDSMountPath,
+			ReadOnly:  true,
+		})
 		proxyDeployment.Spec.Template.Spec.Containers[0].VolumeMounts = append(proxyDeployment.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
 			Name:      "envoy-certs",
 			MountPath: "/etc/envoy/certs",

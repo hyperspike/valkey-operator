@@ -17,8 +17,11 @@ limitations under the License.
 package e2e
 
 import (
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,7 +51,17 @@ const (
 	// runs: a graceful failover pauses its shard for well under a second, an
 	// ungraceful one fails writes for the whole cluster-node-timeout.
 	maxWriteFailures = 10
+	// tlsName is the TLS Valkey CR, with the external access proxy, whose
+	// certificates are renewed while it runs.
+	tlsName = "e2e-tls"
+	// tlsIssuer is a CA Issuer: renewals keep the CA, as they do in a real
+	// deployment, so peers on old and new certificates still trust each other.
+	tlsIssuer = "e2e-tls-ca"
 )
+
+// installedCertManager records that the suite installed cert-manager, so it
+// removes it again and leaves a pre-existing install alone.
+var installedCertManager bool
 
 func env(key, def string) string {
 	if v, ok := os.LookupEnv(key); ok && v != "" {
@@ -156,6 +169,58 @@ func expectAllKeys(pw string) {
 	Expect(info).To(ContainSubstring("cluster_slots_assigned:16384"))
 }
 
+// secretSerial returns the serial of the certificate in a cert-manager Secret.
+func secretSerial(g Gomega, secret string) *big.Int {
+	enc, err := kubectl("get", "secret", secret, "-o", `jsonpath={.data.tls\.crt}`)
+	g.Expect(err).NotTo(HaveOccurred())
+	raw, err := base64.StdEncoding.DecodeString(enc)
+	g.Expect(err).NotTo(HaveOccurred())
+	block, _ := pem.Decode(raw)
+	g.Expect(block).NotTo(BeNil(), "secret %s has no PEM certificate", secret)
+	cert, err := x509.ParseCertificate(block.Bytes)
+	g.Expect(err).NotTo(HaveOccurred())
+	return cert.SerialNumber
+}
+
+// servedSerial returns the serial of the certificate served at addr, as seen
+// from the valkey container of pod.
+func servedSerial(g Gomega, pod, addr string) *big.Int {
+	out, err := kubectl("exec", pod, "-c", "valkey", "--", "sh", "-c",
+		"openssl s_client -connect "+addr+" </dev/null 2>/dev/null | openssl x509 -noout -serial")
+	g.Expect(err).NotTo(HaveOccurred(), out)
+	hex, ok := strings.CutPrefix(strings.TrimSpace(out), "serial=")
+	g.Expect(ok).To(BeTrue(), "unexpected openssl output %q", out)
+	serial, ok := new(big.Int).SetString(hex, 16)
+	g.Expect(ok).To(BeTrue(), "unexpected serial %q", hex)
+	return serial
+}
+
+// renewCertificate asks cert-manager to reissue a Certificate now, as
+// `cmctl renew` does.
+func renewCertificate(name string) {
+	patch := fmt.Sprintf(`[{"op":"add","path":"/status/conditions/-","value":`+
+		`{"type":"Issuing","status":"True","reason":"ManuallyTriggered","message":"renewed by the e2e suite","lastTransitionTime":%q}}]`,
+		time.Now().UTC().Format(time.RFC3339))
+	_, err := kubectl("patch", "certificate", name, "--subresource=status", "--type=json", "-p", patch)
+	Expect(err).NotTo(HaveOccurred())
+}
+
+// podGenerations lists every pod of the CR with its UID and container
+// restart counts, which change if anything was restarted or replaced.
+func podGenerations(name string) string {
+	out, err := kubectl("get", "pods", "-l", "app.kubernetes.io/instance="+name, "-o",
+		`jsonpath={range .items[*]}{.metadata.name} {.metadata.uid} {.status.containerStatuses[*].restartCount}{"\n"}{end}`)
+	Expect(err).NotTo(HaveOccurred())
+	return out
+}
+
+func apply(manifest string) error {
+	cmd := exec.Command("kubectl", "apply", "-f", "-")
+	cmd.Stdin = strings.NewReader(manifest)
+	_, err := utils.Run(cmd)
+	return err
+}
+
 func expectNoOperatorPanics() {
 	logs, err := kubectl("logs", "-n", namespace, "deploy/valkey-operator-controller-manager")
 	Expect(err).NotTo(HaveOccurred())
@@ -211,6 +276,10 @@ var _ = Describe("valkey-operator", Ordered, func() {
 		apply.Stdin = strings.NewReader(rendered)
 		_, err = utils.Run(apply)
 		Expect(err).NotTo(HaveOccurred())
+		// The image tag doesn't change between runs, so an operator already
+		// deployed would keep running the previous build.
+		_, err = kubectl("-n", namespace, "rollout", "restart", "deploy/valkey-operator-controller-manager")
+		Expect(err).NotTo(HaveOccurred())
 
 		Eventually(func() error {
 			_, err := kubectl("-n", namespace, "rollout", "status", "deploy/valkey-operator-controller-manager", "--timeout=10s")
@@ -230,7 +299,16 @@ var _ = Describe("valkey-operator", Ordered, func() {
 		_, _ = kubectl("delete", "pvc", "-l", "app.kubernetes.io/instance="+rolloutName, "--ignore-not-found")
 		_, _ = kubectl("delete", "valkey", standaloneName, "--ignore-not-found", "--wait=true")
 		_, _ = kubectl("delete", "pvc", "-l", "app.kubernetes.io/instance="+standaloneName, "--ignore-not-found")
+		_, _ = kubectl("delete", "valkey", tlsName, "--ignore-not-found", "--wait=true")
+		_, _ = kubectl("delete", "pvc", "-l", "app.kubernetes.io/instance="+tlsName, "--ignore-not-found")
+		// cert-manager leaves the Secrets it issued behind.
+		_, _ = kubectl("delete", "secret", tlsName+"-tls", tlsName+"-proxy-tls", tlsIssuer, "--ignore-not-found")
+		_, _ = kubectl("delete", "issuer", tlsIssuer, "e2e-selfsigned", "--ignore-not-found")
+		_, _ = kubectl("delete", "certificate", tlsIssuer, "--ignore-not-found")
 		_, _ = kubectl("delete", "ns", namespace, "--ignore-not-found")
+		if installedCertManager {
+			utils.UninstallCertManager()
+		}
 	})
 
 	It("forms a cluster from an unlabeled CR", func() {
@@ -448,6 +526,123 @@ sleep 3600`, rolloutName)
 			"-o", "jsonpath={range .items[*]}{.reason}{\"\\n\"}{end}")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(events).NotTo(ContainSubstring("FailoverTimeout"))
+	})
+
+	It("loads renewed certificates without restarting any pod", func() {
+		if _, err := kubectl("get", "crd", "certificates.cert-manager.io"); err != nil {
+			By("installing cert-manager")
+			Expect(utils.InstallCertManager()).To(Succeed())
+			installedCertManager = true
+		}
+
+		By("creating a CA issuer")
+		issuers := fmt.Sprintf(`apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: e2e-selfsigned
+  namespace: default
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: %[1]s
+  namespace: default
+spec:
+  isCA: true
+  commonName: %[1]s
+  secretName: %[1]s
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: e2e-selfsigned
+    kind: Issuer
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: %[1]s
+  namespace: default
+spec:
+  ca:
+    secretName: %[1]s
+`, tlsIssuer)
+		// The webhook can take a moment after a fresh install.
+		Eventually(func() error { return apply(issuers) }, 2*time.Minute, 5*time.Second).Should(Succeed())
+		_, err := kubectl("wait", "issuer", tlsIssuer, "--for=condition=Ready", "--timeout=2m")
+		Expect(err).NotTo(HaveOccurred())
+
+		By("creating a TLS cluster with the external access proxy")
+		Expect(apply(fmt.Sprintf(`apiVersion: hyperspike.io/v1
+kind: Valkey
+metadata:
+  name: %s
+  namespace: default
+spec:
+  nodes: 3
+  tls: true
+  volumePermissions: true
+  issuerRef:
+    name: %s
+    kind: Issuer
+  externalAccess:
+    enabled: true
+    type: Proxy
+`, tlsName, tlsIssuer))).To(Succeed())
+		waitForReady(tlsName, 3)
+		Eventually(func() error {
+			_, err := kubectl("rollout", "status", "deploy/"+tlsName+"-proxy", "--timeout=10s")
+			return err
+		}, 5*time.Minute, 5*time.Second).Should(Succeed())
+
+		pods := []string{tlsName + "-0", tlsName + "-1", tlsName + "-2"}
+		proxyAddr := tlsName + "-proxy:6379"
+		// Every TLS endpoint, by the Secret whose certificate it must serve.
+		expectServed := func(g Gomega, server, proxy *big.Int) {
+			for _, pod := range pods {
+				g.Expect(servedSerial(g, pod, "127.0.0.1:6379")).To(Equal(server), "%s serves a stale certificate", pod)
+			}
+			g.Expect(servedSerial(g, pods[0], proxyAddr)).To(Equal(proxy), "the proxy serves a stale certificate")
+		}
+		var oldServer, oldProxy *big.Int
+		Eventually(func(g Gomega) {
+			oldServer = secretSerial(g, tlsName+"-tls")
+			oldProxy = secretSerial(g, tlsName+"-proxy-tls")
+			expectServed(g, oldServer, oldProxy)
+		}, 2*time.Minute, 5*time.Second).Should(Succeed())
+		before := podGenerations(tlsName)
+
+		By("renewing the server and proxy certificates")
+		renewCertificate(tlsName)
+		renewCertificate(tlsName + "-proxy")
+		var newServer, newProxy *big.Int
+		Eventually(func(g Gomega) {
+			newServer = secretSerial(g, tlsName+"-tls")
+			newProxy = secretSerial(g, tlsName+"-proxy-tls")
+			g.Expect(newServer).NotTo(Equal(oldServer))
+			g.Expect(newProxy).NotTo(Equal(oldProxy))
+		}, 2*time.Minute, 5*time.Second).Should(Succeed())
+
+		By("waiting for every endpoint to serve the new certificates")
+		// The kubelet refreshes mounted Secrets within about a minute, and
+		// Valkey checks its files every 60s.
+		Eventually(func(g Gomega) {
+			expectServed(g, newServer, newProxy)
+		}, 6*time.Minute, 10*time.Second).Should(Succeed())
+
+		Expect(podGenerations(tlsName)).To(Equal(before), "a pod was restarted or replaced")
+
+		enc, err := kubectl("get", "secret", tlsName, "-o", "jsonpath={.data.password}")
+		Expect(err).NotTo(HaveOccurred())
+		pw, err := base64.StdEncoding.DecodeString(enc)
+		Expect(err).NotTo(HaveOccurred())
+		// The cluster bus and replication run over TLS too.
+		out, err := kubectl("exec", pods[0], "-c", "valkey", "--", "valkey-cli", "--tls",
+			"--cacert", "/etc/valkey/certs/ca.crt", "-a", string(pw), "--no-auth-warning", "cluster", "info")
+		Expect(err).NotTo(HaveOccurred(), out)
+		Expect(out).To(ContainSubstring("cluster_state:ok"))
 	})
 
 	It("never panics", func() {
