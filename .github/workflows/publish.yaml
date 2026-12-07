@@ -61,6 +61,10 @@ jobs:
     runs-on: ubuntu-26.04
     needs: publish
     name: Publish Helm Chart
+    # Releases append to the same gh-pages index one at a time.
+    concurrency:
+      group: helm-index
+      cancel-in-progress: false
     permissions:
       contents: write
       packages: write
@@ -81,3 +85,25 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     - name: Package and Upload Helm Chart
       run: make helm-publish V=1 IMG=ghcr.io/${{ github.repository_owner }}/valkey-operator:${{ github.ref_name }}
+    - name: Attach the chart to the release
+      run: gh release upload ${{ github.ref_name }} valkey-operator-${{ github.ref_name }}-chart.tgz --clobber -R $GITHUB_REPOSITORY
+      env:
+        GH_TOKEN: ${{ github.token }}
+    - name: Check out gh-pages
+      run: |
+        if git fetch --depth=1 origin gh-pages; then
+          git worktree add gh-pages FETCH_HEAD
+        else
+          git worktree add --orphan -b gh-pages gh-pages
+        fi
+    - name: Update the Helm repository index
+      run: make helm-index V=1 HELM_INDEX_DIR=gh-pages
+    - name: Publish the index to GitHub Pages
+      working-directory: gh-pages
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        touch .nojekyll
+        git add index.yaml .nojekyll
+        git commit -m "helm: add valkey-operator ${{ github.ref_name }}"
+        git push origin HEAD:gh-pages
