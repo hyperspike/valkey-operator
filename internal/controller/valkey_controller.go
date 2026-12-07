@@ -137,6 +137,7 @@ var scripts embed.FS
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups="apps",resources=statefulsets;deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
@@ -160,6 +161,15 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 
+	// status.persistence must hold the mode the nodes' files are in before
+	// valkey.conf is rendered from it or the pods are rolled.
+	if err = r.initPersistenceStatus(ctx, valkey); err != nil {
+		if errors.Is(err, errClusterNotReady) {
+			log.FromContext(ctx).Info("waiting to read the nodes' persistence settings, requeueing", "reason", err.Error())
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
+		return ctrl.Result{}, err
+	}
 	if err = r.upsertConfigMap(ctx, valkey); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -265,6 +275,15 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		if err := r.setClusterAnnounceIp(ctx, valkey); err != nil {
 			return ctrl.Result{RequeueAfter: time.Second * 5}, nil
 		}
+	}
+	// A persistence switch runs on a healthy cluster and does not clear
+	// Ready: the cluster keeps serving while it happens.
+	if err = r.reconcilePersistence(ctx, valkey); err != nil {
+		if errors.Is(err, errClusterNotReady) {
+			log.FromContext(ctx).Info("persistence switch in progress, requeueing", "reason", err.Error())
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
+		return ctrl.Result{}, err
 	}
 
 	return ctrl.Result{}, nil
@@ -595,7 +614,10 @@ func renderValkeyConf(valkey *hyperv1.Valkey) (string, error) {
 		return "", fmt.Errorf("reading valkey.conf: %w", err)
 	}
 	confTmpl, err := template.New("valkey.conf").Funcs(template.FuncMap{
-		"endpointType": resolveEndpointType,
+		"endpointType":    resolveEndpointType,
+		"confSave":        confSave,
+		"confAppendOnly":  confAppendOnly,
+		"confAppendFsync": confAppendFsync,
 	}).Parse(string(tmpl))
 	if err != nil {
 		return "", fmt.Errorf("parsing valkey.conf: %w", err)

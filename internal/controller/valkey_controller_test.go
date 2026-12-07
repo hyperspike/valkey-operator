@@ -21,6 +21,8 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
+	"strconv"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -296,6 +298,179 @@ var _ = Describe("Valkey Controller", func() {
 			Expect(sts.Spec.Selector.MatchLabels).To(HaveKeyWithValue("team", "a"), "selector is immutable")
 			Expect(sts.Spec.Template.Labels).To(HaveKeyWithValue("team", "a"), "template must keep matching the selector")
 			Expect(sts.Spec.Template.Spec.Containers[0].Image).To(Equal("valkey:test-2"))
+		})
+	})
+
+	Context("Persistence", func() {
+		ctx := context.Background()
+
+		create := func(name string, spec hyperspikeiov1.ValkeySpec) error {
+			err := k8sClient.Create(ctx, &hyperspikeiov1.Valkey{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+				Spec:       spec,
+			})
+			if err == nil {
+				DeferCleanup(func() {
+					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &hyperspikeiov1.Valkey{
+						ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+					}))).To(Succeed())
+				})
+			}
+			return err
+		}
+		aof := &hyperspikeiov1.PersistenceSpec{Mode: hyperspikeiov1.PersistenceAOF}
+		validated := 0
+
+		DescribeTable("validates the spec",
+			func(spec hyperspikeiov1.ValkeySpec, wantErr string) {
+				validated++
+				err := create("vk-persist-"+strconv.Itoa(validated), spec)
+				if wantErr == "" {
+					Expect(err).NotTo(HaveOccurred())
+					return
+				}
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring(wantErr))
+			},
+			Entry("aof mode", hyperspikeiov1.ValkeySpec{Persistence: aof}, ""),
+			Entry("rdb rules", hyperspikeiov1.ValkeySpec{Persistence: &hyperspikeiov1.PersistenceSpec{
+				Mode: hyperspikeiov1.PersistenceRDBAndAOF, RDB: &hyperspikeiov1.RDBSpec{SaveRules: []string{"60 1"}},
+				AOF: &hyperspikeiov1.AOFSpec{Fsync: "always"}}}, ""),
+			Entry("unknown mode", hyperspikeiov1.ValkeySpec{Persistence: &hyperspikeiov1.PersistenceSpec{Mode: "both"}}, "Unsupported value"),
+			Entry("rdb settings with aof mode", hyperspikeiov1.ValkeySpec{Persistence: &hyperspikeiov1.PersistenceSpec{
+				Mode: hyperspikeiov1.PersistenceAOF, RDB: &hyperspikeiov1.RDBSpec{SaveRules: []string{"60 1"}}}}, "rdb settings require"),
+			Entry("aof settings with rdb mode", hyperspikeiov1.ValkeySpec{Persistence: &hyperspikeiov1.PersistenceSpec{
+				AOF: &hyperspikeiov1.AOFSpec{Fsync: "always"}}}, "aof settings require"),
+			Entry("malformed save rule", hyperspikeiov1.ValkeySpec{Persistence: &hyperspikeiov1.PersistenceSpec{
+				RDB: &hyperspikeiov1.RDBSpec{SaveRules: []string{"60 1\nappendonly yes"}}}}, "should match"),
+			Entry("extraConfig overriding persistence", hyperspikeiov1.ValkeySpec{Persistence: aof,
+				ExtraConfig: "maxmemory 1gb\n  APPENDONLY no"}, "extraConfig must not set"),
+			Entry("unrelated extraConfig", hyperspikeiov1.ValkeySpec{Persistence: aof, ExtraConfig: "maxmemory 1gb"}, ""),
+			Entry("extraConfig persistence without spec.persistence", hyperspikeiov1.ValkeySpec{ExtraConfig: "appendonly yes"}, ""),
+		)
+
+		reconciler := func() *ValkeyReconciler {
+			return &ValkeyReconciler{
+				Client:       k8sClient,
+				Scheme:       k8sClient.Scheme(),
+				Recorder:     events.NewFakeRecorder(100),
+				GlobalConfig: &globalcfg.Config{ValkeyImage: "valkey:test", SidecarImage: "sidecar:test", Nodes: 3},
+			}
+		}
+		conf := func(name string) string {
+			cm := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, cm)).To(Succeed())
+			return cm.Data["valkey.conf"]
+		}
+
+		It("starts a new cluster in the requested mode", func() {
+			const name = "vk-persist-new"
+			Expect(create(name, hyperspikeiov1.ValkeySpec{Persistence: aof})).To(Succeed())
+			_, err := reconciler().Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: "default"}})
+			Expect(err).NotTo(HaveOccurred())
+
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, valkey)).To(Succeed())
+			Expect(valkey.Status.Persistence).NotTo(BeNil())
+			Expect(valkey.Status.Persistence.Mode).To(Equal(hyperspikeiov1.PersistenceAOF))
+			Expect(meta.IsStatusConditionTrue(valkey.Status.Conditions, PersistenceAppliedCondition)).To(BeTrue())
+			Expect(conf(name)).To(ContainSubstring("\nappendonly yes\n"))
+			Expect(conf(name)).To(ContainSubstring("\nsave \"\"\n"))
+		})
+
+		It("does not restart an existing cluster into a new mode", func() {
+			const name = "vk-persist-existing"
+			nn := types.NamespacedName{Name: name, Namespace: "default"}
+			Expect(create(name, hyperspikeiov1.ValkeySpec{})).To(Succeed())
+			r := reconciler()
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(conf(name)).To(ContainSubstring("\nappendonly no\n"))
+
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			Expect(valkey.Status.Persistence).To(BeNil())
+			valkey.Spec.Persistence = aof
+			Expect(k8sClient.Update(ctx, valkey)).To(Succeed())
+
+			// No pods run in envtest, so the switch cannot start: valkey.conf
+			// must keep the mode the nodes' files are in.
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			Expect(valkey.Status.Persistence).To(BeNil())
+			Expect(conf(name)).To(ContainSubstring("\nappendonly no\n"))
+			cond := meta.FindStatusCondition(valkey.Status.Conditions, PersistenceAppliedCondition)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Reason).To(Equal("WaitingForNodes"))
+		})
+
+		volume := func(name string, recorded *hyperspikeiov1.PersistenceSpec) {
+			pvc := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: dataVolumeName + "-" + name + "-0", Namespace: "default"},
+				Spec: corev1.PersistentVolumeClaimSpec{
+					AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+					Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{
+						corev1.ResourceStorage: resource.MustParse("1Gi"),
+					}},
+				},
+			}
+			if recorded != nil {
+				b, err := json.Marshal(recorded)
+				Expect(err).NotTo(HaveOccurred())
+				pvc.Annotations = map[string]string{persistenceAnnotation: string(b)}
+			}
+			Expect(k8sClient.Create(ctx, pvc)).To(Succeed())
+			DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pvc))).To(Succeed()) })
+		}
+
+		It("starts over retained volumes in the mode they were written in", func() {
+			const name = "vk-persist-retained"
+			nn := types.NamespacedName{Name: name, Namespace: "default"}
+			volume(name, normalizePersistence(&hyperspikeiov1.PersistenceSpec{Mode: hyperspikeiov1.PersistenceAOF}))
+			Expect(create(name, hyperspikeiov1.ValkeySpec{Persistence: &hyperspikeiov1.PersistenceSpec{
+				Mode: hyperspikeiov1.PersistenceRDB}})).To(Succeed())
+			_, err := reconciler().Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			Expect(valkey.Status.Persistence).NotTo(BeNil())
+			Expect(valkey.Status.Persistence.Mode).To(Equal(hyperspikeiov1.PersistenceAOF))
+			Expect(meta.IsStatusConditionTrue(valkey.Status.Conditions, PersistenceAppliedCondition)).To(BeFalse())
+			Expect(conf(name)).To(ContainSubstring("\nappendonly yes\n"))
+		})
+
+		It("starts over unrecorded retained volumes in the default mode", func() {
+			const name = "vk-persist-unrecorded"
+			nn := types.NamespacedName{Name: name, Namespace: "default"}
+			volume(name, nil)
+			Expect(create(name, hyperspikeiov1.ValkeySpec{Persistence: aof})).To(Succeed())
+			_, err := reconciler().Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			Expect(valkey.Status.Persistence).To(BeNil())
+			Expect(conf(name)).To(ContainSubstring("\nappendonly no\n"))
+		})
+
+		It("records the persistence mode on the data volumes", func() {
+			const name = "vk-persist-record"
+			nn := types.NamespacedName{Name: name, Namespace: "default"}
+			Expect(create(name, hyperspikeiov1.ValkeySpec{Persistence: aof})).To(Succeed())
+			r := reconciler()
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+			volume(name, nil)
+
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			Expect(r.recordPersistenceOnVolumes(ctx, valkey)).To(Succeed())
+			recorded, found, err := r.persistenceFromVolumes(ctx, valkey)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(found).To(BeTrue())
+			Expect(recorded).To(Equal(valkey.Status.Persistence))
 		})
 	})
 })
