@@ -54,6 +54,25 @@ type valkeyNode struct {
 	// replOffset is the replication offset a replica has processed
 	// (slave_repl_offset), 0 for a primary or when unknown.
 	replOffset int64
+	// host is the Kubernetes node the pod runs on ("" if unscheduled).
+	host string
+	// zone is the host's topology.kubernetes.io/zone ("" if unknown).
+	zone string
+}
+
+// separation ranks how far apart two nodes run: 0 on the same host, 1 on
+// different hosts (or when the hosts aren't known), 2 in different zones.
+func separation(a, b *valkeyNode) int {
+	if a.host == "" || b.host == "" {
+		return 1
+	}
+	if a.host == b.host {
+		return 0
+	}
+	if a.zone != "" && b.zone != "" && a.zone != b.zone {
+		return 2
+	}
+	return 1
 }
 
 // isPrimary checks if this node is a primary node for the shard in the Valkey cluster.

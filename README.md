@@ -134,6 +134,50 @@ toward the pod's `ephemeral-storage` limit (its memory limit with
 when the Valkey is created, and it can't be combined with `storage` or a
 retention policy.
 
+### Scheduling
+
+By default the pods prefer to run on different nodes. `spec.affinity` replaces
+that default, and `spec.topologySpreadConstraints` spreads the pods over
+topology domains such as zones. A constraint without a `labelSelector` selects
+the cluster's own pods:
+
+```yaml
+spec:
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: ScheduleAnyway
+```
+
+Changing either one rolls the pods. `spec.nodeSelector` and `spec.tolerations`
+are also available.
+
+Wherever the pods land, the operator never leaves a replica on the same node as
+its primary if it can avoid it. It pairs each replica with a primary on another
+node, in another zone when the node's `topology.kubernetes.io/zone` label says
+so. A replica found on its primary's node is moved to another shard, or swapped
+with a replica of one. The move costs a full resync.
+
+### TLS
+
+Set `spec.tls: true` and point `spec.issuerRef` at a cert-manager issuer, in
+the same form as a cert-manager `Certificate`:
+
+```yaml
+spec:
+  tls: true
+  issuerRef:
+    name: ca-issuer
+    kind: ClusterIssuer     # default: Issuer
+    # group: cert-manager.io (set it for an external issuer)
+```
+
+`spec.externalAccess.issuerRef` sets a different issuer for the external access
+certificate; without it the server's issuer is used. `issuerRef` replaces the
+deprecated `certIssuer` and `certIssuerType`, which still work. Set one or the
+other, not both. Unlike `certIssuerType`, which defaults to `ClusterIssuer`,
+`issuerRef.kind` defaults to `Issuer`, as in cert-manager.
+
 ### Metrics
 
 `spec.prometheus: true` adds a metrics exporter to each pod, and

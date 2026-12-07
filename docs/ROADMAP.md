@@ -16,8 +16,14 @@
   3. Trigger a manual failover to one of the replicas.
   4. Remove the old primary.
 * Anti-affinity:
-  * Replicas and primary of the same shard need be spread out across different K8s workers.
-  * Primaries should be evenly distributed across K8s workers.
+  * ~~Replicas and primary of the same shard need be spread out across different K8s workers.~~ Done
+    ([#7](https://github.com/hyperspike/valkey-operator/issues/7)): replicas are paired with a primary on another
+    worker, in another zone when the zone is known, and moved or swapped off their primary's worker.
+    `spec.affinity` and `spec.topologySpreadConstraints` control placement.
+  * Primaries should be evenly distributed across K8s workers. Primary selection (`selectPrimaries`) doesn't
+    look at topology yet: it could fail over to a replica on a less loaded worker or zone.
+* Changing `spec.nodeSelector` or `spec.tolerations` should roll the pods. Today only an unrelated template
+  change carries them to the StatefulSet.
 * K8s worker upgrade, without service impact. Similar to upgrading Valkey, this is done without any reduced redundancy.
   1. Add a new worker.
   2. Add replicas to it.

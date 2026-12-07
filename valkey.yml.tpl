@@ -9,6 +9,8 @@ spec:
   volumePermissions: true
   prometheus: @PROMETHEUS@
   tls: @TLS@
-  certIssuer: selfsigned
+  issuerRef:
+    name: selfsigned
+    kind: ClusterIssuer
   prometheusLabels:
     prometheus: "1"

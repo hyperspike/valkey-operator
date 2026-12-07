@@ -478,3 +478,80 @@ func TestReplicasToPromote(t *testing.T) {
 		t.Fatalf("want no promotion without stale IDs, got %v", got)
 	}
 }
+
+func names(m map[*valkeyNode]*valkeyNode) map[string]string {
+	out := map[string]string{}
+	for n, p := range m {
+		out[n.name] = p.name
+	}
+	return out
+}
+
+func TestAssignReplicasSwapsOffSharedHost(t *testing.T) {
+	// r2 replicates p0 on p0's host; r3 sits safely with p1. Swapping them
+	// separates both pairs.
+	p0 := &valkeyNode{name: "p0", id: "p0", index: 0, host: "a", flags: []string{"master"}}
+	p1 := &valkeyNode{name: "p1", id: "p1", index: 1, host: "b", flags: []string{"master"}}
+	r2 := &valkeyNode{name: "r2", id: "r2", index: 2, host: "a", flags: []string{"slave"}, primary: "p0"}
+	r3 := &valkeyNode{name: "r3", id: "r3", index: 3, host: "c", flags: []string{"slave"}, primary: "p1"}
+	got := names(assignReplicas([]*valkeyNode{p0, p1, r2, r3}, []*valkeyNode{p0, p1}, 4, 1))
+	want := map[string]string{"r2": "p1", "r3": "p0"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("assignments (-want +got):\n%s", diff)
+	}
+}
+
+func TestAssignReplicasNoSwapThatCoLocatesAnother(t *testing.T) {
+	// Swapping r2 and r3 would put r3 on p0's host instead: leave them.
+	p0 := &valkeyNode{name: "p0", id: "p0", index: 0, host: "a", flags: []string{"master"}}
+	p1 := &valkeyNode{name: "p1", id: "p1", index: 1, host: "b", flags: []string{"master"}}
+	r2 := &valkeyNode{name: "r2", id: "r2", index: 2, host: "a", flags: []string{"slave"}, primary: "p0"}
+	r3 := &valkeyNode{name: "r3", id: "r3", index: 3, host: "a", flags: []string{"slave"}, primary: "p1"}
+	if got := assignReplicas([]*valkeyNode{p0, p1, r2, r3}, []*valkeyNode{p0, p1}, 4, 1); len(got) != 0 {
+		t.Fatalf("want no changes, got %v", names(got))
+	}
+}
+
+func TestAssignReplicasMovesToFreeShard(t *testing.T) {
+	// p1 has room: r2 leaves p0's host for it instead of swapping.
+	p0 := &valkeyNode{name: "p0", id: "p0", index: 0, host: "a", flags: []string{"master"}}
+	p1 := &valkeyNode{name: "p1", id: "p1", index: 1, host: "b", flags: []string{"master"}}
+	r2 := &valkeyNode{name: "r2", id: "r2", index: 2, host: "a", flags: []string{"slave"}, primary: "p0"}
+	r3 := &valkeyNode{name: "r3", id: "r3", index: 3, host: "c"}
+	got := names(assignReplicas([]*valkeyNode{p0, p1, r2, r3}, []*valkeyNode{p0, p1}, 4, 1))
+	want := map[string]string{"r2": "p1", "r3": "p0"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("assignments (-want +got):\n%s", diff)
+	}
+}
+
+func TestAssignReplicasPrefersAnotherZone(t *testing.T) {
+	// n2's ordinal maps to p0, but p0 is in n2's zone and p1 is not.
+	p0 := &valkeyNode{name: "p0", id: "p0", index: 0, host: "a", zone: "z1", flags: []string{"master"}}
+	p1 := &valkeyNode{name: "p1", id: "p1", index: 1, host: "b", zone: "z2", flags: []string{"master"}}
+	n2 := &valkeyNode{name: "n2", id: "n2", index: 2, host: "c", zone: "z1"}
+	n3 := &valkeyNode{name: "n3", id: "n3", index: 3, host: "d", zone: "z2"}
+	got := names(assignReplicas([]*valkeyNode{p0, p1, n2, n3}, []*valkeyNode{p0, p1}, 4, 1))
+	want := map[string]string{"n2": "p1", "n3": "p0"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("assignments (-want +got):\n%s", diff)
+	}
+}
+
+func TestSeparation(t *testing.T) {
+	a := &valkeyNode{host: "a", zone: "z1"}
+	for _, tc := range []struct {
+		b    *valkeyNode
+		want int
+	}{
+		{&valkeyNode{host: "a", zone: "z1"}, 0},
+		{&valkeyNode{host: "b", zone: "z1"}, 1},
+		{&valkeyNode{host: "b"}, 1},
+		{&valkeyNode{}, 1},
+		{&valkeyNode{host: "b", zone: "z2"}, 2},
+	} {
+		if got := separation(a, tc.b); got != tc.want {
+			t.Errorf("separation(%+v, %+v) = %d, want %d", a, tc.b, got, tc.want)
+		}
+	}
+}

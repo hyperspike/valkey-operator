@@ -137,6 +137,7 @@ var scripts embed.FS
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=get
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups="apps",resources=statefulsets;deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
@@ -1025,9 +1026,14 @@ func (r *ValkeyReconciler) getClusterNodes(ctx context.Context, valkey *hyperv1.
 			shard:    shard,
 			index:    num,
 			ip:       pod.Status.PodIP,
+			host:     pod.Spec.NodeName,
 			knownIDs: map[string]bool{},
 			knownIPs: map[string]bool{},
 		}
+	}
+	zones := r.hostZones(ctx, nodes)
+	for _, node := range nodes {
+		node.zone = zones[node.host]
 	}
 
 	for _, node := range nodes {
@@ -1123,6 +1129,29 @@ func (r *ValkeyReconciler) getClusterNodes(ctx context.Context, valkey *hyperv1.
 	}
 
 	return nodes, closer, nil
+}
+
+// hostZones looks up the zone of each host the nodes run on. Zones only
+// refine how replicas are paired with primaries, so a host that can't be read
+// (no RBAC on nodes, say) is left out instead of failing the reconcile.
+func (r *ValkeyReconciler) hostZones(ctx context.Context, nodes map[string]*valkeyNode) map[string]string {
+	zones := map[string]string{}
+	for _, node := range nodes {
+		if node.host == "" {
+			continue
+		}
+		if _, seen := zones[node.host]; seen {
+			continue
+		}
+		zones[node.host] = ""
+		k8sNode := &corev1.Node{}
+		if err := r.Get(ctx, types.NamespacedName{Name: node.host}, k8sNode); err != nil {
+			log.FromContext(ctx).V(1).Info("cannot read node zone", "node", node.host, "error", err.Error())
+			continue
+		}
+		zones[node.host] = k8sNode.Labels[corev1.LabelTopologyZone]
+	}
+	return zones
 }
 
 // getClient returns a valkey client that talks only to the given address. It
@@ -1379,18 +1408,6 @@ func (r *ValkeyReconciler) upsertProxyCertificate(ctx context.Context, valkey *h
 
 	logger.Info("upserting proxy certificate")
 
-	issuerName := ""
-	issuerKind := ""
-	if valkey.Spec.ExternalAccess != nil {
-		issuerName = valkey.Spec.ExternalAccess.CertIssuer
-		issuerKind = valkey.Spec.ExternalAccess.CertIssuerType
-	}
-	if issuerKind == "" {
-		issuerKind = valkey.Spec.CertIssuerType
-	}
-	if issuerName == "" {
-		issuerName = valkey.Spec.CertIssuer
-	}
 	cert := &certv1.Certificate{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      valkey.Name + "-proxy",
@@ -1399,10 +1416,7 @@ func (r *ValkeyReconciler) upsertProxyCertificate(ctx context.Context, valkey *h
 		},
 		Spec: certv1.CertificateSpec{
 			SecretName: valkey.Name + "-proxy-tls",
-			IssuerRef: cmetav1.IssuerReference{
-				Name: issuerName,
-				Kind: issuerKind,
-			},
+			IssuerRef:  proxyIssuerRef(valkey),
 			CommonName: valkey.Name + "-proxy",
 			DNSNames: []string{
 				valkey.Name + "-proxy",
@@ -1426,6 +1440,50 @@ func (r *ValkeyReconciler) upsertProxyCertificate(ctx context.Context, valkey *h
 			fmt.Sprintf("Certificate %s/%s is created", valkey.Namespace, cert.Name))
 	}
 	return nil
+}
+
+// toIssuerReference converts the API's issuerRef to cert-manager's.
+func toIssuerReference(ref *hyperv1.IssuerRef) cmetav1.IssuerReference {
+	return cmetav1.IssuerReference{Name: ref.Name, Kind: ref.Kind, Group: ref.Group}
+}
+
+// serverIssuerRef is the issuer of the server certificate: spec.issuerRef,
+// or the deprecated certIssuer and certIssuerType.
+//
+//nolint:staticcheck // SA1019: the deprecated issuer fields still work.
+func serverIssuerRef(valkey *hyperv1.Valkey) cmetav1.IssuerReference {
+	if valkey.Spec.IssuerRef != nil {
+		return toIssuerReference(valkey.Spec.IssuerRef)
+	}
+	return cmetav1.IssuerReference{Name: valkey.Spec.CertIssuer, Kind: valkey.Spec.CertIssuerType}
+}
+
+// proxyIssuerRef is the issuer of the external access certificate. The
+// external access settings win; without them it falls back to the server
+// certificate's issuer. The deprecated fields resolve as they always have,
+// name and kind separately.
+//
+//nolint:staticcheck // SA1019: the deprecated issuer fields still work.
+func proxyIssuerRef(valkey *hyperv1.Valkey) cmetav1.IssuerReference {
+	ea := valkey.Spec.ExternalAccess
+	if ea != nil && ea.IssuerRef != nil {
+		return toIssuerReference(ea.IssuerRef)
+	}
+	if valkey.Spec.IssuerRef != nil && (ea == nil || ea.CertIssuer == "") {
+		return toIssuerReference(valkey.Spec.IssuerRef)
+	}
+	ref := cmetav1.IssuerReference{}
+	if ea != nil {
+		ref.Name = ea.CertIssuer
+		ref.Kind = ea.CertIssuerType
+	}
+	if ref.Kind == "" {
+		ref.Kind = valkey.Spec.CertIssuerType
+	}
+	if ref.Name == "" {
+		ref.Name = valkey.Spec.CertIssuer
+	}
+	return ref
 }
 
 // applyCertificate creates the certificate or updates the fields the operator
@@ -1893,8 +1951,6 @@ func (r *ValkeyReconciler) upsertCertificate(ctx context.Context, valkey *hyperv
 		return err
 	}
 	logger.Info("using cluster domain " + clusterDomain)
-	issuer := valkey.Spec.CertIssuer
-	issuerType := valkey.Spec.CertIssuerType
 	cert := &certv1.Certificate{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      valkey.Name,
@@ -1904,10 +1960,7 @@ func (r *ValkeyReconciler) upsertCertificate(ctx context.Context, valkey *hyperv
 		Spec: certv1.CertificateSpec{
 			CommonName: valkey.Name + "." + valkey.Namespace + ".svc",
 			SecretName: valkey.Name + "-tls",
-			IssuerRef: cmetav1.IssuerReference{
-				Name: issuer,
-				Kind: issuerType,
-			},
+			IssuerRef:  serverIssuerRef(valkey),
 			DNSNames: []string{
 				"localhost",
 				valkey.Name,
@@ -2755,24 +2808,11 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 						Sysctls:             []corev1.Sysctl{},
 					},
 					AutomountServiceAccountToken: func(b bool) *bool { return &b }(false),
-					Affinity: &corev1.Affinity{
-						PodAntiAffinity: &corev1.PodAntiAffinity{
-							PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{
-								{
-									Weight: 1,
-									PodAffinityTerm: corev1.PodAffinityTerm{
-										LabelSelector: &metav1.LabelSelector{
-											MatchLabels: selectorLabels(valkey),
-										},
-										TopologyKey: "kubernetes.io/hostname",
-									},
-								},
-							},
-						},
-					},
-					Tolerations:      valkey.Spec.Tolerations,
-					NodeSelector:     valkey.Spec.NodeSelector,
-					ImagePullSecrets: valkey.Spec.ImagePullSecrets,
+					Affinity:                     podAffinity(valkey),
+					TopologySpreadConstraints:    topologySpreadConstraints(valkey),
+					Tolerations:                  valkey.Spec.Tolerations,
+					NodeSelector:                 valkey.Spec.NodeSelector,
+					ImagePullSecrets:             valkey.Spec.ImagePullSecrets,
 					Containers: []corev1.Container{
 						{
 							Image: image,
@@ -3093,6 +3133,9 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	if !equality.Semantic.DeepEqual(existingSts.Spec.Template.Spec.ImagePullSecrets, sts.Spec.Template.Spec.ImagePullSecrets) {
 		updateReasons = append(updateReasons, "imagePullSecrets")
 	}
+	if schedulingChanged(&existingSts.Spec.Template.Spec, &sts.Spec.Template.Spec) {
+		updateReasons = append(updateReasons, "scheduling")
+	}
 	if existingSts.Spec.Template.Annotations[userConfigHashAnnotation] != sts.Spec.Template.Annotations[userConfigHashAnnotation] {
 		updateReasons = append(updateReasons, "config")
 	}
@@ -3163,6 +3206,54 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	}
 
 	return nil
+}
+
+// podAffinity is spec.affinity, or by default a preferred anti-affinity that
+// spreads the pods over nodes.
+func podAffinity(valkey *hyperv1.Valkey) *corev1.Affinity {
+	if valkey.Spec.Affinity != nil {
+		return valkey.Spec.Affinity.DeepCopy()
+	}
+	return &corev1.Affinity{
+		PodAntiAffinity: &corev1.PodAntiAffinity{
+			PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{
+				{
+					Weight: 1,
+					PodAffinityTerm: corev1.PodAffinityTerm{
+						LabelSelector: &metav1.LabelSelector{
+							MatchLabels: selectorLabels(valkey),
+						},
+						TopologyKey: corev1.LabelHostname,
+					},
+				},
+			},
+		},
+	}
+}
+
+// topologySpreadConstraints is spec.topologySpreadConstraints, with the
+// cluster's pods as the selector of any constraint that names none.
+func topologySpreadConstraints(valkey *hyperv1.Valkey) []corev1.TopologySpreadConstraint {
+	if len(valkey.Spec.TopologySpreadConstraints) == 0 {
+		return nil
+	}
+	out := make([]corev1.TopologySpreadConstraint, 0, len(valkey.Spec.TopologySpreadConstraints))
+	for _, c := range valkey.Spec.TopologySpreadConstraints {
+		c = *c.DeepCopy()
+		if c.LabelSelector == nil {
+			c.LabelSelector = &metav1.LabelSelector{MatchLabels: selectorLabels(valkey)}
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// schedulingChanged reports whether the affinity or the topology spread
+// constraints differ. Nil and empty compare equal, so a StatefulSet written
+// before these fields existed matches the defaults and doesn't roll.
+func schedulingChanged(existing, desired *corev1.PodSpec) bool {
+	return !equality.Semantic.DeepEqual(existing.Affinity, desired.Affinity) ||
+		!equality.Semantic.DeepEqual(existing.TopologySpreadConstraints, desired.TopologySpreadConstraints)
 }
 
 // checkStorageSpec compares the storage the spec asks for with the
@@ -3404,6 +3495,7 @@ func (r *ValkeyReconciler) setStorageCondition(ctx context.Context, valkey *hype
 func UncachedObjects() []client.Object {
 	return []client.Object{
 		&corev1.Pod{},
+		&corev1.Node{},
 		&corev1.Service{},
 		&corev1.PersistentVolumeClaim{},
 		&corev1.Secret{},
