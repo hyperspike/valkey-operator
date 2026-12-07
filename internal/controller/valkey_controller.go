@@ -272,6 +272,22 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 	// A standalone server has no cluster to drain, bootstrap or balance.
 	standalone := valkey.Spec.Standalone
+	// While surge pods exist only the surge rollout runs: the cluster
+	// reconcile below would forget the surge nodes, which it doesn't know.
+	// Template changes still apply (holdRollout keeps them behind the
+	// partition); a shrink waits until the rollout is done.
+	if !standalone {
+		surging, err := r.surgeInProgress(ctx, valkey)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if surging {
+			if err := r.reconcileStatefulSet(ctx, valkey, true); err != nil {
+				return ctrl.Result{}, err
+			}
+			return r.reconcileSurge(ctx, valkey)
+		}
+	}
 	// When the cluster shrinks, move every slot (and its keys) off the pods
 	// that are about to be removed before the StatefulSet deletes them.
 	shrinking, err := r.isShrinking(ctx, valkey)
@@ -797,7 +813,7 @@ func (r *ValkeyReconciler) GetPassword(ctx context.Context, valkey *hyperv1.Valk
 
 func (r *ValkeyReconciler) buildCluster(ctx context.Context, valkey *hyperv1.Valkey) (*valkeyCluster, func(), error) {
 
-	nodes, closeNodes, err := r.getClusterNodes(ctx, valkey)
+	nodes, closeNodes, err := r.getClusterNodes(ctx, valkey, selectorLabels(valkey))
 	shards := make([]*valkeyShard, shardCount(valkey))
 	for i := 0; i < int(shardCount(valkey)); i++ {
 		shards[i] = &valkeyShard{
@@ -1052,7 +1068,7 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	return nil
 }
 
-func (r *ValkeyReconciler) getClusterNodes(ctx context.Context, valkey *hyperv1.Valkey) (map[string]*valkeyNode, func(), error) {
+func (r *ValkeyReconciler) getClusterNodes(ctx context.Context, valkey *hyperv1.Valkey, selector map[string]string) (map[string]*valkeyNode, func(), error) {
 	logger := log.FromContext(ctx)
 
 	closeFuncs := make([]func(), 0)
@@ -1064,7 +1080,7 @@ func (r *ValkeyReconciler) getClusterNodes(ctx context.Context, valkey *hyperv1.
 
 	podList := &corev1.PodList{}
 	if err := r.List(ctx, podList, client.InNamespace(valkey.Namespace),
-		client.MatchingLabels(selectorLabels(valkey))); err != nil {
+		client.MatchingLabels(selector)); err != nil {
 		logger.Error(err, "failed to list nodes")
 		return nil, func() {}, err
 	}
@@ -2120,6 +2136,9 @@ func (r *ValkeyReconciler) upsertCertificate(ctx context.Context, valkey *hyperv
 				valkey.Name + "-headless." + valkey.Namespace + ".svc." + clusterDomain,
 				"*." + valkey.Name + "-headless." + valkey.Namespace + ".svc",
 				"*." + valkey.Name + "-headless." + valkey.Namespace + ".svc." + clusterDomain,
+				// The temporary pods of a surge rollout.
+				"*." + surgeName(valkey) + "-headless." + valkey.Namespace + ".svc",
+				"*." + surgeName(valkey) + "-headless." + valkey.Namespace + ".svc." + clusterDomain,
 			},
 			IPAddresses: []string{
 				"127.0.0.1",

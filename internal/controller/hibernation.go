@@ -70,6 +70,30 @@ func (r *ValkeyReconciler) reconcileHibernation(ctx context.Context, valkey *hyp
 		// Keep serving: the reconcile goes on as if not annotated.
 		return false, nil
 	}
+	if !valkey.Spec.Standalone {
+		// Mid-surge some shards are served by the surge pods, whose data is
+		// on emptyDir: stopping them would lose it. Let the rollout finish
+		// (the shards fail back to their own pods) and hibernate after.
+		surging, err := r.surgeInProgress(ctx, valkey)
+		if err != nil {
+			return true, err
+		}
+		if surging {
+			cond := metav1.Condition{
+				Type:               ConditionHibernated,
+				Status:             metav1.ConditionFalse,
+				Reason:             "WaitingForRollout",
+				Message:            "hibernating once the surge rollout finishes",
+				ObservedGeneration: valkey.Generation,
+			}
+			if meta.SetStatusCondition(&valkey.Status.Conditions, cond) {
+				if err := r.Status().Update(ctx, valkey); err != nil {
+					return true, err
+				}
+			}
+			return false, nil
+		}
+	}
 
 	sts := &appsv1.StatefulSet{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: valkey.Name}, sts); err != nil {

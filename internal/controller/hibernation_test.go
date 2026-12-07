@@ -25,6 +25,9 @@ func hibernationFixture(t *testing.T, vk *hyperv1.Valkey, objs ...client.Object)
 	if err := appsv1.AddToScheme(s); err != nil {
 		t.Fatal(err)
 	}
+	if err := corev1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(append(objs, vk)...).
 		WithStatusSubresource(&hyperv1.Valkey{}, &appsv1.StatefulSet{}).Build()
 	return &ValkeyReconciler{Client: c, Scheme: s, Recorder: events.NewFakeRecorder(20)}, c
@@ -147,5 +150,53 @@ func TestReconcileHibernationBeforeCreate(t *testing.T) {
 	hibernating, err := r.reconcileHibernation(context.Background(), vk)
 	if err != nil || !hibernating {
 		t.Fatalf("hibernating = %v, err = %v", hibernating, err)
+	}
+}
+
+// A surge rollout finishes before hibernation stops anything: the surge pods
+// serve shards from emptyDir.
+func TestReconcileHibernationWaitsForSurge(t *testing.T) {
+	ctx := context.Background()
+	three := int32(3)
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"},
+		Spec:       appsv1.StatefulSetSpec{Replicas: &three},
+	}
+	surge := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "vk-surge", Namespace: "default"},
+		Spec:       appsv1.StatefulSetSpec{Replicas: &three},
+	}
+	vk := hibernatingValkey()
+	r, c := hibernationFixture(t, vk, sts, surge)
+
+	hibernating, err := r.reconcileHibernation(ctx, vk)
+	if err != nil || hibernating {
+		t.Fatalf("hibernating = %v, err = %v", hibernating, err)
+	}
+	got := &appsv1.StatefulSet{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(sts), got); err != nil {
+		t.Fatal(err)
+	}
+	if *got.Spec.Replicas != 3 {
+		t.Fatalf("scaled to %d mid-surge", *got.Spec.Replicas)
+	}
+	cond := meta.FindStatusCondition(vk.Status.Conditions, ConditionHibernated)
+	if cond == nil || cond.Reason != "WaitingForRollout" {
+		t.Fatalf("condition = %+v, want WaitingForRollout", cond)
+	}
+
+	// With the surge gone it hibernates.
+	if err := c.Delete(ctx, surge); err != nil {
+		t.Fatal(err)
+	}
+	hibernating, err = r.reconcileHibernation(ctx, vk)
+	if err != nil || !hibernating {
+		t.Fatalf("after surge: hibernating = %v, err = %v", hibernating, err)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(sts), got); err != nil {
+		t.Fatal(err)
+	}
+	if *got.Spec.Replicas != 0 {
+		t.Fatalf("replicas = %d, want 0", *got.Spec.Replicas)
 	}
 }
