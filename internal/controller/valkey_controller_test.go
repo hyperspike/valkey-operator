@@ -352,6 +352,38 @@ var _ = Describe("Valkey Controller", func() {
 			Expect(metricsContainer(upsert(r, valkey))).To(BeNil(), "turning off prometheus removes the exporter")
 		})
 
+		It("applies affinity and topology spread constraints", func() {
+			nn := createValkey("vk-topology", hyperspikeiov1.ValkeySpec{})
+			r := newReconciler()
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			sts := upsert(r, valkey)
+			Expect(sts.Spec.Template.Spec.Affinity.PodAntiAffinity).NotTo(BeNil(), "default anti-affinity")
+			Expect(sts.Spec.Template.Spec.TopologySpreadConstraints).To(BeEmpty())
+			generation := sts.Generation
+			Expect(upsert(r, valkey).Generation).To(Equal(generation), "defaults are not rewritten")
+
+			edit(valkey, func(s *hyperspikeiov1.ValkeySpec) {
+				s.TopologySpreadConstraints = []corev1.TopologySpreadConstraint{{
+					MaxSkew:           1,
+					TopologyKey:       corev1.LabelTopologyZone,
+					WhenUnsatisfiable: corev1.ScheduleAnyway,
+				}}
+			})
+			sts = upsert(r, valkey)
+			Expect(sts.Generation).To(BeNumerically(">", generation), "a new constraint rolls the pods")
+			tsc := sts.Spec.Template.Spec.TopologySpreadConstraints
+			Expect(tsc).To(HaveLen(1))
+			Expect(tsc[0].LabelSelector.MatchLabels).To(Equal(selectorLabels(valkey)), "defaults to the cluster's pods")
+			generation = sts.Generation
+			Expect(upsert(r, valkey).Generation).To(Equal(generation), "an unchanged constraint is not rewritten")
+
+			edit(valkey, func(s *hyperspikeiov1.ValkeySpec) { s.Affinity = &corev1.Affinity{} })
+			sts = upsert(r, valkey)
+			Expect(sts.Generation).To(BeNumerically(">", generation))
+			Expect(sts.Spec.Template.Spec.Affinity.PodAntiAffinity).To(BeNil(), "affinity replaces the default")
+		})
+
 		It("sets and updates the PVC retention policy", func() {
 			nn := createValkey("vk-retention", hyperspikeiov1.ValkeySpec{})
 			r := newReconciler()
@@ -434,6 +466,20 @@ var _ = Describe("Valkey Controller", func() {
 			Entry("standalone with replicas", "vk-val-6", hyperspikeiov1.ValkeySpec{
 				Standalone: true, Replicas: 1,
 			}, "replicas must be 0 when standalone is true"),
+			Entry("issuerRef", "vk-val-7", hyperspikeiov1.ValkeySpec{
+				IssuerRef: &hyperspikeiov1.IssuerRef{Name: "ca", Kind: "Issuer"},
+			}, ""),
+			Entry("issuerRef and certIssuer", "vk-val-8", hyperspikeiov1.ValkeySpec{
+				IssuerRef: &hyperspikeiov1.IssuerRef{Name: "ca"}, CertIssuer: "ca", //nolint:staticcheck // SA1019: checks the deprecated field is refused alongside issuerRef.
+			}, "issuerRef replaces certIssuer"),
+			Entry("external issuerRef and certIssuer", "vk-val-9", hyperspikeiov1.ValkeySpec{
+				ExternalAccess: &hyperspikeiov1.ExternalAccess{
+					IssuerRef: &hyperspikeiov1.IssuerRef{Name: "ca"}, CertIssuer: "ca", //nolint:staticcheck // SA1019: checks the deprecated field is refused alongside issuerRef.
+				},
+			}, "issuerRef replaces certIssuer"),
+			Entry("issuerRef without a name", "vk-val-10", hyperspikeiov1.ValkeySpec{
+				IssuerRef: &hyperspikeiov1.IssuerRef{},
+			}, "spec.issuerRef.name"),
 		)
 
 		It("refuses to change standalone after creation", func() {

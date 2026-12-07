@@ -32,6 +32,7 @@ import (
 // +kubebuilder:validation:XValidation:rule="has(self.emptyDir) == has(oldSelf.emptyDir)",message="emptyDir cannot be added or removed after creation: the StatefulSet's volumes are immutable"
 // +kubebuilder:validation:XValidation:rule="!has(self.standalone) || !self.standalone || !has(self.replicas) || self.replicas == 0",message="replicas must be 0 when standalone is true"
 // +kubebuilder:validation:XValidation:rule="(has(self.standalone) && self.standalone) == (has(oldSelf.standalone) && oldSelf.standalone)",message="standalone cannot be changed after creation"
+// +kubebuilder:validation:XValidation:rule="!has(self.issuerRef) || !has(self.certIssuer)",message="issuerRef replaces certIssuer: set only one of them"
 type ValkeySpec struct {
 	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
@@ -82,10 +83,20 @@ type ValkeySpec struct {
 	// +kubebuilder:default:=false
 	// +optional
 	TLS bool `json:"tls,omitempty"`
-	// Certificate Issuer
+	// IssuerRef is the cert-manager issuer that signs the server
+	// certificate, in the same form as a cert-manager Certificate's
+	// issuerRef. It replaces certIssuer and certIssuerType; set one or the
+	// other.
+	// +optional
+	IssuerRef *IssuerRef `json:"issuerRef,omitempty"`
+	// Certificate Issuer.
+	//
+	// Deprecated: use issuerRef.
 	// +optional
 	CertIssuer string `json:"certIssuer,omitempty"`
-	// Certificate Issuer Type
+	// Certificate Issuer Type. Ignored when issuerRef is set.
+	//
+	// Deprecated: use issuerRef.kind.
 	// +kubebuilder:default:="ClusterIssuer"
 	// +kubebuilder:validation:Enum=ClusterIssuer;Issuer
 	// +optional
@@ -180,6 +191,25 @@ type ValkeySpec struct {
 	// Node Selector
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
+
+	// Affinity replaces the operator's default pod affinity, a preferred
+	// anti-affinity that spreads the pods over nodes. Changing it rolls the
+	// pods.
+	// +optional
+	Affinity *corev1.Affinity `json:"affinity,omitempty"`
+
+	// TopologySpreadConstraints spread the pods over topology domains,
+	// e.g. topology.kubernetes.io/zone. A constraint without a labelSelector
+	// selects this cluster's pods. They apply on top of the affinity.
+	// Changing them rolls the pods.
+	//
+	// Wherever the pods land, the operator pairs each replica with a primary
+	// on another node, in another zone when it can.
+	// +optional
+	// +listType=map
+	// +listMapKey=topologyKey
+	// +listMapKey=whenUnsatisfiable
+	TopologySpreadConstraints []corev1.TopologySpreadConstraint `json:"topologySpreadConstraints,omitempty"`
 
 	// Image Pull Secrets
 	// +optional
@@ -312,7 +342,24 @@ type ModuleConfig struct {
 	Args []string `json:"args,omitempty"`
 }
 
+// IssuerRef references a cert-manager issuer. It mirrors the issuerRef of a
+// cert-manager Certificate.
+type IssuerRef struct {
+	// Name of the issuer.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+	// Kind of the issuer: Issuer (namespaced, the default, as in
+	// cert-manager), ClusterIssuer, or an external issuer's kind.
+	// +optional
+	Kind string `json:"kind,omitempty"`
+	// Group of the issuer. Defaults to cert-manager.io; set it for an
+	// external issuer.
+	// +optional
+	Group string `json:"group,omitempty"`
+}
+
 // ExternalAccess defines the external access configuration
+// +kubebuilder:validation:XValidation:rule="!has(self.issuerRef) || !has(self.certIssuer)",message="issuerRef replaces certIssuer: set only one of them"
 type ExternalAccess struct {
 	// Enable external access
 	// +kubebuilder:default:=false
@@ -334,11 +381,22 @@ type ExternalAccess struct {
 	// LoadBalancer Settings
 	LoadBalancer *LoadBalancerSettings `json:"loadBalancer,omitempty"`
 
-	// Cert Issuer for external access TLS certificate
+	// IssuerRef is the cert-manager issuer for the external access TLS
+	// certificate. It replaces certIssuer and certIssuerType; set one or the
+	// other. When neither is set, the server certificate's issuer is used.
+	// +optional
+	IssuerRef *IssuerRef `json:"issuerRef,omitempty"`
+
+	// Cert Issuer for external access TLS certificate.
+	//
+	// Deprecated: use issuerRef.
 	// +optional
 	CertIssuer string `json:"certIssuer,omitempty"`
 
-	// Cert Issuer Type for external access TLS certificate
+	// Cert Issuer Type for external access TLS certificate. Ignored when
+	// issuerRef is set.
+	//
+	// Deprecated: use issuerRef.kind.
 	// +kubebuilder:default:="ClusterIssuer"
 	// +kubebuilder:validation:Enum=ClusterIssuer;Issuer
 	// +optional

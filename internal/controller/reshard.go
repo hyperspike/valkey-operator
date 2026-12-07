@@ -326,11 +326,19 @@ func selectPrimaries(nodes []*valkeyNode, shards, keep int) (primaries []*valkey
 	return primaries, failover
 }
 
-// assignReplicas decides which primary each surviving non-primary node
-// replicates, `replicas` per shard. A node that already replicates a chosen
-// primary keeps it while that shard has room, so changing the shard count does
-// not re-point (and fully resync) replicas of shards that are not changing.
-// It returns only the nodes that must be told to replicate a new primary.
+// assignReplicas decides which primary each remaining surviving node should
+// replicate. An existing replica keeps its primary while the shard has room
+// and the two don't share a host: losing that host would lose the shard.
+// Every other node goes to a shard with room, preferring the primary it is
+// furthest from (another zone, then another host), then the one it already
+// replicates, then the shard its ordinal maps to. When the only shard with
+// room has its primary on the node's own host, the node swaps places with a
+// replica of another shard if that separates both pairs. It returns only the
+// nodes that must be told to replicate a new primary.
+//
+// Re-pointing a synced replica of a chosen primary drops it into a full
+// resync, leaving its shard one replica short until it catches up, so such
+// moves are throttled by limitRelocations.
 func assignReplicas(nodes, primaries []*valkeyNode, keep, replicas int) map[*valkeyNode]*valkeyNode {
 	shardOf := map[string]int{}
 	isChosen := map[*valkeyNode]bool{}
@@ -339,37 +347,151 @@ func assignReplicas(nodes, primaries []*valkeyNode, keep, replicas int) map[*val
 		isChosen[p] = true
 	}
 	count := make([]int, len(primaries))
+	shard := map[*valkeyNode]int{}
+	placed := make([]*valkeyNode, 0)
 	rest := make([]*valkeyNode, 0)
 	for _, n := range survivorsOf(nodes, keep) {
 		if isChosen[n] {
 			continue
 		}
-		if j, ok := shardOf[n.primary]; ok && !n.isPrimary() && count[j] < replicas {
+		if j, ok := shardOf[n.primary]; ok && !n.isPrimary() && count[j] < replicas && separation(n, primaries[j]) > 0 {
 			count[j]++
+			shard[n] = j
+			placed = append(placed, n)
 			continue
 		}
 		rest = append(rest, n)
 	}
-	out := map[*valkeyNode]*valkeyNode{}
 	for _, n := range rest {
-		j := -1
-		if k := n.index % len(primaries); count[k] < replicas {
-			j = k
-		} else {
-			for k := range count {
-				if count[k] < replicas {
-					j = k
-					break
-				}
-			}
-		}
+		j := pickShard(n, primaries, count, replicas)
 		if j < 0 {
 			continue
 		}
 		count[j]++
-		out[n] = primaries[j]
+		if separation(n, primaries[j]) == 0 {
+			if m := swapPartner(n, j, primaries, shard, placed); m != nil {
+				shard[n], shard[m] = shard[m], j
+				placed = append(placed, n)
+				continue
+			}
+		}
+		shard[n] = j
+		placed = append(placed, n)
 	}
-	return out
+	out := map[*valkeyNode]*valkeyNode{}
+	for n, j := range shard {
+		if n.isPrimary() || n.primary != primaries[j].id {
+			out[n] = primaries[j]
+		}
+	}
+	return limitRelocations(out, survivorsOf(nodes, keep), primaries, shardOf, replicas)
+}
+
+// limitRelocations throttles moves of synced replicas between chosen
+// primaries. Each such move costs a full resync, so:
+//
+//   - a move must separate the replica from its primary strictly better than
+//     today, unless it leaves a shard with more replicas than wanted;
+//   - it waits until every other change is done and every replica is synced;
+//   - only one happens per reconcile, preferring one whose shard keeps another
+//     synced replica, then one whose replica shares its primary's host.
+//
+// A swap of two shards' replicas therefore happens in two steps, and at no
+// point do two shards lose their synced replica at once.
+func limitRelocations(out map[*valkeyNode]*valkeyNode, survivors, primaries []*valkeyNode, shardOf map[string]int, replicas int) map[*valkeyNode]*valkeyNode {
+	attached := make([]int, len(primaries))
+	for _, n := range survivors {
+		if j, ok := shardOf[n.primary]; ok && !n.isPrimary() {
+			attached[j]++
+		}
+	}
+	relocations := make([]*valkeyNode, 0)
+	targets := map[*valkeyNode]*valkeyNode{}
+	for n, p := range out {
+		j, ok := shardOf[n.primary]
+		if n.isPrimary() || !n.synced || !ok {
+			continue
+		}
+		delete(out, n)
+		if separation(n, p) > separation(n, primaries[j]) || attached[j] > replicas {
+			relocations = append(relocations, n)
+			targets[n] = p
+		}
+	}
+	if len(relocations) == 0 || len(out) > 0 {
+		return out
+	}
+	for _, n := range survivors {
+		if _, ok := shardOf[n.primary]; ok && !n.isPrimary() && !n.synced {
+			return out
+		}
+	}
+	keepsPeer := func(n *valkeyNode) bool {
+		for _, m := range survivors {
+			if m != n && m.synced && m.primary == n.primary && !slices.Contains(relocations, m) {
+				return true
+			}
+		}
+		return false
+	}
+	coLocated := func(n *valkeyNode) bool {
+		return separation(n, primaries[shardOf[n.primary]]) == 0
+	}
+	sort.Slice(relocations, func(a, b int) bool {
+		ra, rb := relocations[a], relocations[b]
+		if ka, kb := keepsPeer(ra), keepsPeer(rb); ka != kb {
+			return ka
+		}
+		if ca, cb := coLocated(ra), coLocated(rb); ca != cb {
+			return ca
+		}
+		return ra.index < rb.index
+	})
+	n := relocations[0]
+	return map[*valkeyNode]*valkeyNode{n: targets[n]}
+}
+
+// swapPartner finds a placed replica of another shard that could take n's
+// place in shard j while n takes its place, with neither ending up on its
+// primary's host. It prefers the swap that separates the pairs the most.
+func swapPartner(n *valkeyNode, j int, primaries []*valkeyNode, shard map[*valkeyNode]int, placed []*valkeyNode) *valkeyNode {
+	var best *valkeyNode
+	bestScore := 0
+	for _, m := range placed {
+		k := shard[m]
+		if k == j {
+			continue
+		}
+		a, b := separation(n, primaries[k]), separation(m, primaries[j])
+		if a == 0 || b == 0 {
+			continue
+		}
+		if a+b > bestScore {
+			best, bestScore = m, a+b
+		}
+	}
+	return best
+}
+
+// pickShard returns the shard with room that n should replicate, or -1.
+func pickShard(n *valkeyNode, primaries []*valkeyNode, count []int, replicas int) int {
+	best, bestScore := -1, -1
+	for k, p := range primaries {
+		if count[k] >= replicas {
+			continue
+		}
+		score := separation(n, p) * 4
+		if !n.isPrimary() && n.primary == p.id {
+			score += 2
+		}
+		if k == n.index%len(primaries) {
+			score++
+		}
+		if score > bestScore {
+			best, bestScore = k, score
+		}
+	}
+	return best
 }
 
 // slotMove is a set of slots to migrate from src to dst.

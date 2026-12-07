@@ -10,7 +10,9 @@ spec:
   volumePermissions: true
   prometheus: false
   tls: true
-  certIssuer: selfsigned
+  issuerRef:
+    name: selfsigned
+    kind: ClusterIssuer
   prometheusLabels:
     prometheus: prometheus
   storage:
