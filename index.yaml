@@ -1,0 +1,14 @@
+apiVersion: v1
+entries:
+  valkey-operator:
+  - apiVersion: v2
+    appVersion: v0.1.0
+    created: "2026-12-07T22:39:53.532564169Z"
+    description: A Helm chart for Kubernetes
+    digest: d3407f0c39b1ff9c37b39042e0d8876520029a7edefb930ce47530a228c73169
+    name: valkey-operator
+    type: application
+    urls:
+    - https://github.com/hyperspike/valkey-operator/releases/download/v0.1.0/valkey-operator-v0.1.0-chart.tgz
+    version: v0.1.0-chart
+generated: "2026-12-07T22:39:53.531561775Z"
