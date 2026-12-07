@@ -51,7 +51,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
     - uses: actions/checkout@v6
-    - uses: actions/setup-go@v6
+    - uses: actions/setup-go@v7
       with:
         go-version-file: go.mod
     - name: golangci-lint
