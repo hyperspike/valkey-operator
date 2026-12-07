@@ -326,16 +326,35 @@ func (r *ValkeyReconciler) isShrinking(ctx context.Context, valkey *hyperv1.Valk
 	if err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: valkey.Name}, sts); err != nil {
 		return false, client.IgnoreNotFound(err)
 	}
-	desired := valkey.Spec.Shards * (valkey.Spec.Replicas + 1)
+	desired := podCount(valkey)
 	return sts.Spec.Replicas != nil && *sts.Spec.Replicas > desired, nil
 }
 
-func (r *ValkeyReconciler) validateValkeySpec(valkey *hyperv1.Valkey) error {
+// shardCount is the number of primaries the Valkey runs. A standalone server
+// always has exactly one, whatever spec.nodes says: nodes defaults to 3, and
+// pinning it on the in-memory spec doesn't hold, because every
+// Status().Update decodes the stored spec back into the object.
+func shardCount(valkey *hyperv1.Valkey) int32 {
 	if valkey.Spec.Standalone {
-		// nodes defaults to 3, so it is pinned here rather than rejected.
-		valkey.Spec.Shards = 1
-		valkey.Spec.Replicas = 0
+		return 1
 	}
+	return valkey.Spec.Shards
+}
+
+// replicaCount is the number of replicas per shard; 0 for standalone.
+func replicaCount(valkey *hyperv1.Valkey) int32 {
+	if valkey.Spec.Standalone {
+		return 0
+	}
+	return valkey.Spec.Replicas
+}
+
+// podCount is the number of pods the Valkey runs.
+func podCount(valkey *hyperv1.Valkey) int32 {
+	return shardCount(valkey) * (replicaCount(valkey) + 1)
+}
+
+func (r *ValkeyReconciler) validateValkeySpec(valkey *hyperv1.Valkey) error {
 	if valkey.Spec.Shards < 1 {
 		valkey.Spec.Shards = r.GlobalConfig.Nodes
 		if valkey.Spec.Shards < 1 {
@@ -522,7 +541,7 @@ func (r *ValkeyReconciler) checkState(ctx context.Context, valkey *hyperv1.Valke
 
 	// Every node must agree: right after a scale-down a removed node can
 	// linger in some nodes' views while others have already forgotten it.
-	expected := int(valkey.Spec.Shards * (valkey.Spec.Replicas + 1))
+	expected := int(podCount(valkey))
 	pods, err := r.getPodIPs(ctx, valkey)
 	if err != nil {
 		return err
@@ -739,12 +758,12 @@ func (r *ValkeyReconciler) GetPassword(ctx context.Context, valkey *hyperv1.Valk
 func (r *ValkeyReconciler) buildCluster(ctx context.Context, valkey *hyperv1.Valkey) (*valkeyCluster, func(), error) {
 
 	nodes, closeNodes, err := r.getClusterNodes(ctx, valkey)
-	shards := make([]*valkeyShard, valkey.Spec.Shards)
-	for i := 0; i < int(valkey.Spec.Shards); i++ {
+	shards := make([]*valkeyShard, shardCount(valkey))
+	for i := 0; i < int(shardCount(valkey)); i++ {
 		shards[i] = &valkeyShard{
 			id:      i,
-			slotMin: i * 16384 / int(valkey.Spec.Shards),
-			slotMax: (i+1)*16384/int(valkey.Spec.Shards) - 1,
+			slotMin: i * 16384 / int(shardCount(valkey)),
+			slotMax: (i+1)*16384/int(shardCount(valkey)) - 1,
 			nodes:   make([]*valkeyNode, 0),
 		}
 	}
@@ -813,7 +832,7 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	// Slot ownership is only changed with a complete view of the cluster.
 	// Acting on a partial one (a pod still starting) is how slots used to be
 	// reassigned to the wrong nodes and left unowned.
-	expectedNodeCount := int(valkey.Spec.Shards * (valkey.Spec.Replicas + 1))
+	expectedNodeCount := int(podCount(valkey))
 	allNodes := make([]*valkeyNode, 0, expectedNodeCount)
 	unreachableRemoved := make([]string, 0)
 	survivors := 0
@@ -901,7 +920,7 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	}
 
 	// Pick each shard's primary among the pods that survive the desired size.
-	primaries, failover := selectPrimaries(allNodes, int(valkey.Spec.Shards), expectedNodeCount)
+	primaries, failover := selectPrimaries(allNodes, int(shardCount(valkey)), expectedNodeCount)
 	for i, primary := range primaries {
 		if primary == nil {
 			return notReadyf("shard %d has no eligible node", i)
@@ -940,7 +959,7 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 
 	// Configure replicas, keeping existing primary/replica pairs where the
 	// shard has room.
-	for node, master := range assignReplicas(allNodes, primaries, expectedNodeCount, int(valkey.Spec.Replicas)) {
+	for node, master := range assignReplicas(allNodes, primaries, expectedNodeCount, int(replicaCount(valkey))) {
 		err = node.client.Do(ctx, node.client.B().ClusterReplicate().NodeId(master.id).Build()).Error()
 		if err != nil {
 			// A primary that was just drained may still be deleting the
@@ -999,7 +1018,7 @@ func (r *ValkeyReconciler) getClusterNodes(ctx context.Context, valkey *hyperv1.
 			logger.Error(err, "failed to extract number from node name")
 			return nil, func() {}, err
 		}
-		shard := num % int(valkey.Spec.Shards)
+		shard := num % int(shardCount(valkey))
 
 		nodes[pod.Name] = &valkeyNode{
 			name:     pod.Name,
@@ -1251,7 +1270,7 @@ func (r *ValkeyReconciler) upsertExternalAccessLBSvc(ctx context.Context, valkey
 
 	logger.Info("upserting external access (NodePort/LoadBalancer)")
 
-	for i := 0; i < int(valkey.Spec.Shards); i++ {
+	for i := 0; i < int(shardCount(valkey)); i++ {
 		podSelector := selectorLabels(valkey)
 		podSelector["apps.kubernetes.io/pod-index"] = fmt.Sprintf("%d", i)
 		svcLabels := labels(valkey)
@@ -1434,7 +1453,7 @@ func (r *ValkeyReconciler) upsertExternalAccessProxySecret(ctx context.Context, 
 	logger.Info("upserting external proxy configmap")
 
 	endpoints := []string{}
-	for i := 0; i < int(valkey.Spec.Shards); i++ {
+	for i := 0; i < int(shardCount(valkey)); i++ {
 		host := fmt.Sprintf("%s-%d.%s-headless.%s.svc", valkey.Name, i, valkey.Name, valkey.Namespace)
 		endpoints = append(endpoints, `        - endpoint:
             address:
@@ -2166,7 +2185,7 @@ func (r *ValkeyReconciler) balanceNodes(ctx context.Context, valkey *hyperv1.Val
 		//namespace := strings.Split(addrs[0], ".")[1]
 		ids[addr] = id
 	}
-	expectedPodsLen := int(valkey.Spec.Shards * (valkey.Spec.Replicas + 1))
+	expectedPodsLen := int(podCount(valkey))
 	pods, err := r.getPodIPs(ctx, valkey)
 	if err != nil {
 		logger.Error(err, "failed to get pod ips")
@@ -2351,7 +2370,7 @@ func preserveNodesEnv(existing, desired []corev1.EnvVar) {
 
 func getNodeNames(valkey *hyperv1.Valkey) string {
 	var nodes []string
-	for i := 0; i < int(valkey.Spec.Shards)*(int(valkey.Spec.Replicas)+1); i++ {
+	for i := 0; i < int(podCount(valkey)); i++ {
 		nodes = append(nodes, valkey.Name+"-"+fmt.Sprint(i)+"."+valkey.Name+"-headless")
 	}
 	return strings.Join(nodes, " ")
@@ -2710,7 +2729,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 			Labels:    labels(valkey),
 		},
 		Spec: appsv1.StatefulSetSpec{
-			Replicas: func(i int32) *int32 { return &i }(valkey.Spec.Shards * (valkey.Spec.Replicas + 1)),
+			Replicas: func(i int32) *int32 { return &i }(podCount(valkey)),
 			Selector: &metav1.LabelSelector{
 				MatchLabels: selectorLabels(valkey),
 			},
@@ -3078,7 +3097,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		updateReasons = append(updateReasons, "config")
 	}
 
-	desiredReplicas := valkey.Spec.Shards * (valkey.Spec.Replicas + 1)
+	desiredReplicas := podCount(valkey)
 	switch {
 	case holdReplicas && *existingSts.Spec.Replicas > desiredReplicas:
 		// Keep the pods until their slots have moved; apply everything else.
@@ -3387,7 +3406,14 @@ func UncachedObjects() []client.Object {
 		&corev1.Pod{},
 		&corev1.Service{},
 		&corev1.PersistentVolumeClaim{},
+		&corev1.Secret{},
+		&corev1.ConfigMap{},
+		&corev1.ServiceAccount{},
+		&appsv1.Deployment{},
+		&policyv1.PodDisruptionBudget{},
 		&storagev1.StorageClass{},
+		&certv1.Certificate{},
+		&monitoringv1.ServiceMonitor{},
 	}
 }
 

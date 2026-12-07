@@ -280,7 +280,7 @@ spec:
 
 		out, err := valkeyCLI(pod, string(pw), "", "config", "get", "cluster-enabled")
 		Expect(err).NotTo(HaveOccurred(), out)
-		Expect(out).To(ContainSubstring("no"))
+		Expect(strings.Fields(out)).To(Equal([]string{"cluster-enabled", "no"}))
 		out, err = valkeyCLI(pod, string(pw), "", "info", "cluster")
 		Expect(err).NotTo(HaveOccurred(), out)
 		Expect(out).To(ContainSubstring("cluster_enabled:0"))

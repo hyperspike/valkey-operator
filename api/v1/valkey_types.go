@@ -63,8 +63,9 @@ type ValkeySpec struct {
 	// Standalone runs a single Valkey server with cluster mode disabled
 	// (cluster-enabled no) instead of a Valkey Cluster. The operator deploys
 	// one pod and skips the cluster bootstrap (CLUSTER MEET, slot assignment,
-	// rebalancing and cluster-announce-ip). nodes is ignored and replicas must
-	// be 0. It cannot be changed after creation.
+	// rebalancing and cluster-announce-ip). nodes is ignored (it still shows
+	// in kubectl get, as it defaults to 3) and replicas must be 0. It cannot
+	// be changed after creation.
 	// +kubebuilder:default:=false
 	// +optional
 	Standalone bool `json:"standalone,omitempty"`
@@ -118,7 +119,9 @@ type ValkeySpec struct {
 	// PersistentVolumeClaim, for caches that need no persistent storage. The
 	// data survives a container restart but not the pod being deleted or
 	// rescheduled: a rolling update empties every node, unless replicas
-	// take over its slots first. Pair it with persistence mode none.
+	// take over its slots first. A standalone server has no replica, so with
+	// emptyDir every pod template change (image, resources, config) loses all
+	// of its data. Pair it with persistence mode none.
 	//
 	// The volume counts toward the pod's ephemeral-storage limit, or its
 	// memory limit with medium Memory, so size the resources to match.

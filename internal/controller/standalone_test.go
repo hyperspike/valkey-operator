@@ -63,22 +63,32 @@ func TestRenderValkeyConfStandalone(t *testing.T) {
 	}
 }
 
-func TestValidateValkeySpecStandalonePinsOneNode(t *testing.T) {
+// The standalone pod count must not depend on the in-memory spec: every
+// Status().Update decodes the stored spec (nodes defaults to 3) back into it.
+func TestStandaloneRunsOnePodWhateverTheSpec(t *testing.T) {
 	r := &ValkeyReconciler{GlobalConfig: &globalcfg.Config{ValkeyImage: "valkey", SidecarImage: "sidecar", Nodes: 3}}
-	v := &hyperspikeiov1.Valkey{Spec: hyperspikeiov1.ValkeySpec{Standalone: true, Shards: 3, Replicas: 2}}
+	v := &hyperspikeiov1.Valkey{Spec: hyperspikeiov1.ValkeySpec{Standalone: true, Shards: 3}}
 	if err := r.validateValkeySpec(v); err != nil {
 		t.Fatal(err)
 	}
-	if v.Spec.Shards != 1 || v.Spec.Replicas != 0 {
-		t.Errorf("standalone spec = %d shards, %d replicas; want 1, 0", v.Spec.Shards, v.Spec.Replicas)
+	// Simulate a status update restoring the stored spec.
+	v.Spec.Shards = 5
+	if got := podCount(v); got != 1 {
+		t.Errorf("standalone podCount = %d, want 1", got)
+	}
+	if got := shardCount(v); got != 1 {
+		t.Errorf("standalone shardCount = %d, want 1", got)
+	}
+	if got := getNodeNames(v); len(strings.Fields(got)) != 1 {
+		t.Errorf("standalone VALKEY_NODES = %q, want one node", got)
 	}
 
 	c := &hyperspikeiov1.Valkey{Spec: hyperspikeiov1.ValkeySpec{Shards: 3, Replicas: 1}}
 	if err := r.validateValkeySpec(c); err != nil {
 		t.Fatal(err)
 	}
-	if c.Spec.Shards != 3 || c.Spec.Replicas != 1 {
-		t.Errorf("cluster spec changed to %d shards, %d replicas", c.Spec.Shards, c.Spec.Replicas)
+	if got := podCount(c); got != 6 {
+		t.Errorf("cluster podCount = %d, want 6", got)
 	}
 }
 
