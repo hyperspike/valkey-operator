@@ -37,7 +37,7 @@ var (
 )
 
 func addKnownTypes(s *runtime.Scheme) error {
-	s.AddKnownTypes(GroupVersion, &Valkey{}, &ValkeyList{})
+	s.AddKnownTypes(GroupVersion, &Valkey{}, &ValkeyList{}, &ValkeyStreamGroup{}, &ValkeyStreamGroupList{})
 	metav1.AddToGroupVersion(s, GroupVersion)
 	return nil
 }

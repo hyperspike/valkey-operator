@@ -16,4 +16,12 @@ resources:
   kind: Valkey
   path: hyperspike.io/valkey-operator/api/v1
   version: v1
+- api:
+    crdVersion: v1
+    namespaced: true
+  controller: true
+  domain: hyperspike.io
+  kind: ValkeyStreamGroup
+  path: hyperspike.io/valkey-operator/api/v1
+  version: v1
 version: "3"

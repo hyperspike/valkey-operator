@@ -29,17 +29,23 @@ import (
 // (kubeconform, dry runs, typed clients) rejects manifests that omit them,
 // and adding such a field breaks every existing manifest.
 func TestDefaultedSpecFieldsAreOptional(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "config", "crd", "bases", "hyperspike.io_valkeys.yaml"))
-	if err != nil {
-		t.Fatal(err)
+	files, err := filepath.Glob(filepath.Join("..", "..", "config", "crd", "bases", "*.yaml"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no CRDs found: %v", err)
 	}
-	crd := &apiextensionsv1.CustomResourceDefinition{}
-	if err := yaml.Unmarshal(raw, crd); err != nil {
-		t.Fatal(err)
-	}
-	for _, version := range crd.Spec.Versions {
-		spec := version.Schema.OpenAPIV3Schema.Properties["spec"]
-		checkDefaultedFieldsOptional(t, version.Name, "spec", &spec)
+	for _, f := range files {
+		raw, err := os.ReadFile(f) // nolint:gosec // test fixture path
+		if err != nil {
+			t.Fatal(err)
+		}
+		crd := &apiextensionsv1.CustomResourceDefinition{}
+		if err := yaml.Unmarshal(raw, crd); err != nil {
+			t.Fatal(err)
+		}
+		for _, version := range crd.Spec.Versions {
+			spec := version.Schema.OpenAPIV3Schema.Properties["spec"]
+			checkDefaultedFieldsOptional(t, crd.Name+"/"+version.Name, "spec", &spec)
+		}
 	}
 }
 
