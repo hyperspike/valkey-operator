@@ -181,6 +181,52 @@ Delete`, or with persistence mode `none`.
 A surge rollout under way finishes first, so no shard is left on a surge
 pod's emptyDir.
 
+### Stream consumer groups
+
+Valkey never deletes stream consumers. Clients usually name theirs after the
+pod, so every rollout leaves dead consumers behind, often still holding
+pending entries nobody will acknowledge. A `ValkeyStreamGroup` (short name
+`vsg`) cleans them up:
+
+```yaml
+apiVersion: hyperspike.io/v1
+kind: ValkeyStreamGroup
+metadata:
+  name: orders-workers
+spec:
+  valkeyRef:
+    name: my-cluster
+  stream: orders
+  group: workers
+  create: true          # XGROUP CREATE ... MKSTREAM if the group is missing
+  reap:
+    idleAfter: 10m      # stale after 10m without a command (0 turns this off)
+    podSelector:        # optional: also stale once no such pod exists
+      matchLabels:
+        app: worker
+    pending: claim      # claim (default) or drop
+    claimTo: reaper     # the consumer that receives the pending entries
+  interval: 1m
+```
+
+Every `interval` the operator lists the group's consumers. A consumer is stale
+when its `idle` time (the time since its last command, successful or not) is
+over `idleAfter`, or, with `podSelector`, when its name matches no selected
+pod's name, hostname or IP. It is never judged on `inactive`, which only moves
+on successful reads, so a healthy worker polling a quiet stream is kept.
+
+With `pending: claim`, a stale consumer's pending entries are moved to
+`claimTo` with `XCLAIM` before `XGROUP DELCONSUMER` deletes it, so no entry
+loses its tracking; a worker can take them over with `XAUTOCLAIM`. The
+`claimTo` consumer itself is never reaped. With `pending: drop` the entries
+are deleted with the consumer. `status` reports the consumers and pending
+entries left, and running totals of consumers reaped and entries reclaimed or
+dropped; the same totals are exported as `valkey_stream_consumers_reaped_total`,
+`valkey_stream_pending_reclaimed_total` and `valkey_stream_pending_dropped_total`.
+
+The stream, group and `valkeyRef` can't be changed, and deleting a
+`ValkeyStreamGroup` leaves the group in Valkey as it is.
+
 ### Scheduling
 
 By default the pods prefer to run on different nodes. `spec.affinity` replaces

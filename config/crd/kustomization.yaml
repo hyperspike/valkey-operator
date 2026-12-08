@@ -3,6 +3,7 @@
 # It should be run by config/default
 resources:
 - bases/hyperspike.io_valkeys.yaml
+- bases/hyperspike.io_valkeystreamgroups.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

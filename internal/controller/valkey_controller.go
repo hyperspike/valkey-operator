@@ -1241,16 +1241,32 @@ func (r *ValkeyReconciler) hostZones(ctx context.Context, nodes map[string]*valk
 func (r *ValkeyReconciler) getClient(ctx context.Context, valkey *hyperv1.Valkey, address string) (valkeyClient.Client, error) {
 	logger := log.FromContext(ctx)
 
-	opt := valkeyClient.ClientOption{
-		InitAddress:       []string{address},
-		ForceSingleClient: true,
+	opt, err := r.clientOption(ctx, valkey)
+	if err != nil {
+		return nil, err
 	}
+	opt.InitAddress = []string{address}
+	opt.ForceSingleClient = true
+	vc, err := valkeyClient.NewClient(opt)
+	if err != nil {
+		logger.Error(err, "failed to create valkey client", "address", address)
+		return nil, err
+	}
+	return vc, nil
+}
+
+// clientOption returns the credentials and TLS settings for connecting to
+// valkey; the caller fills in the addresses.
+func (r *ValkeyReconciler) clientOption(ctx context.Context, valkey *hyperv1.Valkey) (valkeyClient.ClientOption, error) {
+	logger := log.FromContext(ctx)
+
+	opt := valkeyClient.ClientOption{}
 	if !valkey.Spec.AnonymousAuth {
 		var err error
 		opt.Password, err = r.GetPassword(ctx, valkey)
 		if err != nil {
 			logger.Error(err, "failed to get password")
-			return nil, err
+			return opt, err
 		}
 	}
 
@@ -1258,15 +1274,15 @@ func (r *ValkeyReconciler) getClient(ctx context.Context, valkey *hyperv1.Valkey
 		ca, err := r.getCACertificate(ctx, valkey)
 		if err != nil {
 			logger.Error(err, "failed to get ca certificate")
-			return nil, err
+			return opt, err
 		}
 		if ca == "" {
-			return nil, fmt.Errorf("ca certificate not ready")
+			return opt, fmt.Errorf("ca certificate not ready")
 		}
 		certpool, err := x509.SystemCertPool()
 		if err != nil {
 			logger.Error(err, "failed to get system cert pool")
-			return nil, err
+			return opt, err
 		}
 		certpool.AppendCertsFromPEM([]byte(ca))
 		opt.TLSConfig = &tls.Config{
@@ -1275,12 +1291,7 @@ func (r *ValkeyReconciler) getClient(ctx context.Context, valkey *hyperv1.Valkey
 			ServerName: valkey.Name,
 		}
 	}
-	vc, err := valkeyClient.NewClient(opt)
-	if err != nil {
-		logger.Error(err, "failed to create valkey client", "address", address)
-		return nil, err
-	}
-	return vc, nil
+	return opt, nil
 }
 
 func (r *ValkeyReconciler) setClusterAnnounceIp(ctx context.Context, valkey *hyperv1.Valkey) error {

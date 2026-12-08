@@ -1,0 +1,21 @@
+apiVersion: hyperspike.io/v1
+kind: ValkeyStreamGroup
+metadata:
+  labels:
+    app.kubernetes.io/name: valkey-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: orders-workers
+spec:
+  valkeyRef:
+    name: valkey-sample
+  stream: orders
+  group: workers
+  create: true
+  reap:
+    idleAfter: 10m
+    # podSelector:
+    #   matchLabels:
+    #     app: worker
+    pending: claim
+    claimTo: reaper
+  interval: 1m

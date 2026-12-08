@@ -15,4 +15,6 @@ resources:
 # if you do not want those helpers be installed with your Project.
 - valkey_editor_role.yaml
 - valkey_viewer_role.yaml
+- valkeystreamgroup_editor_role.yaml
+- valkeystreamgroup_viewer_role.yaml
 
