@@ -63,6 +63,8 @@ type valkeyNode struct {
 	// synced is true for a replica with a live, fully synced link to its
 	// primary (master_link_status up, no sync in progress).
 	synced bool
+	// role is the INFO replication role, master or slave ("" if unknown).
+	role string
 	// host is the Kubernetes node the pod runs on ("" if unscheduled).
 	host string
 	// zone is the host's topology.kubernetes.io/zone ("" if unknown).
@@ -106,7 +108,8 @@ func (vn *valkeyNode) readInfo(info string) error {
 			vn.replOffset = off
 		}
 	}
-	vn.synced = f["role"] == "slave" && f["master_link_status"] == "up" && f["master_sync_in_progress"] == "0"
+	vn.role = f["role"]
+	vn.synced = f["role"] == infoRoleReplica && f["master_link_status"] == "up" && f["master_sync_in_progress"] == "0"
 	if v, ok := f["tcp_port"]; ok {
 		port, err := strconv.Atoi(v)
 		if err != nil {

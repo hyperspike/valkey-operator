@@ -495,6 +495,58 @@ type ValkeyStatus struct {
 	// is cleared once every node runs status.persistence alone.
 	// +optional
 	PersistenceSwitch *PersistenceSwitchStatus `json:"persistenceSwitch,omitempty"`
+
+	// Nodes is what each Valkey server last reported about itself, one
+	// entry per pod, ordered by pod ordinal. It is refreshed while the
+	// operator checks the cluster's health, and cleared once the Valkey
+	// starts to hibernate.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	Nodes []NodeStatus `json:"nodes,omitempty"`
+}
+
+// NodeStatus is one Valkey server's view of itself.
+type NodeStatus struct {
+	// Name is the pod name.
+	Name string `json:"name"`
+
+	// ID is the node's cluster node ID. It is empty for a standalone server
+	// and for a node that hasn't answered yet.
+	// +optional
+	ID string `json:"id,omitempty"`
+
+	// Role is primary or replica. It is empty for a node that hasn't
+	// answered.
+	// +optional
+	// +kubebuilder:validation:Enum=primary;replica
+	Role string `json:"role,omitempty"`
+
+	// Primary is the pod name of a replica's primary, or its node ID when
+	// the primary isn't one of this Valkey's pods.
+	// +optional
+	Primary string `json:"primary,omitempty"`
+
+	// Slots are the hash slots a primary owns, e.g. "0-5460" or
+	// "0-100,200-300".
+	// +optional
+	Slots string `json:"slots,omitempty"`
+
+	// Synced is true for a replica with a live, fully synced link to its
+	// primary.
+	// +optional
+	Synced bool `json:"synced,omitempty"`
+
+	// Reachable is true when the operator could query the node.
+	Reachable bool `json:"reachable"`
+
+	// Host is the Kubernetes node the pod runs on.
+	// +optional
+	Host string `json:"host,omitempty"`
+
+	// Zone is the host's topology.kubernetes.io/zone label.
+	// +optional
+	Zone string `json:"zone,omitempty"`
 }
 
 // PersistenceSwitchStatus tracks a persistence change across reconciles.

@@ -18,6 +18,7 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
 data:
   nodes: "3"
+  nodeStatusRefresh: "5m"
   valkeyImage: "ghcr.io/hyperspike/valkey:9.2.1"
   exporterImage: "ghcr.io/hyperspike/valkey-sidecar:v0.0.51"
 ---

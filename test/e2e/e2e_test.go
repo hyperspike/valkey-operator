@@ -19,6 +19,7 @@ package e2e
 import (
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"math/big"
@@ -132,6 +133,85 @@ func waitForReady(name string, pods int) {
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(readyReplicas).To(Equal(strconv.Itoa(pods)))
 	}, 10*time.Minute, 5*time.Second).Should(Succeed())
+}
+
+// nodeStatus mirrors an entry of status.nodes.
+type nodeStatus struct {
+	Name      string `json:"name"`
+	ID        string `json:"id"`
+	Role      string `json:"role"`
+	Primary   string `json:"primary"`
+	Slots     string `json:"slots"`
+	Synced    bool   `json:"synced"`
+	Reachable bool   `json:"reachable"`
+	Host      string `json:"host"`
+}
+
+// getNodeStatus reads the named CR's status.nodes.
+func getNodeStatus(name string) ([]nodeStatus, error) {
+	out, err := kubectl("get", "valkey", name, "-o", "jsonpath={.status.nodes}")
+	if err != nil || strings.TrimSpace(out) == "" {
+		return nil, err
+	}
+	var nodes []nodeStatus
+	err = json.Unmarshal([]byte(out), &nodes)
+	return nodes, err
+}
+
+// slotCount counts the slots in a status.nodes slots string ("0-100,200").
+func slotCount(slots string) int {
+	n := 0
+	for _, r := range strings.Split(slots, ",") {
+		if r == "" {
+			continue
+		}
+		start, end, found := strings.Cut(r, "-")
+		s, _ := strconv.Atoi(start)
+		e := s
+		if found {
+			e, _ = strconv.Atoi(end)
+		}
+		n += e - s + 1
+	}
+	return n
+}
+
+// expectNodeStatus waits for the named CR's status.nodes to list `primaries`
+// primaries and `replicas` replicas, all reachable on a host. A cluster's
+// primaries must own every slot between them and each replica must name one
+// of them and be synced. A standalone server has no node ID or slots.
+func expectNodeStatus(name string, primaries, replicas int, standalone bool) {
+	Eventually(func(g Gomega) {
+		nodes, err := getNodeStatus(name)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(nodes).To(HaveLen(primaries + replicas))
+		primaryPods := map[string]bool{}
+		slots := 0
+		for _, n := range nodes {
+			g.Expect(n.Reachable).To(BeTrue(), n.Name)
+			g.Expect(n.Host).NotTo(BeEmpty(), n.Name)
+			if n.Role == "primary" {
+				primaryPods[n.Name] = true
+				slots += slotCount(n.Slots)
+			}
+			if standalone {
+				g.Expect(n.ID).To(BeEmpty(), n.Name)
+			} else {
+				g.Expect(n.ID).NotTo(BeEmpty(), n.Name)
+			}
+		}
+		g.Expect(primaryPods).To(HaveLen(primaries))
+		if !standalone {
+			g.Expect(slots).To(Equal(16384))
+		}
+		for _, n := range nodes {
+			if n.Role != "replica" {
+				continue
+			}
+			g.Expect(primaryPods).To(HaveKey(n.Primary), n.Name)
+			g.Expect(n.Synced).To(BeTrue(), n.Name)
+		}
+	}, 2*time.Minute, 5*time.Second).Should(Succeed())
 }
 
 // startWriter runs a pod that writes a key every 100ms to the named cluster,
@@ -607,6 +687,7 @@ spec:
 		_, err := utils.Run(apply)
 		Expect(err).NotTo(HaveOccurred())
 		waitForCluster(3)
+		expectNodeStatus(clusterName, 3, 0, false)
 
 		By(fmt.Sprintf("writing %d keys across all shards", keyCount))
 		var b strings.Builder
@@ -623,11 +704,13 @@ spec:
 		expectAllKeys(password())
 		scaleTo(5)
 		expectAllKeys(password())
+		expectNodeStatus(clusterName, 5, 0, false)
 	})
 
 	It("keeps every key when scaling down", func() {
 		scaleTo(3)
 		expectAllKeys(password())
+		expectNodeStatus(clusterName, 3, 0, false)
 	})
 
 	It("rolls a cluster without replicas through surge pods", func() {
@@ -720,6 +803,9 @@ spec:
 		ready, err := kubectl("get", "valkey", clusterName, "-o", "jsonpath={.status.ready}")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ready).To(Equal("false"))
+		nodes, err := getNodeStatus(clusterName)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(nodes).To(BeEmpty(), "a hibernated Valkey reports no nodes")
 		// Earlier scale-downs retain the removed pods' claims too.
 		pvcs, err := kubectl("get", "pvc", "-l", "app.kubernetes.io/instance="+clusterName, "-o", "name")
 		Expect(err).NotTo(HaveOccurred())
@@ -732,6 +818,7 @@ spec:
 		Expect(err).NotTo(HaveOccurred())
 		waitForCluster(3)
 		expectAllKeys(password())
+		expectNodeStatus(clusterName, 3, 0, false)
 	})
 
 	It("runs a standalone server with cluster mode off", func() {
@@ -764,6 +851,7 @@ spec:
 		pw, err := base64.StdEncoding.DecodeString(enc)
 		Expect(err).NotTo(HaveOccurred())
 		pod := standaloneName + "-0"
+		expectNodeStatus(standaloneName, 1, 0, true)
 
 		out, err := valkeyCLI(pod, string(pw), "", "config", "get", "cluster-enabled")
 		Expect(err).NotTo(HaveOccurred(), out)
@@ -800,6 +888,7 @@ spec:
 		_, err := utils.Run(apply)
 		Expect(err).NotTo(HaveOccurred())
 		waitForReady(rolloutName, 6)
+		expectNodeStatus(rolloutName, 3, 3, false)
 
 		enc, err := kubectl("get", "secret", rolloutName, "-o", "jsonpath={.data.password}")
 		Expect(err).NotTo(HaveOccurred())
@@ -833,6 +922,19 @@ spec:
 		_, err = kubectl("delete", "pod", primary, "--wait=true")
 		Expect(err).NotTo(HaveOccurred())
 		waitForReady(rolloutName, 6)
+
+		By("reporting the swapped roles in status.nodes")
+		expectNodeStatus(rolloutName, 3, 3, false)
+		Eventually(func(g Gomega) {
+			nodes, err := getNodeStatus(rolloutName)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(nodes).To(ContainElement(HaveField("Name", primary)))
+			for _, n := range nodes {
+				if n.Name == primary {
+					g.Expect(n.Role).To(Equal("replica"), "%s handed its slots over", primary)
+				}
+			}
+		}, 2*time.Minute, 5*time.Second).Should(Succeed())
 
 		checkWrites(rolloutName, pw)
 

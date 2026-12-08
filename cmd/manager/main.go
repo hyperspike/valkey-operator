@@ -22,6 +22,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -218,6 +219,14 @@ func main() {
 		if k == "nodes" && v != "" {
 			n, _ := strconv.ParseInt(v, 10, 32)
 			config.Nodes = int32(n)
+		}
+		if k == "nodeStatusRefresh" && v != "" {
+			d, err := time.ParseDuration(v)
+			if err != nil || d < 0 {
+				setupLog.Error(err, "invalid nodeStatusRefresh, using the default", "value", v)
+				continue
+			}
+			config.NodeStatusRefresh = d
 		}
 	}
 

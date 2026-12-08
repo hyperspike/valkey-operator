@@ -2404,6 +2404,65 @@ spec:
                   - type
                   type: object
                 type: array
+              nodes:
+                description: |-
+                  Nodes is what each Valkey server last reported about itself, one
+                  entry per pod, ordered by pod ordinal. It is refreshed while the
+                  operator checks the cluster's health, and cleared once the Valkey
+                  starts to hibernate.
+                items:
+                  description: NodeStatus is one Valkey server's view of itself.
+                  properties:
+                    host:
+                      description: Host is the Kubernetes node the pod runs on.
+                      type: string
+                    id:
+                      description: |-
+                        ID is the node's cluster node ID. It is empty for a standalone server
+                        and for a node that hasn't answered yet.
+                      type: string
+                    name:
+                      description: Name is the pod name.
+                      type: string
+                    primary:
+                      description: |-
+                        Primary is the pod name of a replica's primary, or its node ID when
+                        the primary isn't one of this Valkey's pods.
+                      type: string
+                    reachable:
+                      description: Reachable is true when the operator could query
+                        the node.
+                      type: boolean
+                    role:
+                      description: |-
+                        Role is primary or replica. It is empty for a node that hasn't
+                        answered.
+                      enum:
+                      - primary
+                      - replica
+                      type: string
+                    slots:
+                      description: |-
+                        Slots are the hash slots a primary owns, e.g. "0-5460" or
+                        "0-100,200-300".
+                      type: string
+                    synced:
+                      description: |-
+                        Synced is true for a replica with a live, fully synced link to its
+                        primary.
+                      type: boolean
+                    zone:
+                      description: Zone is the host's topology.kubernetes.io/zone
+                        label.
+                      type: string
+                  required:
+                  - name
+                  - reachable
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               persistence:
                 description: |-
                   Persistence is the persistence configuration every node has switched
