@@ -201,7 +201,9 @@ spec:
               cluster writes its own copy.
             properties:
               conditions:
-                description: 'Conditions: Ready, MemberMismatch, SplitHome, Promotion.'
+                description: |-
+                  Conditions: Ready, MemberMismatch, UnsupportedVersion,
+                  ServiceExported, and later SplitHome and Promotion.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.

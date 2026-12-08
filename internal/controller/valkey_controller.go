@@ -195,7 +195,8 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 	// A global member waits for its ValkeyGlobal, and for its spec to agree
 	// with it, before it creates anything.
-	if _, err = r.loadGlobal(ctx, valkey); err != nil {
+	global, err := r.loadGlobal(ctx, valkey)
+	if err != nil {
 		return r.requeueIfNotReady(ctx, valkey, err)
 	}
 
@@ -219,6 +220,11 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 	if err = r.upsertServiceAccount(ctx, valkey); err != nil {
 		return ctrl.Result{}, err
+	}
+	if global != nil {
+		if err = r.upsertServiceExport(ctx, valkey, global); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	if valkey.Spec.ServiceMonitor {
 		if err = r.upsertServiceMonitor(ctx, valkey); err != nil {
@@ -656,6 +662,14 @@ func (r *ValkeyReconciler) checkState(ctx context.Context, valkey *hyperv1.Valke
 	if healthy && global != nil && !valkey.Spec.Standalone {
 		healthy, reason = globalKnownNodesOK(known, expected, global.home())
 	}
+	if global != nil {
+		cond := metav1.Condition{Type: hyperv1.GlobalConditionReady, Status: metav1.ConditionTrue,
+			Reason: "ClusterOK", Message: "this member's nodes see a healthy cluster"}
+		if !healthy {
+			cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, "NotReady", reason
+		}
+		r.globalCondition(ctx, global, cond)
+	}
 	if valkey.Status.Ready != healthy {
 		valkey.Status.Ready = healthy
 		if err := r.Client.Status().Update(ctx, valkey); err != nil {
@@ -1000,11 +1014,20 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	// and neither is a node whose hostname names no member.
 	var foreign map[string]*peerInfo
 	if global != nil {
-		if err := checkGlobalVersions(allNodes); err != nil {
-			return err
+		versionErr := checkGlobalVersions(allNodes)
+		cond := metav1.Condition{Type: hyperv1.GlobalConditionUnsupportedVersion, Status: metav1.ConditionFalse,
+			Reason: "Supported", Message: fmt.Sprintf("every node runs Valkey %d or later", hyperv1.GlobalMinMajorVersion)}
+		if versionErr != nil {
+			cond.Status, cond.Reason, cond.Message = metav1.ConditionTrue, "TooOld", versionErr.Error()
+		}
+		r.globalCondition(ctx, global, cond)
+		if versionErr != nil {
+			return versionErr
 		}
 		var members map[string]string
 		foreign, members = global.foreignPeers(valkey, allNodes)
+		statuses := global.memberStatuses(allNodes, foreign, members)
+		r.patchGlobalStatus(ctx, global, func(st *hyperv1.ValkeyGlobalStatus) { st.Members = statuses })
 		for id, m := range members {
 			liveIDs[id] = true
 			if m == "" {

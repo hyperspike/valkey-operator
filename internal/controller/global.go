@@ -33,19 +33,31 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 )
 
 // +kubebuilder:rbac:groups=hyperspike.io,resources=valkeyglobals,verbs=get;list;watch
+// +kubebuilder:rbac:groups=hyperspike.io,resources=valkeyglobals/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=multicluster.x-k8s.io,resources=serviceexports,verbs=get;list;watch;create;update;patch;delete
 
 // globalContext is a member Valkey's view of its ValkeyGlobal.
 type globalContext struct {
 	spec   hyperv1.ValkeyGlobalSpec
 	member string
+	// obj is the ValkeyGlobal itself, whose status this cluster's copy
+	// reports.
+	obj *hyperv1.ValkeyGlobal
 }
 
 // home reports whether this member is the ValkeyGlobal's home.
@@ -141,11 +153,125 @@ func (r *ValkeyReconciler) loadGlobal(ctx context.Context, valkey *hyperv1.Valke
 		}
 		return nil, err
 	}
-	if why := globalMismatch(valkey, global); why != "" {
+	g := &globalContext{spec: global.Spec, member: valkey.Spec.Global.Member, obj: global}
+	why := globalMismatch(valkey, global)
+	r.patchGlobalStatus(ctx, g, func(st *hyperv1.ValkeyGlobalStatus) {
+		st.Member = g.member
+		st.ObservedGeneration = global.Generation
+		cond := metav1.Condition{Type: hyperv1.GlobalConditionMemberMismatch, Status: metav1.ConditionFalse,
+			Reason: "Matches", Message: "Valkey " + valkey.Name + " matches the ValkeyGlobal"}
+		if why != "" {
+			cond.Status, cond.Reason, cond.Message = metav1.ConditionTrue, "Mismatch", why
+		}
+		meta.SetStatusCondition(&st.Conditions, cond)
+	})
+	if why != "" {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "GlobalMismatch", "Validate", "%s", why)
 		return nil, notReadyf("%s", why)
 	}
-	return &globalContext{spec: global.Spec, member: valkey.Spec.Global.Member}, nil
+	return g, nil
+}
+
+// patchGlobalStatus applies mutate to this cluster's copy of the
+// ValkeyGlobal status and patches it when that changed anything. Status is
+// reporting only, so a failed patch is logged, not returned: the next
+// reconcile writes it again.
+func (r *ValkeyReconciler) patchGlobalStatus(ctx context.Context, g *globalContext, mutate func(*hyperv1.ValkeyGlobalStatus)) {
+	if g == nil || g.obj == nil {
+		return
+	}
+	before := g.obj.DeepCopy()
+	mutate(&g.obj.Status)
+	if equality.Semantic.DeepEqual(before.Status, g.obj.Status) {
+		return
+	}
+	if err := r.Status().Patch(ctx, g.obj, client.MergeFrom(before)); err != nil {
+		log.FromContext(ctx).Info("failed to update ValkeyGlobal status", "error", err.Error())
+	}
+}
+
+// memberStatuses reports each member as this cluster sees it: its own
+// nodes from the local view, the others' from the peers the local nodes
+// list. A member is reachable while any of its nodes is not failing.
+func (g *globalContext) memberStatuses(local []*valkeyNode, foreign map[string]*peerInfo, members map[string]string) []hyperv1.GlobalMemberStatus {
+	out := make([]hyperv1.GlobalMemberStatus, 0, len(g.spec.Members))
+	for _, m := range g.spec.Members {
+		st := hyperv1.GlobalMemberStatus{Name: m.Name}
+		if m.Name == g.member {
+			for _, n := range local {
+				st.Nodes++
+				if n.isPrimary() && len(n.slots) > 0 {
+					st.Primaries++
+				}
+			}
+			st.Reachable = st.Nodes > 0
+		} else {
+			for id, p := range foreign {
+				if members[id] != m.Name {
+					continue
+				}
+				st.Nodes++
+				if p.failing() {
+					continue
+				}
+				st.Reachable = true
+				if p.isPrimary() && len(p.slots) > 0 {
+					st.Primaries++
+				}
+			}
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+// globalCondition sets one condition on this cluster's ValkeyGlobal status.
+func (r *ValkeyReconciler) globalCondition(ctx context.Context, g *globalContext, cond metav1.Condition) {
+	r.patchGlobalStatus(ctx, g, func(st *hyperv1.ValkeyGlobalStatus) {
+		meta.SetStatusCondition(&st.Conditions, cond)
+	})
+}
+
+// serviceExportGVK is the MCS API's ServiceExport. It is handled
+// unstructured, so the operator neither depends on the MCS API module nor
+// needs its CRD installed.
+var serviceExportGVK = schema.GroupVersionKind{Group: "multicluster.x-k8s.io", Version: "v1alpha1", Kind: "ServiceExport"}
+
+// upsertServiceExport exports this member's headless Service to the
+// clusterset, so the other members resolve
+// <pod>.<member>.<name>-headless.<ns>.svc.<domain>. Without the MCS API it
+// reports ServiceExported=False and carries on: seeds given as addresses
+// still work.
+func (r *ValkeyReconciler) upsertServiceExport(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext) error {
+	cond := metav1.Condition{Type: hyperv1.GlobalConditionServiceExported, Status: metav1.ConditionTrue,
+		Reason: "Exported", Message: "ServiceExport " + valkey.Name + "-headless exists"}
+	defer func() { r.globalCondition(ctx, g, cond) }()
+
+	if _, err := r.RESTMapper().RESTMapping(serviceExportGVK.GroupKind(), serviceExportGVK.Version); err != nil {
+		if meta.IsNoMatchError(err) {
+			cond.Status, cond.Reason = metav1.ConditionFalse, "MCSNotInstalled"
+			cond.Message = "the MCS API (ServiceExport) is not installed: give the members' seeds as addresses"
+			return nil
+		}
+		return err
+	}
+	export := &unstructured.Unstructured{}
+	export.SetGroupVersionKind(serviceExportGVK)
+	export.SetName(valkey.Name + "-headless")
+	export.SetNamespace(valkey.Namespace)
+	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, export, func() error {
+		export.SetLabels(mergeLabels(export.GetLabels(), labels(valkey)))
+		return controllerutil.SetControllerReference(valkey, export, r.Scheme)
+	})
+	if err != nil {
+		cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, "Failed", err.Error()
+		return err
+	}
+	if op == controllerutil.OperationResultCreated {
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
+			fmt.Sprintf("ServiceExport %s/%s-headless is created", valkey.Namespace, valkey.Name))
+	}
+	return nil
 }
 
 // peerInfo is one entry of a node's CLUSTER NODES.

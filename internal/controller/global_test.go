@@ -1,11 +1,18 @@
 package controller
 
 import (
+	"context"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 )
@@ -248,5 +255,95 @@ func TestClusterKnownNodes(t *testing.T) {
 	}
 	if ok, _ := clusterHealthy("cluster_state:ok\ncluster_slots_assigned:16384\ncluster_known_nodes:9\n", -1); !ok {
 		t.Error("negative expected count still checked")
+	}
+}
+
+func TestMemberStatuses(t *testing.T) {
+	_, _, g := testGlobal("east")
+	local := []*valkeyNode{
+		{name: "cache-0", flags: []string{"myself", "master"}, slots: []slotRange{{0, 5460}}},
+		{name: "cache-1", flags: []string{"myself", "slave"}},
+	}
+	foreign := map[string]*peerInfo{
+		"w0":  {id: "w0", flags: []string{"slave"}},
+		"w1":  {id: "w1", flags: []string{"slave", "fail"}},
+		"odd": {id: "odd", flags: []string{"master"}},
+	}
+	members := map[string]string{"w0": "west", "w1": "west", "odd": ""}
+	got := g.memberStatuses(local, foreign, members)
+	want := []hyperv1.GlobalMemberStatus{
+		{Name: "east", Nodes: 2, Primaries: 1, Reachable: true},
+		{Name: "west", Nodes: 2, Primaries: 0, Reachable: true},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %+v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("member %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+	foreign["w0"].flags = []string{"slave", "fail?"}
+	if got := g.memberStatuses(local, foreign, members); got[1].Reachable {
+		t.Error("west reachable with every node failing")
+	}
+}
+
+func serviceExportFixture(t *testing.T, mcs bool) (*ValkeyReconciler, client.Client, *globalContext, *hyperv1.Valkey) {
+	t.Helper()
+	vk, g, _ := testGlobal("east")
+	s := runtime.NewScheme()
+	if err := hyperv1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	mapper := meta.NewDefaultRESTMapper(nil)
+	mapper.Add(hyperv1.GroupVersion.WithKind("ValkeyGlobal"), meta.RESTScopeNamespace)
+	if mcs {
+		mapper.Add(serviceExportGVK, meta.RESTScopeNamespace)
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithRESTMapper(mapper).WithObjects(vk, g).
+		WithStatusSubresource(&hyperv1.ValkeyGlobal{}).Build()
+	r := &ValkeyReconciler{Client: c, Scheme: s, Recorder: events.NewFakeRecorder(20)}
+	return r, c, &globalContext{spec: g.Spec, member: "east", obj: g}, vk
+}
+
+func exportedCondition(t *testing.T, c client.Client) *metav1.Condition {
+	t.Helper()
+	got := &hyperv1.ValkeyGlobal{}
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "cache", Namespace: "cache"}, got); err != nil {
+		t.Fatal(err)
+	}
+	return meta.FindStatusCondition(got.Status.Conditions, hyperv1.GlobalConditionServiceExported)
+}
+
+func TestUpsertServiceExport(t *testing.T) {
+	ctx := context.Background()
+
+	r, c, g, vk := serviceExportFixture(t, false)
+	if err := r.upsertServiceExport(ctx, vk, g); err != nil {
+		t.Fatalf("without MCS: %v", err)
+	}
+	if cond := exportedCondition(t, c); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "MCSNotInstalled" {
+		t.Errorf("without MCS: condition %+v", cond)
+	}
+
+	r, c, g, vk = serviceExportFixture(t, true)
+	if err := r.upsertServiceExport(ctx, vk, g); err != nil {
+		t.Fatalf("with MCS: %v", err)
+	}
+	export := &unstructured.Unstructured{}
+	export.SetGroupVersionKind(serviceExportGVK)
+	if err := c.Get(ctx, client.ObjectKey{Name: "cache-headless", Namespace: "cache"}, export); err != nil {
+		t.Fatalf("ServiceExport not created: %v", err)
+	}
+	if refs := export.GetOwnerReferences(); len(refs) != 1 || refs[0].Name != "cache" {
+		t.Errorf("owner references %+v", refs)
+	}
+	if cond := exportedCondition(t, c); cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Errorf("with MCS: condition %+v", cond)
+	}
+	// Idempotent.
+	if err := r.upsertServiceExport(ctx, vk, g); err != nil {
+		t.Fatalf("second upsert: %v", err)
 	}
 }

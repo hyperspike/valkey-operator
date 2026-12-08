@@ -112,6 +112,16 @@ rules:
 - apiGroups:
   - hyperspike.io
   resources:
+  - valkeyglobals/status
+  - valkeys/status
+  - valkeystreamgroups/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - hyperspike.io
+  resources:
   - valkeys
   verbs:
   - create
@@ -130,15 +140,6 @@ rules:
 - apiGroups:
   - hyperspike.io
   resources:
-  - valkeys/status
-  - valkeystreamgroups/status
-  verbs:
-  - get
-  - patch
-  - update
-- apiGroups:
-  - hyperspike.io
-  resources:
   - valkeystreamgroups
   verbs:
   - get
@@ -150,6 +151,18 @@ rules:
   - monitoring.coreos.com
   resources:
   - servicemonitors
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - multicluster.x-k8s.io
+  resources:
+  - serviceexports
   verbs:
   - create
   - delete

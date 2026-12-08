@@ -53,6 +53,11 @@ const (
 	// older than GlobalMinMajorVersion. The home holds resharding until it
 	// clears.
 	GlobalConditionUnsupportedVersion = "UnsupportedVersion"
+	// GlobalConditionServiceExported is true once this member's headless
+	// Service is exported with an MCS ServiceExport, which serves the
+	// clusterset names the nodes announce. False when the MCS API is not
+	// installed: the seeds then have to be addresses.
+	GlobalConditionServiceExported = "ServiceExported"
 )
 
 // GlobalMinMajorVersion is the oldest Valkey major version a global cluster
@@ -189,7 +194,8 @@ type ValkeyGlobalStatus struct {
 	// +optional
 	Members []GlobalMemberStatus `json:"members,omitempty"`
 
-	// Conditions: Ready, MemberMismatch, SplitHome, Promotion.
+	// Conditions: Ready, MemberMismatch, UnsupportedVersion,
+	// ServiceExported, and later SplitHome and Promotion.
 	// +listType=map
 	// +listMapKey=type
 	// +optional
