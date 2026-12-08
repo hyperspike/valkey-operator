@@ -258,8 +258,17 @@ func TestPlanHomeForeign(t *testing.T) {
 		t.Errorf("failing = %v, want w0", plan.failing)
 	}
 
-	// During a promotion the most up-to-date local replica takes it over,
-	// link down or not, and no epoch is needed from a member that is gone.
+	// During a promotion a primary only suspected down (fail?) is not taken
+	// over: a brief delay must not cost the writes a FAILOVER would keep.
+	plan = planHomeForeign(nodes, peers, claims, true)
+	if len(plan.takeover)+len(plan.back) != 0 || len(plan.suspected) != 1 || plan.suspected[0] != peers["w0"].host {
+		t.Errorf("suspected: plan = %+v, want w0 held", plan)
+	}
+
+	// Once the cluster agrees it failed, the most up-to-date local replica
+	// takes it over, link down or not, and no epoch is needed from a member
+	// that is gone.
+	peers["w0"].flags = []string{"master", "fail"}
 	nodes[0].synced, nodes[1].synced = false, false
 	plan = planHomeForeign(nodes, peers, map[string]homeClaim{}, true)
 	if len(plan.takeover) != 1 || plan.takeover[0].name != "cache-3" {
@@ -267,6 +276,15 @@ func TestPlanHomeForeign(t *testing.T) {
 	}
 	if len(plan.failing) != 0 {
 		t.Errorf("failing = %v, want none during a promotion", plan.failing)
+	}
+
+	// A member that answers with no claim (an operator without home epochs)
+	// can't announce a newer home: its shard fails back.
+	peers["w0"].flags = []string{"master"}
+	nodes[0].synced, nodes[1].synced = true, true
+	plan = planHomeForeign(nodes, peers, map[string]homeClaim{"w0": {}, "w1": claims["w1"]}, false)
+	if len(plan.back) != 1 || plan.back[0].name != "cache-3" || len(plan.unknown) != 0 {
+		t.Errorf("empty claim: plan = %+v, want w0 failed back", plan)
 	}
 }
 
@@ -372,6 +390,39 @@ func TestPromoting(t *testing.T) {
 	if g.promoting() {
 		t.Error("an unset homeEpoch is 1")
 	}
+	// Epoch 1 is the first home, not a promotion, even with nothing
+	// recorded (a new home, or an upgraded operator).
+	obj.Status.PromotedEpoch = 0
+	if g.promoting() {
+		t.Error("promoting at epoch 1 with nothing recorded")
+	}
+}
+
+func TestCoversAllSlotsWithForeign(t *testing.T) {
+	local := []*valkeyNode{{name: "cache-0", slots: []slotRange{{0, 8191}}}}
+	foreign := map[string]*peerInfo{
+		"w0": {id: "w0", flags: []string{"master"}, slots: []slotRange{{8192, clusterSlots - 1}}},
+	}
+	if !coversAllSlotsWithForeign(local, foreign) {
+		t.Error("local and foreign primaries own every slot, want covered")
+	}
+	foreign["w0"].slots = []slotRange{{8192, 10000}}
+	if coversAllSlotsWithForeign(local, foreign) {
+		t.Error("slots 10001+ are owned by no reachable node, want not covered")
+	}
+}
+
+func TestOwnsSlotsInView(t *testing.T) {
+	nodes := []*valkeyNode{
+		{name: "cache-0", peers: map[string]*peerInfo{"old": {id: "old", slots: []slotRange{{0, 10}}}}},
+		{name: "cache-1", peers: map[string]*peerInfo{"gone": {id: "gone"}}},
+	}
+	if !ownsSlotsInView(nodes, "old") {
+		t.Error("old owns slots in cache-0's view")
+	}
+	if ownsSlotsInView(nodes, "gone") || ownsSlotsInView(nodes, "nobody") {
+		t.Error("a node with no slots, or unknown, owns none")
+	}
 }
 
 func TestClaimTargets(t *testing.T) {
@@ -419,8 +470,8 @@ func TestReconcileHomeForeignPromotion(t *testing.T) {
 	r, c, g, vk := serviceExportFixture(t, false)
 	g.spec.Home, g.spec.HomeEpoch, g.member = "west", 2, "west"
 	peers := map[string]*peerInfo{
-		"e0": {id: "e0", host: "cache-0.east", flags: []string{"master", "fail?"}, slots: []slotRange{{0, 5460}}},
-		"e1": {id: "e1", host: "cache-1.east", flags: []string{"master", "fail?"}, slots: []slotRange{{5461, 10922}}},
+		"e0": {id: "e0", host: "cache-0.east", flags: []string{"master", "fail"}, slots: []slotRange{{0, 5460}}},
+		"e1": {id: "e1", host: "cache-1.east", flags: []string{"master", "fail"}, slots: []slotRange{{5461, 10922}}},
 	}
 	err := r.reconcileHomeForeign(ctx, vk, g, local, peers, nil)
 	if !errors.Is(err, errClusterNotReady) || !strings.Contains(err.Error(), "cache-1.east") {

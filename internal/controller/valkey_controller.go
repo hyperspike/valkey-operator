@@ -1034,8 +1034,10 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	// A pod that is about to be removed may be left out while it is
 	// unreachable (crash-looping, say), but only when the reachable nodes own
 	// every slot between them: otherwise it may hold data that must move first.
-	// A satellite's nodes own no slots, so they can always be left out.
-	if len(unreachableRemoved) > 0 && (global == nil || global.home()) && !coversAllSlots(allNodes) {
+	// In a global Valkey the other members' primaries count too (checked
+	// below, once they are known): a satellite's nodes own no slots, but a
+	// fenced old home's still may.
+	if len(unreachableRemoved) > 0 && global == nil && !coversAllSlots(allNodes) {
 		return notReadyf("nodes %v are unreachable and the others do not own every slot",
 			unreachableRemoved)
 	}
@@ -1065,6 +1067,10 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 			return versionErr
 		}
 		foreign, members = global.foreignPeers(valkey, allNodes)
+		if len(unreachableRemoved) > 0 && !coversAllSlotsWithForeign(allNodes, foreign) {
+			return notReadyf("nodes %v are unreachable and the others do not own every slot",
+				unreachableRemoved)
+		}
 		statuses := global.memberStatuses(allNodes, foreign, members)
 		r.patchGlobalStatus(ctx, global, func(st *hyperv1.ValkeyGlobalStatus) { st.Members = statuses })
 		for id, m := range members {
@@ -1087,9 +1093,22 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	}
 	// A primary whose pod came back with a new ID still has its data on its
 	// replicas: promote one before the old ID is forgotten.
-	// Only the home promotes: a satellite's nodes own no slots, and a fenced
-	// member's primaries belong to the home that replaced it.
-	if promote := replicasToPromote(allNodes, stale); len(promote) > 0 && (global == nil || global.home()) {
+	// Only the home promotes: a fenced member's primaries belong to the home
+	// that replaced it. Outside the home, a vanished primary that still owns
+	// slots is not forgotten either: its shard is left to Valkey's election
+	// (or the new home's promotion), and forgetting it would leave the slots
+	// unowned with the data on an orphaned replica.
+	promote := replicasToPromote(allNodes, stale)
+	if len(promote) > 0 && global != nil && !global.home() {
+		for _, node := range promote {
+			if ownsSlotsInView(allNodes, node.primary) {
+				delete(stale, node.primary)
+				logger.Info("keeping a vanished primary that owns slots for an election", "id", node.primary, "replica", node.name)
+			}
+		}
+		promote = nil
+	}
+	if len(promote) > 0 {
 		names := make([]string, 0, len(promote))
 		for _, node := range promote {
 			// A TAKEOVER sent by an earlier reconcile may already have

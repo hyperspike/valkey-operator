@@ -81,8 +81,8 @@ func TestHomeEpochDocker(t *testing.T) {
 	if !east.home() || west.home() {
 		t.Fatalf("agreed: east home %t, west home %t", east.home(), west.home())
 	}
-	if got := r.readHomeClaim(ctx, eastVK, eastAddr); got != "east/1/east" {
-		t.Errorf("east announces %q, want east/1/east", got)
+	if got, ok := r.readHomeClaim(ctx, eastVK, eastAddr); !ok || got != "east/1/east" {
+		t.Errorf("east announces %q (read %t), want east/1/east", got, ok)
 	}
 
 	// West is promoted while east's copy stays behind: east is fenced and

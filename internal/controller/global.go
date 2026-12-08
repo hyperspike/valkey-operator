@@ -45,6 +45,7 @@ import (
 	"sync"
 	"time"
 
+	valkeyClient "github.com/valkey-io/valkey-go"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -91,9 +92,12 @@ func (g *globalContext) epoch() int64 {
 }
 
 // promoting reports whether this member, as the home, has not yet moved
-// every shard to its own nodes at the current homeEpoch.
+// every shard to its own nodes at the current homeEpoch. Epoch 1 is the
+// first home, never a promotion: a home at epoch 1 with nothing recorded (a
+// new one, or one upgraded from an operator without promotions) leaves a
+// failing foreign primary to Valkey's election as before.
 func (g *globalContext) promoting() bool {
-	return g.obj != nil && g.obj.Status.PromotedEpoch < g.epoch()
+	return g.obj != nil && g.epoch() > 1 && g.obj.Status.PromotedEpoch < g.epoch()
 }
 
 // effectiveHome is the member the satellites follow: the home the newest
@@ -365,8 +369,12 @@ type peerInfo struct {
 func (p *peerInfo) isPrimary() bool { return slices.Contains(p.flags, "master") }
 
 func (p *peerInfo) failing() bool {
-	return slices.Contains(p.flags, "fail") || slices.Contains(p.flags, "fail?")
+	return p.failed() || slices.Contains(p.flags, "fail?")
 }
+
+// failed reports a failure the cluster agreed on (fail), not one node's
+// suspicion (fail?, PFAIL), which a brief network delay can raise.
+func (p *peerInfo) failed() bool { return slices.Contains(p.flags, "fail") }
 
 // hostOf returns the hostname of a CLUSTER NODES address,
 // ip:port@cport[,hostname[,aux=value...]], or "".
@@ -413,6 +421,33 @@ func (g *globalContext) foreignPeers(valkey *hyperv1.Valkey, nodes []*valkeyNode
 		}
 	}
 	return peers, members
+}
+
+// coversAllSlotsWithForeign reports whether the local reachable nodes and
+// the other members' primaries own every slot between them, so that a local
+// node left out (an unreachable pod being removed) owns none.
+func coversAllSlotsWithForeign(nodes []*valkeyNode, foreign map[string]*peerInfo) bool {
+	owned := make([]slotRange, 0)
+	for _, n := range nodes {
+		owned = append(owned, n.slots...)
+	}
+	for _, p := range foreign {
+		if p.isPrimary() {
+			owned = append(owned, p.slots...)
+		}
+	}
+	return ownsAll(owned, []slotRange{{0, clusterSlots - 1}})
+}
+
+// ownsSlotsInView reports whether any node's CLUSTER NODES shows the node
+// id owning slots.
+func ownsSlotsInView(nodes []*valkeyNode, id string) bool {
+	for _, n := range nodes {
+		if p := n.peers[id]; p != nil && len(p.slots) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // checkGlobalVersions refuses nodes older than the global minimum. A node
@@ -480,22 +515,29 @@ type homePlan struct {
 	// failing are failing foreign primaries left to Valkey's election,
 	// outside a promotion.
 	failing []string
+	// suspected are foreign primaries only one node suspects (fail?) during
+	// a promotion: TAKEOVER waits until the cluster agrees they failed, or
+	// they recover and get a plain FAILOVER.
+	suspected []string
 	// unknown are healthy foreign primaries whose home epoch can't be read:
 	// the home doesn't take a shard from a member that may be newer.
 	unknown []string
 }
 
 func (p homePlan) empty() bool {
-	return len(p.back)+len(p.takeover)+len(p.missing)+len(p.failing)+len(p.unknown) == 0
+	return len(p.back)+len(p.takeover)+len(p.missing)+len(p.failing)+len(p.suspected)+len(p.unknown) == 0
 }
 
 // planHomeForeign decides, for each foreign primary that owns slots, how
 // the home gets its shard back. A healthy one goes to the most up-to-date
 // synced local replica, once its member's announced epoch is known. A
-// failing one can't agree to a FAILOVER: during a promotion its most
-// up-to-date local replica takes it over, even with its link down (the
-// primary is gone, so that replica is all there is); otherwise it is left to
-// Valkey's own election.
+// failing one can't agree to a FAILOVER: during a promotion, once the
+// cluster agrees it failed (fail, not just fail?), its most up-to-date local
+// replica takes it over, even with its link down (the primary is gone, so
+// that replica is all there is); otherwise it is left to Valkey's own
+// election. claims holds the foreign primaries whose epoch was read, an
+// empty claim for one that announces none (its operator predates epochs, so
+// it can't announce a newer home).
 func planHomeForeign(nodes []*valkeyNode, peers map[string]*peerInfo, claims map[string]homeClaim, promoting bool) homePlan {
 	var plan homePlan
 	ids := make([]string, 0, len(peers))
@@ -510,6 +552,10 @@ func planHomeForeign(nodes []*valkeyNode, peers map[string]*peerInfo, claims map
 		failing := p.failing()
 		if failing && !promoting {
 			plan.failing = append(plan.failing, p.host)
+			continue
+		}
+		if failing && !p.failed() {
+			plan.suspected = append(plan.suspected, p.host)
 			continue
 		}
 		if !failing {
@@ -572,6 +618,11 @@ func (r *ValkeyReconciler) reconcileHomeForeign(ctx context.Context, valkey *hyp
 	if promoting && len(plan.missing) > 0 {
 		msg := fmt.Sprintf("primaries %v have no reachable replica in member %s", plan.missing, g.member)
 		promotion(metav1.ConditionFalse, "ShardWithoutLocalReplica", msg)
+		return notReadyf("%s", msg)
+	}
+	if len(plan.suspected) > 0 {
+		msg := fmt.Sprintf("primaries %v of another member are suspected down (fail?): waiting until they fail or recover", plan.suspected)
+		promotion(metav1.ConditionFalse, "SuspectedFailure", msg)
 		return notReadyf("%s", msg)
 	}
 	acted := 0
@@ -658,9 +709,9 @@ func (r *ValkeyReconciler) reconcileSatellite(ctx context.Context, valkey *hyper
 			}
 			met++
 			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Meet", "%s",
-				fmt.Sprintf("Met seed %s of home member %s", seed, g.spec.Home))
+				fmt.Sprintf("Met seed %s of home member %s", seed, g.effectiveHome()))
 		}
-		return notReadyf("joining home member %s (%d seeds met, %d already known)", g.spec.Home, met, known)
+		return notReadyf("joining home member %s (%d seeds met, %d already known)", g.effectiveHome(), met, known)
 	}
 
 	plan, err := planSatellite(nodes, peers, int(shardCount(valkey)))
@@ -897,26 +948,43 @@ func (r *ValkeyReconciler) reconcileHomeEpoch(ctx context.Context, valkey *hyper
 
 	targets := g.claimTargets(valkey, foreign, members)
 	read := make([]string, len(targets))
+	readOK := make([]bool, len(targets))
 	var wg sync.WaitGroup
 	for i, t := range targets {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			read[i] = r.readHomeClaim(ctx, valkey, t.addr)
+			read[i], readOK[i] = r.readHomeClaim(ctx, valkey, t.addr)
 		}()
 	}
 	wg.Wait()
 
+	// A peer that answered with no claim is recorded with an empty one: its
+	// operator predates home epochs, so it can't announce a newer home, and
+	// the home may fail its shards back as it always did.
 	byID := map[string]homeClaim{}
 	claims := make([]homeClaim, 0, len(targets))
 	for i, t := range targets {
-		c, ok := parseHomeClaim(read[i])
-		if !ok {
+		if !readOK[i] {
 			continue
 		}
-		claims = append(claims, c)
+		c, ok := parseHomeClaim(read[i])
+		if ok {
+			claims = append(claims, c)
+		} else if read[i] != "" {
+			logger.Info("ignoring a home claim that does not parse", "addr", t.addr, "claim", read[i])
+			continue
+		}
 		if t.id != "" {
 			byID[t.id] = c
+		}
+	}
+	// A node whose hostname names no member is never asked (it is not sent
+	// the password) and is no member that could announce a home: its shards
+	// fail back as they did before home epochs.
+	for id, m := range members {
+		if m == "" {
+			byID[id] = homeClaim{}
 		}
 	}
 
@@ -945,21 +1013,34 @@ func (r *ValkeyReconciler) reconcileHomeEpoch(ctx context.Context, valkey *hyper
 	return byID
 }
 
-// readHomeClaim reads the claim one node announces, "" if it can't. A seed
-// is a host name, which the client resolves.
-func (r *ValkeyReconciler) readHomeClaim(ctx context.Context, valkey *hyperv1.Valkey, addr string) string {
+// readHomeClaim reads the claim one node announces ("" when it announces
+// none), and false if the node can't be read. A seed is a host name, which
+// the client resolves. homeClaimTimeout bounds the dial too: a member that
+// is gone is the case this is read for, and it must not stall the reconcile
+// that promotes the home.
+func (r *ValkeyReconciler) readHomeClaim(ctx context.Context, valkey *hyperv1.Valkey, addr string) (string, bool) {
+	logger := log.FromContext(ctx)
 	nctx, cancel := context.WithTimeout(ctx, homeClaimTimeout)
 	defer cancel()
-	vc, err := r.getClient(nctx, valkey, addr)
+	opt, err := r.clientOption(nctx, valkey)
 	if err != nil {
-		log.FromContext(ctx).V(1).Info("cannot read the home epoch of a node of another member", "addr", addr, "error", err.Error())
-		return ""
+		logger.V(1).Info("cannot read the home epoch of a node of another member", "addr", addr, "error", err.Error())
+		return "", false
+	}
+	opt.InitAddress = []string{addr}
+	opt.ForceSingleClient = true
+	opt.Dialer.Timeout = homeClaimTimeout
+	opt.ConnWriteTimeout = homeClaimTimeout
+	vc, err := valkeyClient.NewClient(opt)
+	if err != nil {
+		logger.V(1).Info("cannot read the home epoch of a node of another member", "addr", addr, "error", err.Error())
+		return "", false
 	}
 	defer vc.Close()
 	m, err := vc.Do(nctx, vc.B().ConfigGet().Parameter(humanNodenameConfig).Build()).AsStrMap()
 	if err != nil {
-		log.FromContext(ctx).V(1).Info("cannot read the home epoch of a node of another member", "addr", addr, "error", err.Error())
-		return ""
+		logger.V(1).Info("cannot read the home epoch of a node of another member", "addr", addr, "error", err.Error())
+		return "", false
 	}
-	return m[humanNodenameConfig]
+	return m[humanNodenameConfig], true
 }

@@ -317,7 +317,8 @@ spec:
                 description: |-
                   PromotedEpoch is the homeEpoch at which this member, as the home, last
                   found no node of another member owning slots. While it is below
-                  spec.homeEpoch a promotion is pending, and the home may take over the
+                  spec.homeEpoch, and that epoch is above 1 (epoch 1 is the first home,
+                  not a promotion), a promotion is pending, and the home may take over the
                   shards of another member's failing primaries (CLUSTER FAILOVER
                   TAKEOVER). Once it is recorded, it never takes over a shard again
                   until the home moves.

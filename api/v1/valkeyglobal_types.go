@@ -50,8 +50,9 @@ const (
 	GlobalConditionSplitHome = "SplitHome"
 	// GlobalConditionPromotion is true while the home moves the shards of
 	// another member to its own nodes. False reports why it can't proceed
-	// (ShardWithoutLocalReplica, UnknownEpoch), that it is done (Complete),
-	// or that this member is not the home (NotHome, SplitHome).
+	// (ShardWithoutLocalReplica, UnknownEpoch, SuspectedFailure), that it is
+	// done (Complete), or that this member is not the home (NotHome,
+	// SplitHome).
 	GlobalConditionPromotion = "Promotion"
 	// GlobalConditionUnsupportedVersion is true while a node runs a Valkey
 	// older than GlobalMinMajorVersion. The home holds resharding until it
@@ -195,7 +196,8 @@ type ValkeyGlobalStatus struct {
 
 	// PromotedEpoch is the homeEpoch at which this member, as the home, last
 	// found no node of another member owning slots. While it is below
-	// spec.homeEpoch a promotion is pending, and the home may take over the
+	// spec.homeEpoch, and that epoch is above 1 (epoch 1 is the first home,
+	// not a promotion), a promotion is pending, and the home may take over the
 	// shards of another member's failing primaries (CLUSTER FAILOVER
 	// TAKEOVER). Once it is recorded, it never takes over a shard again
 	// until the home moves.

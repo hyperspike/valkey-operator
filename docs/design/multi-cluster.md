@@ -355,15 +355,24 @@ fenced, it doesn't promote replicas for its own vanished primaries either.
 
 #### Promotion
 
-A promotion is pending while `status.promotedEpoch < spec.homeEpoch`. The
-home (`planHomeForeign`, `reconcileHomeForeign`):
+A promotion is pending while `status.promotedEpoch < spec.homeEpoch` and
+`spec.homeEpoch` is above 1. Epoch 1 is the first home, never a promotion, so
+a new home, or one upgraded from an operator without promotions, never sends
+TAKEOVER. The home (`planHomeForeign`, `reconcileHomeForeign`):
 
-1. holds while a healthy foreign primary that owns slots has no readable
-   claim (`Promotion=False`, reason `UnknownEpoch`). That member may hold a
-   newer copy of the spec;
+1. holds while a healthy foreign primary that owns slots can't be read
+   (unreachable, or `CONFIG GET` fails) (`Promotion=False`, reason
+   `UnknownEpoch`). That member may hold a newer copy of the spec. A node that
+   answers with no claim (its operator predates home epochs) can't announce a
+   newer home, and a node whose hostname names no member is no member at all:
+   their shards fail back as before;
 2. checks that every foreign-owned shard has a local candidate. For a healthy
-   primary, that is a synced replica. For a failing one, that is any replica,
-   link down or not, since the primary is gone. If any shard has no candidate:
+   primary, that is a synced replica. For a failed one (`fail`, which the
+   cluster agreed on), that is any replica, link down or not, since the
+   primary is gone. A primary only suspected down (`fail?`) holds the
+   promotion (`SuspectedFailure`) until it fails or recovers: a brief
+   cross-region delay must not turn a lossless FAILOVER into a TAKEOVER. If
+   any shard has no candidate:
    `Promotion=False`, reason `ShardWithoutLocalReplica`, and **nothing** is
    sent. Taking over half the shards would split the keyspace between two
    regions;
@@ -387,6 +396,13 @@ new home's claim and fences itself (`SplitHome=True`, `StaleSpec`). Even
 before it can read it, it holds (`UnknownEpoch`) rather than fail back from
 primaries whose epoch it doesn't know. Once its copy is updated, `SplitHome`
 clears and it runs as a satellite.
+
+A fenced member promotes nothing itself, but it doesn't forget a vanished
+primary that still owns slots either (a pod restarted without its data):
+that shard is left to Valkey's election or the new home's promotion, rather
+than left unowned with its data on an orphaned replica. Likewise, scaling
+down past an unreachable pod checks that the local nodes and the other
+members' primaries still own every slot between them.
 
 ### Rollouts and surge
 
