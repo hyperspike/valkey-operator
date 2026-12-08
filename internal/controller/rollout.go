@@ -359,7 +359,7 @@ func (r *ValkeyReconciler) replicationBlocked(ctx context.Context, valkey *hyper
 		switch f["role"] {
 		case "master":
 			primaries++
-		case "slave":
+		case infoRoleReplica:
 			if f["master_link_status"] != "up" {
 				return pod + " has no link to its primary", nil
 			}

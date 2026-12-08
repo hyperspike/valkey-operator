@@ -322,6 +322,11 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err = r.checkState(ctx, valkey); err != nil {
 		return r.requeueIfNotReady(ctx, valkey, err)
 	}
+	if setNodeStatus(valkey, r.observeNodes(ctx, valkey)) {
+		if err = r.Client.Status().Update(ctx, valkey); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	if !valkey.Status.Ready {
 		return ctrl.Result{RequeueAfter: time.Second * 5}, nil
 	}
@@ -349,7 +354,9 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 
-	return ctrl.Result{}, nil
+	// A failover where every pod stays ready raises no event, so a healthy
+	// cluster is checked again periodically to keep status.nodes current.
+	return ctrl.Result{RequeueAfter: nodeStatusRefresh}, nil
 }
 
 // requeueIfNotReady turns transient cluster states into a quiet requeue (and
@@ -361,7 +368,10 @@ func (r *ValkeyReconciler) requeueIfNotReady(ctx context.Context, valkey *hyperv
 	}
 	logger := log.FromContext(ctx)
 	logger.Info("cluster not ready, requeueing", "reason", err.Error())
-	if valkey.Status.Ready {
+	// A cluster that isn't ready is when status.nodes is most useful, so it
+	// is refreshed here as well as on the healthy path.
+	nodesChanged := setNodeStatus(valkey, r.observeNodes(ctx, valkey))
+	if valkey.Status.Ready || nodesChanged {
 		valkey.Status.Ready = false
 		if uerr := r.Client.Status().Update(ctx, valkey); uerr != nil {
 			logger.Error(uerr, "Valkey status update failed.")

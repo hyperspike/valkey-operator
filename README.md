@@ -313,6 +313,22 @@ kind names a ClusterIssuer but no Issuer exists in the namespace.
 exporter's requests and limits with `spec.exporterResources`, which takes the
 same form as `spec.resources`.
 
+### Node status
+
+`status.nodes` lists what each Valkey server last reported about itself: its
+cluster node ID, whether it is a primary or a replica, the slots a primary
+owns, a replica's primary and whether it is synced, and the Kubernetes node and
+zone it runs on.
+
+```shell
+kubectl get valkey my-valkey -o jsonpath='{range .status.nodes[*]}{.name}{"\t"}{.role}{"\t"}{.slots}{.primary}{"\n"}{end}'
+```
+
+It is refreshed on each health check, including while the cluster isn't
+ready. A node the operator can't query is listed with `reachable: false`. It
+leaves out values that change on every read, such as replication offsets, so
+the status is only rewritten when the cluster's layout changes.
+
 ## Project Distribution
 
 ### CRDs
