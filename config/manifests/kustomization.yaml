@@ -1,0 +1,44 @@
+# The manifests that make up an OLM bundle: `make bundle` builds this and
+# pipes it through `operator-sdk generate bundle`.
+resources:
+- bases/valkey-operator.clusterserviceversion.yaml
+- ../default
+- ../samples
+
+patches:
+# OLM installs and upgrades the CRDs from the bundle, so the operator must
+# not apply them itself.
+- target:
+    group: apps
+    version: v1
+    kind: Deployment
+    name: controller-manager
+  patch: |-
+    - op: add
+      path: /spec/template/spec/containers/0/args/-
+      value: --install-crds=false
+# ...and so needs none of the CRD permissions it uses to do that. The tests
+# make the build fail, rather than drop the wrong rule, if controller-gen
+# reorders config/rbac/role.yaml.
+- target:
+    group: rbac.authorization.k8s.io
+    version: v1
+    kind: ClusterRole
+    name: .*manager-role
+  patch: |-
+    - op: test
+      path: /rules/5/apiGroups/0
+      value: apiextensions.k8s.io
+    - op: test
+      path: /rules/5/verbs
+      value: [create]
+    - op: remove
+      path: /rules/5
+    - op: test
+      path: /rules/5/apiGroups/0
+      value: apiextensions.k8s.io
+    - op: test
+      path: /rules/5/resourceNames
+      value: [valkeys.hyperspike.io, valkeystreamgroups.hyperspike.io]
+    - op: remove
+      path: /rules/5

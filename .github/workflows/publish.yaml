@@ -107,3 +107,37 @@ jobs:
         git add index.yaml .nojekyll
         git commit -m "helm: add valkey-operator ${{ github.ref_name }}"
         git push origin HEAD:gh-pages
+  publish-bundle:
+    runs-on: ubuntu-26.04
+    needs: publish
+    name: Publish OLM Bundle
+    permissions:
+      contents: write
+      packages: write
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+    - name: Install Go
+      uses: actions/setup-go@v7
+      with:
+        go-version-file: go.mod
+        check-latest: true
+    - name: Generate and validate the bundle
+      run: make bundle V=1 VERSION=${{ github.ref_name }}
+    - name: Log in to the Container registry
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    - name: Build and push the bundle image
+      run: make bundle-build bundle-push V=1 VERSION=${{ github.ref_name }}
+    # The tarball holds manifests/ and metadata/ at its top level: unpack it
+    # into operators/valkey-operator/<version>/ in
+    # k8s-operatorhub/community-operators.
+    - name: Attach the bundle to the release
+      run: |
+        tar -C bundle -czf valkey-operator-${{ github.ref_name }}-bundle.tgz manifests metadata
+        gh release upload ${{ github.ref_name }} valkey-operator-${{ github.ref_name }}-bundle.tgz --clobber -R "$GITHUB_REPOSITORY"
+      env:
+        GH_TOKEN: ${{ github.token }}
