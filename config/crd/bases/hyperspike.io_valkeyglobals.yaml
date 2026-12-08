@@ -1,0 +1,318 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: valkeyglobals.hyperspike.io
+spec:
+  group: hyperspike.io
+  names:
+    kind: ValkeyGlobal
+    listKind: ValkeyGlobalList
+    plural: valkeyglobals
+    shortNames:
+    - vkg
+    singular: valkeyglobal
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.home
+      name: Home
+      type: string
+    - jsonPath: .spec.homeEpoch
+      name: Epoch
+      type: integer
+    - jsonPath: .status.member
+      name: Member
+      type: string
+    - jsonPath: .spec.shards
+      name: Shards
+      type: integer
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1
+    schema:
+      openAPIV3Schema:
+        description: ValkeyGlobal is one Valkey Cluster spanning several Kubernetes
+          clusters.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              ValkeyGlobalSpec is the contract every member of a global Valkey shares.
+              The same spec is applied in every member cluster (GitOps keeps the copies
+              in sync); a Valkey with spec.global set joins the ValkeyGlobal of the same
+              name and namespace as the member spec.global.member names. Every node must
+              run Valkey 9 or later (GlobalMinMajorVersion).
+            properties:
+              anonymousAuth:
+                default: false
+                description: AnonymousAuth runs every member without a password.
+                type: boolean
+              clusterSetDomain:
+                default: clusterset.local
+                description: |-
+                  ClusterSetDomain is the DNS domain that resolves the members' pods
+                  across clusters (MCS clusterset DNS).
+                type: string
+              home:
+                description: |-
+                  Home is the member that holds every primary and alone plans the slot
+                  space (creating shards, resharding, scaling). The others only add
+                  replicas. Losing the home stops automatic failover, by design: moving
+                  the home to a surviving member (with a higher homeEpoch) promotes its
+                  replicas.
+                minLength: 1
+                type: string
+              homeEpoch:
+                default: 1
+                description: |-
+                  HomeEpoch numbers the home assignments. It must increase whenever home
+                  changes, so that a member coming back with an old copy of the spec
+                  knows it was superseded instead of taking its primaries back.
+                format: int64
+                minimum: 1
+                type: integer
+              members:
+                description: Members are the Kubernetes clusters the Valkey spans.
+                items:
+                  description: GlobalMember is one Kubernetes cluster taking part
+                    in a global Valkey.
+                  properties:
+                    name:
+                      description: |-
+                        Name identifies the member. It is part of every node's announced
+                        hostname, so it is a DNS label and can't be renamed.
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    seeds:
+                      description: |-
+                        Seeds are host:port addresses of this member's nodes that the other
+                        members meet first. Any reachable node will do. They default to the
+                        member's first pod under the clusterset domain,
+                        <name>-0.<member>.<name>-headless.<namespace>.svc.<clusterSetDomain>:6379.
+                      items:
+                        minLength: 1
+                        type: string
+                      maxItems: 16
+                      type: array
+                  required:
+                  - name
+                  type: object
+                maxItems: 9
+                minItems: 2
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              network:
+                default: ClusterMesh
+                description: Network is how nodes in different clusters reach each
+                  other.
+                enum:
+                - ClusterMesh
+                type: string
+              servicePassword:
+                description: |-
+                  ServicePassword points at the password Secret, which must hold the same
+                  password in every member cluster. It replaces the members'
+                  spec.servicePassword.
+                properties:
+                  key:
+                    description: The key of the secret to select from.  Must be a
+                      valid secret key.
+                    type: string
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                  optional:
+                    description: Specify whether the Secret or its key must be defined
+                    type: boolean
+                required:
+                - key
+                type: object
+                x-kubernetes-map-type: atomic
+              shards:
+                default: 3
+                description: |-
+                  Shards is the number of primaries. Every member's Valkey must have the
+                  same spec.nodes; only the home acts on a change.
+                format: int32
+                minimum: 1
+                type: integer
+              tls:
+                default: false
+                description: |-
+                  TLS must match every member's spec.tls. With TLS the members' issuers
+                  must chain to the same CA.
+                type: boolean
+            required:
+            - home
+            - members
+            type: object
+            x-kubernetes-validations:
+            - message: home must be one of the members
+              rule: self.members.exists(m, m.name == self.home)
+            - message: 'set servicePassword, or anonymousAuth: true; a generated password
+                would differ per member'
+              rule: has(self.servicePassword) != (has(self.anonymousAuth) && self.anonymousAuth)
+            - message: homeEpoch must not decrease
+              rule: '!has(oldSelf.homeEpoch) || self.homeEpoch >= oldSelf.homeEpoch'
+            - message: moving the home requires a higher homeEpoch
+              rule: '!has(oldSelf.home) || self.home == oldSelf.home || self.homeEpoch
+                > oldSelf.homeEpoch'
+            - message: network cannot be changed
+              rule: '!has(oldSelf.network) || self.network == oldSelf.network'
+            - message: 'clusterSetDomain cannot be changed: it is part of every node''s
+                hostname'
+              rule: '!has(oldSelf.clusterSetDomain) || self.clusterSetDomain == oldSelf.clusterSetDomain'
+          status:
+            description: |-
+              ValkeyGlobalStatus is this cluster's view of the global Valkey. Each member
+              cluster writes its own copy.
+            properties:
+              conditions:
+                description: 'Conditions: Ready, MemberMismatch, SplitHome, Promotion.'
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              homeEpoch:
+                description: |-
+                  HomeEpoch is the highest home epoch any node of the cluster announces.
+                  When it is greater than spec.homeEpoch, this copy of the spec is stale.
+                format: int64
+                type: integer
+              member:
+                description: |-
+                  Member is the local member: the spec.global.member of this cluster's
+                  Valkey of the same name, if there is one.
+                type: string
+              members:
+                description: Members are the members as the cluster sees them.
+                items:
+                  description: |-
+                    GlobalMemberStatus is what this cluster's operator observes of one member,
+                    from the Valkey cluster itself.
+                  properties:
+                    name:
+                      description: Name of the member.
+                      type: string
+                    nodes:
+                      description: Nodes is how many of the member's nodes the cluster
+                        knows.
+                      format: int32
+                      type: integer
+                    primaries:
+                      description: Primaries is how many of them are primaries owning
+                        slots.
+                      format: int32
+                      type: integer
+                    reachable:
+                      description: |-
+                        Reachable is false when the member's nodes are flagged fail or
+                        pfail, or none are known.
+                      type: boolean
+                  required:
+                  - name
+                  - nodes
+                  - primaries
+                  - reachable
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              observedGeneration:
+                description: ObservedGeneration is the generation the status describes.
+                format: int64
+                type: integer
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

@@ -1,0 +1,225 @@
+/*
+Copyright 2024.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package v1
+
+import (
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// GlobalNetwork says how the nodes of different Kubernetes clusters reach
+// each other.
+// +kubebuilder:validation:Enum=ClusterMesh
+type GlobalNetwork string
+
+const (
+	// GlobalNetworkClusterMesh relies on pod IPs being routable between the
+	// clusters, as with Cilium ClusterMesh, and on clusterset DNS names
+	// (<pod>.<member>.<name>-headless.<namespace>.svc.<clusterSetDomain>) for
+	// the seeds and the TLS hostnames.
+	GlobalNetworkClusterMesh GlobalNetwork = "ClusterMesh"
+)
+
+// Condition types of a ValkeyGlobal.
+const (
+	// GlobalConditionReady is true when every member is reachable and the
+	// cluster is ok with the expected number of nodes.
+	GlobalConditionReady = "Ready"
+	// GlobalConditionMemberMismatch is true when this cluster's Valkey
+	// disagrees with the ValkeyGlobal (nodes, tls or auth).
+	GlobalConditionMemberMismatch = "MemberMismatch"
+	// GlobalConditionSplitHome is true when another member claims the home
+	// with a higher epoch than this copy of the spec: this member acts as a
+	// satellite until the spec catches up.
+	GlobalConditionSplitHome = "SplitHome"
+	// GlobalConditionPromotion reports a promotion in progress or why one
+	// can't proceed.
+	GlobalConditionPromotion = "Promotion"
+	// GlobalConditionUnsupportedVersion is true while a node runs a Valkey
+	// older than GlobalMinMajorVersion. The home holds resharding until it
+	// clears.
+	GlobalConditionUnsupportedVersion = "UnsupportedVersion"
+)
+
+// GlobalMinMajorVersion is the oldest Valkey major version a global cluster
+// runs. Valkey 9 moves slots with CLUSTER MIGRATESLOTS, which streams a slot
+// range and flips its ownership atomically: over a WAN, the key-by-key
+// MIGRATE of older versions is slow, and a failed batch leaves a slot split
+// between two regions.
+const GlobalMinMajorVersion = 9
+
+// GlobalMember is one Kubernetes cluster taking part in a global Valkey.
+type GlobalMember struct {
+	// Name identifies the member. It is part of every node's announced
+	// hostname, so it is a DNS label and can't be renamed.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Name string `json:"name"`
+
+	// Seeds are host:port addresses of this member's nodes that the other
+	// members meet first. Any reachable node will do. They default to the
+	// member's first pod under the clusterset domain,
+	// <name>-0.<member>.<name>-headless.<namespace>.svc.<clusterSetDomain>:6379.
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:MinLength=1
+	// +optional
+	Seeds []string `json:"seeds,omitempty"`
+}
+
+// ValkeyGlobalSpec is the contract every member of a global Valkey shares.
+// The same spec is applied in every member cluster (GitOps keeps the copies
+// in sync); a Valkey with spec.global set joins the ValkeyGlobal of the same
+// name and namespace as the member spec.global.member names. Every node must
+// run Valkey 9 or later (GlobalMinMajorVersion).
+// +kubebuilder:validation:XValidation:rule="self.members.exists(m, m.name == self.home)",message="home must be one of the members"
+// +kubebuilder:validation:XValidation:rule="has(self.servicePassword) != (has(self.anonymousAuth) && self.anonymousAuth)",message="set servicePassword, or anonymousAuth: true; a generated password would differ per member"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.homeEpoch) || self.homeEpoch >= oldSelf.homeEpoch",message="homeEpoch must not decrease"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.home) || self.home == oldSelf.home || self.homeEpoch > oldSelf.homeEpoch",message="moving the home requires a higher homeEpoch"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.network) || self.network == oldSelf.network",message="network cannot be changed"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.clusterSetDomain) || self.clusterSetDomain == oldSelf.clusterSetDomain",message="clusterSetDomain cannot be changed: it is part of every node's hostname"
+type ValkeyGlobalSpec struct {
+	// Members are the Kubernetes clusters the Valkey spans.
+	// +kubebuilder:validation:MinItems=2
+	// +kubebuilder:validation:MaxItems=9
+	// +listType=map
+	// +listMapKey=name
+	Members []GlobalMember `json:"members"`
+
+	// Home is the member that holds every primary and alone plans the slot
+	// space (creating shards, resharding, scaling). The others only add
+	// replicas. Losing the home stops automatic failover, by design: moving
+	// the home to a surviving member (with a higher homeEpoch) promotes its
+	// replicas.
+	// +kubebuilder:validation:MinLength=1
+	Home string `json:"home"`
+
+	// HomeEpoch numbers the home assignments. It must increase whenever home
+	// changes, so that a member coming back with an old copy of the spec
+	// knows it was superseded instead of taking its primaries back.
+	// +kubebuilder:default:=1
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	HomeEpoch int64 `json:"homeEpoch,omitempty"`
+
+	// Shards is the number of primaries. Every member's Valkey must have the
+	// same spec.nodes; only the home acts on a change.
+	// +kubebuilder:default:=3
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	Shards int32 `json:"shards,omitempty"`
+
+	// Network is how nodes in different clusters reach each other.
+	// +kubebuilder:default:=ClusterMesh
+	// +optional
+	Network GlobalNetwork `json:"network,omitempty"`
+
+	// ClusterSetDomain is the DNS domain that resolves the members' pods
+	// across clusters (MCS clusterset DNS).
+	// +kubebuilder:default:="clusterset.local"
+	// +optional
+	ClusterSetDomain string `json:"clusterSetDomain,omitempty"`
+
+	// TLS must match every member's spec.tls. With TLS the members' issuers
+	// must chain to the same CA.
+	// +kubebuilder:default:=false
+	// +optional
+	TLS bool `json:"tls,omitempty"`
+
+	// ServicePassword points at the password Secret, which must hold the same
+	// password in every member cluster. It replaces the members'
+	// spec.servicePassword.
+	// +optional
+	ServicePassword *corev1.SecretKeySelector `json:"servicePassword,omitempty"`
+
+	// AnonymousAuth runs every member without a password.
+	// +kubebuilder:default:=false
+	// +optional
+	AnonymousAuth bool `json:"anonymousAuth,omitempty"`
+}
+
+// GlobalMemberStatus is what this cluster's operator observes of one member,
+// from the Valkey cluster itself.
+type GlobalMemberStatus struct {
+	// Name of the member.
+	Name string `json:"name"`
+	// Nodes is how many of the member's nodes the cluster knows.
+	Nodes int32 `json:"nodes"`
+	// Primaries is how many of them are primaries owning slots.
+	Primaries int32 `json:"primaries"`
+	// Reachable is false when the member's nodes are flagged fail or
+	// pfail, or none are known.
+	Reachable bool `json:"reachable"`
+}
+
+// ValkeyGlobalStatus is this cluster's view of the global Valkey. Each member
+// cluster writes its own copy.
+type ValkeyGlobalStatus struct {
+	// ObservedGeneration is the generation the status describes.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// Member is the local member: the spec.global.member of this cluster's
+	// Valkey of the same name, if there is one.
+	// +optional
+	Member string `json:"member,omitempty"`
+
+	// HomeEpoch is the highest home epoch any node of the cluster announces.
+	// When it is greater than spec.homeEpoch, this copy of the spec is stale.
+	// +optional
+	HomeEpoch int64 `json:"homeEpoch,omitempty"`
+
+	// Members are the members as the cluster sees them.
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	Members []GlobalMemberStatus `json:"members,omitempty"`
+
+	// Conditions: Ready, MemberMismatch, SplitHome, Promotion.
+	// +listType=map
+	// +listMapKey=type
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:shortName=vkg
+
+// ValkeyGlobal is one Valkey Cluster spanning several Kubernetes clusters.
+// +kubebuilder:printcolumn:name="Home",type="string",JSONPath=".spec.home"
+// +kubebuilder:printcolumn:name="Epoch",type="integer",JSONPath=".spec.homeEpoch"
+// +kubebuilder:printcolumn:name="Member",type="string",JSONPath=".status.member"
+// +kubebuilder:printcolumn:name="Shards",type="integer",JSONPath=".spec.shards"
+// +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+// +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
+type ValkeyGlobal struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	Spec   ValkeyGlobalSpec   `json:"spec,omitempty"`
+	Status ValkeyGlobalStatus `json:"status,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+
+// ValkeyGlobalList contains a list of ValkeyGlobal
+type ValkeyGlobalList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []ValkeyGlobal `json:"items"`
+}
