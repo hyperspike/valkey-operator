@@ -515,27 +515,22 @@ type homePlan struct {
 	// failing are failing foreign primaries left to Valkey's election,
 	// outside a promotion.
 	failing []string
-	// suspected are foreign primaries only one node suspects (fail?) during
-	// a promotion: TAKEOVER waits until the cluster agrees they failed, or
-	// they recover and get a plain FAILOVER.
-	suspected []string
 	// unknown are healthy foreign primaries whose home epoch can't be read:
 	// the home doesn't take a shard from a member that may be newer.
 	unknown []string
 }
 
 func (p homePlan) empty() bool {
-	return len(p.back)+len(p.takeover)+len(p.missing)+len(p.failing)+len(p.suspected)+len(p.unknown) == 0
+	return len(p.back)+len(p.takeover)+len(p.missing)+len(p.failing)+len(p.unknown) == 0
 }
 
 // planHomeForeign decides, for each foreign primary that owns slots, how
 // the home gets its shard back. A healthy one goes to the most up-to-date
 // synced local replica, once its member's announced epoch is known. A
-// failing one can't agree to a FAILOVER: during a promotion, once the
-// cluster agrees it failed (fail, not just fail?), its most up-to-date local
-// replica takes it over, even with its link down (the primary is gone, so
-// that replica is all there is); otherwise it is left to Valkey's own
-// election. claims holds the foreign primaries whose epoch was read, an
+// failing one can't agree to a FAILOVER: during a promotion its most
+// up-to-date local replica takes it over, even with its link down (the
+// primary is gone, so that replica is all there is); otherwise it is left to
+// Valkey's own election. claims holds the foreign primaries whose epoch was read, an
 // empty claim for one that announces none (its operator predates epochs, so
 // it can't announce a newer home).
 func planHomeForeign(nodes []*valkeyNode, peers map[string]*peerInfo, claims map[string]homeClaim, promoting bool) homePlan {
@@ -550,12 +545,19 @@ func planHomeForeign(nodes []*valkeyNode, peers map[string]*peerInfo, claims map
 	for _, id := range ids {
 		p := peers[id]
 		failing := p.failing()
+		// A primary only suspected down (fail?) whose claim the operator
+		// read is reachable: a brief delay between regions, so a plain
+		// FAILOVER keeps its writes. One the operator can't read either is
+		// treated as gone. It can't wait for fail: with every primary in the
+		// home, a dead home never gets past fail?, since FAIL needs a
+		// majority of primaries to agree.
+		if promoting && failing && !p.failed() {
+			if _, ok := claims[id]; ok {
+				failing = false
+			}
+		}
 		if failing && !promoting {
 			plan.failing = append(plan.failing, p.host)
-			continue
-		}
-		if failing && !p.failed() {
-			plan.suspected = append(plan.suspected, p.host)
 			continue
 		}
 		if !failing {
@@ -618,11 +620,6 @@ func (r *ValkeyReconciler) reconcileHomeForeign(ctx context.Context, valkey *hyp
 	if promoting && len(plan.missing) > 0 {
 		msg := fmt.Sprintf("primaries %v have no reachable replica in member %s", plan.missing, g.member)
 		promotion(metav1.ConditionFalse, "ShardWithoutLocalReplica", msg)
-		return notReadyf("%s", msg)
-	}
-	if len(plan.suspected) > 0 {
-		msg := fmt.Sprintf("primaries %v of another member are suspected down (fail?): waiting until they fail or recover", plan.suspected)
-		promotion(metav1.ConditionFalse, "SuspectedFailure", msg)
 		return notReadyf("%s", msg)
 	}
 	acted := 0
@@ -899,11 +896,13 @@ type claimTarget struct {
 	addr string // host:port to dial
 }
 
-// claimTargets lists the nodes to read claims from. A failing peer is
-// skipped, and so is one whose hostname names no member: it is not sent the
-// password. A member with no healthy known node is read through its seeds,
-// so that a home that lost its nodes.conf still finds out it was replaced
-// before it creates slots of its own.
+// claimTargets lists the nodes to read claims from. A peer the cluster
+// agrees failed (fail) is skipped, and so is one whose hostname names no
+// member: it is not sent the password. A peer only suspected down (fail?) is
+// read: whether the operator reaches it decides, during a promotion, between
+// a plain FAILOVER and TAKEOVER. A member with no healthy known node is read
+// through its seeds too, so that a home that lost its nodes.conf still finds
+// out it was replaced before it creates slots of its own.
 func (g *globalContext) claimTargets(valkey *hyperv1.Valkey, foreign map[string]*peerInfo, members map[string]string) []claimTarget {
 	var out []claimTarget
 	seen := map[string]bool{}
@@ -914,10 +913,12 @@ func (g *globalContext) claimTargets(valkey *hyperv1.Valkey, foreign map[string]
 	sort.Strings(ids)
 	for _, id := range ids {
 		p := foreign[id]
-		if p.ip == "" || p.failing() || members[id] == "" {
+		if p.ip == "" || p.failed() || members[id] == "" {
 			continue
 		}
-		seen[members[id]] = true
+		if !p.failing() {
+			seen[members[id]] = true
+		}
 		out = append(out, claimTarget{id: id, addr: net.JoinHostPort(p.ip, strconv.Itoa(ValkeyPort))})
 	}
 	for _, m := range g.spec.Members {

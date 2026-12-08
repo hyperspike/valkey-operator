@@ -258,18 +258,26 @@ func TestPlanHomeForeign(t *testing.T) {
 		t.Errorf("failing = %v, want w0", plan.failing)
 	}
 
-	// During a promotion a primary only suspected down (fail?) is not taken
-	// over: a brief delay must not cost the writes a FAILOVER would keep.
+	// During a promotion a primary only suspected down (fail?) that the
+	// operator still reads is a brief delay: a plain FAILOVER keeps its
+	// writes.
 	plan = planHomeForeign(nodes, peers, claims, true)
-	if len(plan.takeover)+len(plan.back) != 0 || len(plan.suspected) != 1 || plan.suspected[0] != peers["w0"].host {
-		t.Errorf("suspected: plan = %+v, want w0 held", plan)
+	if len(plan.takeover) != 0 || len(plan.back) != 1 || plan.back[0].name != "cache-3" {
+		t.Errorf("reachable fail?: plan = %+v, want a plain FAILOVER to cache-3", plan)
 	}
 
-	// Once the cluster agrees it failed, the most up-to-date local replica
-	// takes it over, link down or not, and no epoch is needed from a member
-	// that is gone.
-	peers["w0"].flags = []string{"master", "fail"}
+	// One the operator can't read either is gone: the most up-to-date local
+	// replica takes it over, link down or not, and no epoch is needed from a
+	// member that is gone. With every primary in the home, a dead home never
+	// gets past fail?.
 	nodes[0].synced, nodes[1].synced = false, false
+	plan = planHomeForeign(nodes, peers, map[string]homeClaim{}, true)
+	if len(plan.takeover) != 1 || plan.takeover[0].name != "cache-3" {
+		t.Errorf("unreachable fail?: takeover = %v, want cache-3", plan.takeover)
+	}
+
+	// The same once the cluster agrees it failed.
+	peers["w0"].flags = []string{"master", "fail"}
 	plan = planHomeForeign(nodes, peers, map[string]homeClaim{}, true)
 	if len(plan.takeover) != 1 || plan.takeover[0].name != "cache-3" {
 		t.Errorf("takeover = %v, want cache-3", plan.takeover)
@@ -440,6 +448,7 @@ func TestClaimTargets(t *testing.T) {
 	got := gc.claimTargets(vk, foreign, members)
 	want := []claimTarget{
 		{id: "w0", addr: "10.2.0.1:6379"},
+		{id: "w1", addr: "10.2.0.2:6379"},
 		{addr: "10.3.0.1:6379"},
 		{addr: "cache-0.south.cache-headless.cache.svc.clusterset.local:6379"},
 	}

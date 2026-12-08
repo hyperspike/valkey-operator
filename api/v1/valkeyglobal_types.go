@@ -50,9 +50,8 @@ const (
 	GlobalConditionSplitHome = "SplitHome"
 	// GlobalConditionPromotion is true while the home moves the shards of
 	// another member to its own nodes. False reports why it can't proceed
-	// (ShardWithoutLocalReplica, UnknownEpoch, SuspectedFailure), that it is
-	// done (Complete), or that this member is not the home (NotHome,
-	// SplitHome).
+	// (ShardWithoutLocalReplica, UnknownEpoch), that it is done (Complete),
+	// or that this member is not the home (NotHome, SplitHome).
 	GlobalConditionPromotion = "Promotion"
 	// GlobalConditionUnsupportedVersion is true while a node runs a Valkey
 	// older than GlobalMinMajorVersion. The home holds resharding until it

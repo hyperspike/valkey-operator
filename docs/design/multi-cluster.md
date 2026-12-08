@@ -367,12 +367,13 @@ TAKEOVER. The home (`planHomeForeign`, `reconcileHomeForeign`):
    newer home, and a node whose hostname names no member is no member at all:
    their shards fail back as before;
 2. checks that every foreign-owned shard has a local candidate. For a healthy
-   primary, that is a synced replica. For a failed one (`fail`, which the
-   cluster agreed on), that is any replica, link down or not, since the
-   primary is gone. A primary only suspected down (`fail?`) holds the
-   promotion (`SuspectedFailure`) until it fails or recovers: a brief
-   cross-region delay must not turn a lossless FAILOVER into a TAKEOVER. If
-   any shard has no candidate:
+   primary, that is a synced replica. For a failing one, that is any replica,
+   link down or not, since the primary is gone. A dead home never gets past
+   `fail?` in the satellites' view: `FAIL` needs a majority of primaries to
+   agree, and they are all in the home. So a primary only suspected down
+   (`fail?`) counts as failing unless the operator can still read it over the
+   mesh, in which case it is a brief cross-region delay and gets a plain,
+   lossless FAILOVER. If any shard has no candidate:
    `Promotion=False`, reason `ShardWithoutLocalReplica`, and **nothing** is
    sent. Taking over half the shards would split the keyspace between two
    regions;
