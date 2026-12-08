@@ -32,4 +32,4 @@ RUN apk add --no-cache \
 
 COPY --from=builder /home/valkey/build/ /usr/
 
-USER valkey
+USER 1009:1009
