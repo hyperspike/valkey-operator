@@ -99,4 +99,38 @@ var _ = Describe("ValkeyGlobal CRD", func() {
 			g.Spec.Members = append(g.Spec.Members, hyperv1.GlobalMember{Name: "south"})
 		})).To(Succeed())
 	})
+
+	It("fixes a Valkey's membership at creation", func() {
+		vk := &hyperv1.Valkey{
+			ObjectMeta: metav1.ObjectMeta{Name: "member", Namespace: "default"},
+			Spec:       hyperv1.ValkeySpec{Global: &hyperv1.GlobalMembership{Member: "east"}},
+		}
+		Expect(k8sClient.Create(ctx, vk)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, vk) })
+
+		for name, mutate := range map[string]func(*hyperv1.Valkey){
+			"rename": func(v *hyperv1.Valkey) { v.Spec.Global.Member = "west" },
+			"remove": func(v *hyperv1.Valkey) { v.Spec.Global = nil },
+		} {
+			got := &hyperv1.Valkey{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(vk), got)).To(Succeed())
+			mutate(got)
+			Expect(k8sClient.Update(ctx, got)).NotTo(Succeed(), name)
+		}
+
+		plain := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "plain", Namespace: "default"}}
+		Expect(k8sClient.Create(ctx, plain)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, plain) })
+		got := &hyperv1.Valkey{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(plain), got)).To(Succeed())
+		got.Spec.Global = &hyperv1.GlobalMembership{Member: "east"}
+		Expect(k8sClient.Update(ctx, got)).NotTo(Succeed(), "add")
+
+		bad := &hyperv1.Valkey{
+			ObjectMeta: metav1.ObjectMeta{Name: "standalone-global", Namespace: "default"},
+			Spec: hyperv1.ValkeySpec{Standalone: true,
+				Global: &hyperv1.GlobalMembership{Member: "east"}},
+		}
+		Expect(k8sClient.Create(ctx, bad)).NotTo(Succeed(), "standalone")
+	})
 })

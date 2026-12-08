@@ -33,6 +33,8 @@ import (
 // +kubebuilder:validation:XValidation:rule="!has(self.standalone) || !self.standalone || !has(self.replicas) || self.replicas == 0",message="replicas must be 0 when standalone is true"
 // +kubebuilder:validation:XValidation:rule="(has(self.standalone) && self.standalone) == (has(oldSelf.standalone) && oldSelf.standalone)",message="standalone cannot be changed after creation"
 // +kubebuilder:validation:XValidation:rule="!has(self.issuerRef) || !has(self.certIssuer)",message="issuerRef replaces certIssuer: set only one of them"
+// +kubebuilder:validation:XValidation:rule="has(self.global) == has(oldSelf.global)",message="global cannot be added or removed after creation"
+// +kubebuilder:validation:XValidation:rule="!has(self.global) || !has(self.standalone) || !self.standalone",message="global does not apply to a standalone server"
 type ValkeySpec struct {
 	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
@@ -215,6 +217,17 @@ type ValkeySpec struct {
 	// +optional
 	Rollout *RolloutSpec `json:"rollout,omitempty"`
 
+	// Global makes this Valkey a member of the ValkeyGlobal with the same
+	// name: one Valkey Cluster spanning several Kubernetes clusters. Its
+	// nodes, tls, servicePassword and anonymousAuth must match the
+	// ValkeyGlobal's, or the operator holds the reconcile. The home member
+	// runs the primaries; any other member runs only replicas, nodes *
+	// (replicas+1) of them, pod i replicating shard i % nodes. Every node
+	// must run Valkey 9 or later. Surge rollouts are off. It can only be set
+	// at creation.
+	// +optional
+	Global *GlobalMembership `json:"global,omitempty"`
+
 	// TerminationGracePeriodSeconds is how long a pod gets to stop. A
 	// primary first hands its slots to an in-sync replica (its preStop hook
 	// waits up to half of this, at most 30s), then Valkey saves and exits.
@@ -259,6 +272,20 @@ type ValkeySpec struct {
 	// +kubebuilder:default:=false
 	// +optional
 	PlatformManagedSecurityContext bool `json:"platformManagedSecurityContext,omitempty"`
+}
+
+// GlobalMembership makes a Valkey one member of a global Valkey: the
+// ValkeyGlobal with the same name in the same namespace.
+// +kubebuilder:validation:XValidation:rule="self.member == oldSelf.member",message="member cannot be changed"
+type GlobalMembership struct {
+	// Member is this Kubernetes cluster's entry in the ValkeyGlobal's
+	// spec.members. It is part of every node's announced hostname,
+	// <pod>.<member>.<name>-headless.<namespace>.svc.<clusterSetDomain>, so
+	// with ClusterMesh it must be the cluster's ClusterMesh name.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Member string `json:"member"`
 }
 
 // RolloutSpec configures how pod template changes are rolled out.

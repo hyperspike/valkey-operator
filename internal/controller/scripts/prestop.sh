@@ -39,8 +39,24 @@ echo "$repl" | grep -q '^role:master' || exit 0
 slots=$(cli localhost "$PORT" CLUSTER NODES | tr -d '\r' | awk '/myself/ { print NF - 8 }')
 [ "${slots:-0}" -gt 0 ] || exit 0
 
+# In a global Valkey, prefer a replica in this member: the ones whose
+# announced hostname ends in VALKEY_LOCAL_HOST_SUFFIX. Handing the shard to a
+# replica in another region works too (the home fails it back), so that is
+# only the fallback.
+local_ips=""
+if [ -n "$VALKEY_LOCAL_HOST_SUFFIX" ]; then
+  myid=$(cli localhost "$PORT" CLUSTER MYID | tr -d '\r')
+  local_ips=$(cli localhost "$PORT" CLUSTER REPLICAS "$myid" | tr -d '\r' | awk -v suffix="$VALKEY_LOCAL_HOST_SUFFIX" '{
+    n = split($2, a, ",")
+    if (n < 2) next
+    host = a[2]; addr = a[1]
+    sub(/@.*/, "", addr); sub(/:[0-9]+$/, "", addr)
+    if (length(host) > length(suffix) && substr(host, length(host) - length(suffix) + 1) == suffix) print addr
+  }' | tr '\n' ' ')
+fi
+
 # slaveN:ip=...,port=...,state=online,offset=...,lag=...
-best=$(echo "$repl" | sed -n 's/^slave[0-9]*://p' | awk -F, '{
+candidates=$(echo "$repl" | sed -n 's/^slave[0-9]*://p' | awk -F, '{
   ip = ""; port = ""; state = ""; offset = 0
   for (i = 1; i <= NF; i++) {
     split($i, kv, "=")
@@ -50,7 +66,12 @@ best=$(echo "$repl" | sed -n 's/^slave[0-9]*://p' | awk -F, '{
     if (kv[1] == "offset") offset = kv[2]
   }
   if (state == "online" && ip != "" && port != "") print offset, ip, port
-}' | sort -rn | head -n 1)
+}')
+best=""
+if [ -n "$local_ips" ]; then
+  best=$(echo "$candidates" | awk -v ips=" $local_ips " 'index(ips, " " $2 " ") > 0' | sort -rn | head -n 1)
+fi
+[ -n "$best" ] || best=$(echo "$candidates" | sort -rn | head -n 1)
 [ -n "$best" ] || exit 0
 
 ip=$(echo "$best" | cut -d' ' -f2)

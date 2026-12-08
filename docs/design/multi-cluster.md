@@ -1,7 +1,7 @@
 # Design: multi-cluster (global) Valkey
 
 Issue: [#102](https://github.com/hyperspike/valkey-operator/issues/102)
-Status: draft. Phase 0 (the `ValkeyGlobal` CRD) is implemented on `design/multi-cluster-102`.
+Status: draft. Phases 0 (the `ValkeyGlobal` CRD) and 1 (member reconcile) are implemented on `design/multi-cluster-102`; nothing has run across two real clusters yet.
 
 ## Goal
 
@@ -103,8 +103,9 @@ spec:
   replicas: 1            # replicas per shard in this member
   tls: true              # must equal the ValkeyGlobal's tls
   issuerRef: {name: shared-ca, kind: ClusterIssuer}
+  servicePassword: {name: cache-auth, key: password}   # must equal the global's
   global:
-    member: east         # this cluster's entry in spec.members (next step, not in the types yet)
+    member: east         # this cluster's entry in spec.members
 ```
 
 **Name and namespace sameness.** A `Valkey` joins the `ValkeyGlobal` with its
@@ -128,12 +129,19 @@ member-from-hostname parsing need no extra configuration.
 * Members can be added.
 
 **Checked at runtime** (the operator can't see across clusters at admission):
-the member `Valkey`'s `nodes`/`tls` against the `ValkeyGlobal`
-(`MemberMismatch`), the Valkey version (`UnsupportedVersion`), and a higher
-epoch announced elsewhere (`SplitHome`).
+the member `Valkey` against the `ValkeyGlobal` (`MemberMismatch`): its
+member must be listed, and its `nodes`, `tls`, `anonymousAuth` and
+`servicePassword` (Secret name and key) must equal the global's. External
+access is refused. The Valkey version is checked too (`UnsupportedVersion`),
+and so is a higher epoch announced elsewhere (`SplitHome`). Until a mismatch
+is fixed, the reconcile creates nothing and leaves `Ready` false, with a
+`GlobalMismatch` warning event.
 
-The member `Valkey` keeps its own `servicePassword` and `anonymousAuth`
-fields. With `global` set, the `ValkeyGlobal`'s values replace them.
+The `ValkeyGlobal`'s values are **not** copied onto the `Valkey`. The
+reconciler writes the `Valkey` back in places (`detectClusterDomain`
+persists `spec.clusterDomain`), and that would turn a hidden overlay into a
+silent edit of the user's CR. The member has to state the same values, and
+the operator checks them.
 
 ### Valkey 9 is required
 
@@ -258,8 +266,8 @@ This also means global clusters always announce hostnames, TLS or not.
 | Function | Today | Global |
 |---|---|---|
 | `getClusterNodes` | lists local pods, dials each | same, plus keeps a `foreign` set of `{id, member, ip, flags, slots, primary}` parsed from local nodes' `CLUSTER NODES` |
-| `initCluster` MEET loop | meets local strangers | also meets `seeds` until at least one foreign node is known; never dials foreign nodes itself |
-| `initCluster` forget | forgets IDs no local pod has | forgets only IDs whose member is **this** member and no local pod has |
+| `initCluster` MEET loop | meets local strangers | unchanged. **Only satellites** meet the home's `seeds`, until a slot-owning foreign primary is known. A satellite owns no slots, so its MEET can never join two slot owners. The home never initiates and learns satellites through gossip. |
+| `initCluster` forget | forgets IDs no local pod has, on every local node | forgets only IDs that this member's pods announce and no local pod has. FORGET goes to the local nodes **and** to the reachable nodes of other members (the operator dials their pod IPs over the mesh), or those would gossip the ID back. |
 | `replicasToPromote` | promotes for vanished primaries | only for primaries of this member; a vanished *foreign* primary is that member's business (or Valkey's) |
 | `selectPrimaries` / `planReshard` / `applyReshard` | run always | **home only**, over home pods; satellites skip them |
 | `assignReplicas` | local replicas to local primaries | satellite: pod `i` replicates the primary that owns `shardSlotRange(i % nodes)`, wherever it runs; home: unchanged, but only over local nodes |
@@ -328,27 +336,45 @@ is fixed.
 * Each member rolls its own pods. Rollouts in two members at once are safe,
   because a shard keeps its primary in the home and the preStop change keeps
   it there.
-* Surge on the home: surge pods are local and announce home hostnames, so the
-  foreign-aware forget logic treats them as ours. That works, but
-  `surgeInProgress` currently holds the whole cluster reconcile, which would
-  also hold seed meets. Fine for v1.
-* Surge on a satellite adds nothing (its pods are replicas already), so it is
-  ignored.
+* Surge is off for every member in v1 (`surgeEligible`). Surge pods would
+  announce `$(POD_NAME).<member>.<name>-headless…`, a name the main headless
+  Service doesn't serve for them. A satellite gains nothing from it anyway:
+  its pods are replicas already.
+* Without surge, a home pod with no local replica hands its shard to a
+  satellite replica in preStop (the fallback), and the home fails it back
+  when the pod returns. That's two WAN failovers per pod, each a sub-second
+  pause. Run `replicas: 1` on the home to keep rollouts local.
 
 ## Phases
 
-0. **`ValkeyGlobal` CRD** (done on this branch): types, CEL rules, CRD
-   install/OLM/RBAC wiring, sample. No controller yet: a `ValkeyGlobal` is
-   accepted and does nothing.
-1. **Foreign-node awareness, no new behavior.** Parse hostnames and keep the
-   `foreign` set. Gate forget, promote, reshard and health on member
-   ownership. Single-cluster Valkeys don't change (with no `global`, every
-   node is local). This is most of the risk and can be tested with two
-   `Valkey`s in two namespaces of one kind cluster, which is the same as a
-   flat network.
-2. **`spec.global.member` and the `ValkeyGlobal` controller, with ClusterMesh**: seeds, satellite replica assignment,
-   hostname announce, cert SANs, the preStop locality preference, status, and
-   conditions. e2e on two kind clusters joined by Cilium ClusterMesh.
+0. **`ValkeyGlobal` CRD**, done: types, CEL rules, CRD install/OLM/RBAC
+   wiring, sample.
+1. **Member reconcile**, done on this branch:
+   - `spec.global.member` on `Valkey`, which can't be added, removed or
+     renamed, and can't be combined with `standalone`.
+   - The reconcile waits for the `ValkeyGlobal` and checks the member
+     against it; a `ValkeyGlobal` change requeues its `Valkey`.
+   - Pods announce `$(POD_NAME).<member>.<name>-headless.<ns>.svc.<domain>`,
+     and the certificate gets a wildcard SAN per member.
+   - `CLUSTER NODES` peers are parsed with their hostname and slots. Forget
+     and promote only touch this member's IDs, and the forget is also sent
+     to the other members' nodes. Nodes of other members, and nodes that
+     name no member, are left alone.
+   - Every local node must run Valkey 9 or later.
+   - Satellites meet the home's seeds and replicate shard `i % nodes`
+     (`planSatellite`), and refuse a local node that owns slots.
+   - The home fails foreign-owned shards back to a synced local replica
+     before it plans anything (`failBackHome`).
+   - Health counts the known nodes across members (`globalKnownNodesOK`).
+   - The preStop hook prefers a replica in the same member.
+   - Surge is off.
+
+   Single-cluster Valkeys don't change: with no `global`, every branch is
+   skipped.
+2. **`ValkeyGlobal` status and conditions, ClusterMesh e2e**: a small
+   controller that writes `status.members`/conditions (each cluster writes
+   its own copy), `ServiceExport` of the headless Service (or docs for
+   creating it), and e2e on two kind clusters joined by Cilium ClusterMesh.
 3. **Promotion and fencing**: `homeEpoch`, TAKEOVER, split-home detection.
    e2e that kills the home cluster.
 4. **`network: loadBalancer`**: per-pod LBs and announce before MEET.
@@ -358,9 +384,12 @@ is fixed.
 
 * Unit: `getClusterNodes` parsing of `ip:port@cport,hostname` and the member
   extraction; forget/promote/selectPrimaries tables with foreign nodes mixed in.
-* envtest/docker: two `Valkey` CRs in two namespaces with `global` pointing at
-  each other. Same cluster network, so this checks the logic without
-  ClusterMesh.
+* envtest: the CEL rules of both CRDs (`global_crd_test.go`). The two-member
+  logic can't run in one cluster: name and namespace sameness puts both
+  members' StatefulSets in the same namespace under the same name. Unit
+  tests (`global_test.go`) cover it instead: hostname parsing and member
+  extraction, foreign-peer classification, the satellite plan, fail-back
+  picks, known-node health, and the mismatch checks.
 * e2e: two kind clusters with Cilium ClusterMesh (`cilium clustermesh enable`
   / `connect`), distinct PodCIDRs and cluster IDs. This can't share the
   `vk-validate` cluster, so it needs its own make target and its own CI job.

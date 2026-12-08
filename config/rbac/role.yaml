@@ -104,6 +104,14 @@ rules:
 - apiGroups:
   - hyperspike.io
   resources:
+  - valkeyglobals
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - hyperspike.io
+  resources:
   - valkeys
   verbs:
   - create
