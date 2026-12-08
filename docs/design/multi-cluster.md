@@ -1,7 +1,7 @@
 # Design: multi-cluster (global) Valkey
 
 Issue: [#102](https://github.com/hyperspike/valkey-operator/issues/102)
-Status: draft. Phases 0 (the `ValkeyGlobal` CRD), 1 (member reconcile) and 2 (status, `ServiceExport`, two-cluster e2e) are implemented on `design/multi-cluster-102`. `make e2e-global` passes on two minikube clusters joined by Cilium ClusterMesh.
+Status: draft. Phases 0 (the `ValkeyGlobal` CRD), 1 (member reconcile), 2 (status, `ServiceExport`, two-cluster e2e) and 3 (promotion and fencing) are implemented. `make e2e-global` passes on two minikube clusters joined by Cilium ClusterMesh, including killing the home cluster.
 
 ## Goal
 
@@ -88,6 +88,7 @@ spec:
 status:                  # this cluster's view, written by its own operator
   member: east
   homeEpoch: 1           # highest epoch any node announces
+  promotedEpoch: 1       # epoch at which this member, as home, owned every shard
   members:
   - {name: east, nodes: 6, primaries: 3, reachable: true}
   - {name: west, nodes: 3, primaries: 0, reachable: true}
@@ -133,7 +134,7 @@ the member `Valkey` against the `ValkeyGlobal` (`MemberMismatch`): its
 member must be listed, and its `nodes`, `tls`, `anonymousAuth` and
 `servicePassword` (Secret name and key) must equal the global's. External
 access is refused. The Valkey version is checked too (`UnsupportedVersion`),
-and so is a higher epoch announced elsewhere (`SplitHome`). Until a mismatch
+and so is a newer home announced elsewhere (`SplitHome`, see "Fencing"). Until a mismatch
 is fixed, the reconcile creates nothing and leaves `Ready` false, with a
 `GlobalMismatch` warning event.
 
@@ -268,7 +269,7 @@ This also means global clusters always announce hostnames, TLS or not.
 | `getClusterNodes` | lists local pods, dials each | same, plus keeps a `foreign` set of `{id, member, ip, flags, slots, primary}` parsed from local nodes' `CLUSTER NODES` |
 | `initCluster` MEET loop | meets local strangers | unchanged. **Only satellites** meet the home's `seeds`, until a slot-owning foreign primary is known. A satellite owns no slots, so its MEET can never join two slot owners. The home never initiates and learns satellites through gossip. |
 | `initCluster` forget | forgets IDs no local pod has, on every local node | forgets only IDs that this member's pods announce and no local pod has. FORGET goes to the local nodes **and** to the reachable nodes of other members (the operator dials their pod IPs over the mesh), or those would gossip the ID back. |
-| `replicasToPromote` | promotes for vanished primaries | only for primaries of this member; a vanished *foreign* primary is that member's business (or Valkey's) |
+| `replicasToPromote` | promotes for vanished primaries | home only, and only for primaries of this member; a vanished *foreign* primary is handled by the promotion (below) or by Valkey |
 | `selectPrimaries` / `planReshard` / `applyReshard` | run always | **home only**, over home pods; satellites skip them |
 | `assignReplicas` | local replicas to local primaries | satellite: pod `i` replicates the primary that owns `shardSlotRange(i % nodes)`, wherever it runs; home: unchanged, but only over local nodes |
 | `clusterConverged` | all local nodes agree | all local nodes agree, and agree on the foreign set |
@@ -307,29 +308,85 @@ spec:
   homeEpoch: 2        # the CRD refuses a home change without a higher epoch
 ```
 
-The new home's operator:
+#### Announcing the epoch
 
-1. checks that every shard has a reachable local replica (otherwise
-   `Promotion=False`, reason `ShardWithoutLocalReplica`, and stops);
-2. sends `CLUSTER FAILOVER TAKEOVER` to the most up-to-date local replica of
-   each shard. TAKEOVER needs no votes, so it works without the old
-   primaries;
-3. records `status.homeEpoch: 2` on its `ValkeyGlobal`.
+Each member's nodes announce their copy of the home assignment as
+`cluster-announce-human-nodename: <member>/<homeEpoch>/<home>`, for example
+`west/2/west`. The operator `CONFIG SET`s it on its own nodes every
+reconcile, so a restarted pod gets it back within one reconcile.
+
+Verified on Valkey 9.2: the value is gossiped (peers store it in
+`nodes.conf` as `nodename=`) but **neither `CLUSTER NODES` nor `CLUSTER
+SHARDS` shows a peer's value**. So each operator reads the other members'
+claims with `CONFIG GET cluster-announce-human-nodename`, dialing their
+nodes over the mesh. That is the same path `forgetOnForeign` already uses, with
+a 3 second timeout per node, all in parallel. It reads:
+
+* every healthy known node of another member. Failing nodes are skipped, and
+  so are nodes that name no member, which are not sent the password;
+* the seeds of any member with no healthy known node. This way a home that lost
+  its `nodes.conf` still learns that it was replaced before it creates slots
+  of its own. Without this, it would form a second, separate cluster.
+
+A member that can't be reached announces nothing. That is the case the
+epoch exists for. `status.homeEpoch` is the highest epoch read, counting this
+copy's own.
+
+#### Fencing
+
+The newest epoch wins (`decideHome`):
+
+* **`StaleSpec`.** Another member announces a higher epoch than this copy.
+  `SplitHome=True`, and the member acts as a satellite of the announced home,
+  meeting that home's seeds if needed. This holds until its copy is updated.
+* **`ConflictingHome`.** Members announce the same epoch but different
+  homes. `SplitHome=True` on each, and **no** member acts as home until the
+  copies agree. That is safe: nothing moves.
+
+An earlier draft let a member act as home "while it holds a majority of
+primaries **or** its epoch is the highest". That was dropped. While GitOps
+rolls out a planned move, the old home still holds every primary. Under the
+OR rule it would keep failing shards back while the new home fails them over,
+and every primary would bounce between regions.
+
+A member fenced on its last reconcile stays fenced until the next one reads
+the claims again (the condition is loaded with the `ValkeyGlobal`). While
+fenced, it doesn't promote replicas for its own vanished primaries either.
+
+#### Promotion
+
+A promotion is pending while `status.promotedEpoch < spec.homeEpoch`. The
+home (`planHomeForeign`, `reconcileHomeForeign`):
+
+1. holds while a healthy foreign primary that owns slots has no readable
+   claim (`Promotion=False`, reason `UnknownEpoch`). That member may hold a
+   newer copy of the spec;
+2. checks that every foreign-owned shard has a local candidate. For a healthy
+   primary, that is a synced replica. For a failing one, that is any replica,
+   link down or not, since the primary is gone. If any shard has no candidate:
+   `Promotion=False`, reason `ShardWithoutLocalReplica`, and **nothing** is
+   sent. Taking over half the shards would split the keyspace between two
+   regions;
+3. moves each shard to its most up-to-date local candidate. A healthy primary
+   gets a plain `CLUSTER FAILOVER`, which it agrees to, so there is no write
+   loss in a planned move. A failing primary's replica gets `CLUSTER FAILOVER
+   TAKEOVER`, which needs no votes, so it works without the old primaries
+   (`Promotion=True`, `InProgress`);
+4. once no other member's node owns slots, records `status.promotedEpoch`
+   (`Promotion=False`, `Complete`).
+
+After that, a failing foreign primary is left to Valkey's own election, as
+before. **TAKEOVER is only ever sent during a promotion.** That is what keeps
+an old home that comes back from grabbing its shards: its `promotedEpoch`
+already equals its stale epoch.
 
 When the old home comes back, its nodes see the higher config epochs and turn
 into replicas on their own. Writes they took that never reached a replica are
-lost: that is the RPO, at most the replication lag. Fencing the old home's
-**operator** matters more. With `home: east` still in its stale copy, it would try to
-fail its shards back (`selectPrimaries` prefers local pods). Rule: a member
-acts as home only while it holds a majority of primaries **or** its
-`homeEpoch` is the highest in the cluster. The epoch has to reach the other
-members through Valkey itself. The candidate is
-`cluster-announce-human-nodename: <member>/<epoch>`, which is gossiped. Still
-to verify on Valkey 9, the only version that matters (see above): that peers
-see it (`CLUSTER SHARDS`). If they don't, the fallback is a reserved key on
-every primary. An operator that sees a higher epoch than its spec's sets
-`SplitHome=True` and acts as a satellite until its copy of the `ValkeyGlobal`
-is fixed.
+lost: that is the RPO, at most the replication lag. Its operator reads the
+new home's claim and fences itself (`SplitHome=True`, `StaleSpec`). Even
+before it can read it, it holds (`UnknownEpoch`) rather than fail back from
+primaries whose epoch it doesn't know. Once its copy is updated, `SplitHome`
+clears and it runs as a satellite.
 
 ### Rollouts and surge
 
@@ -375,8 +432,18 @@ is fixed.
    controller that writes `status.members`/conditions (each cluster writes
    its own copy), `ServiceExport` of the headless Service (or docs for
    creating it), and e2e on two minikube clusters joined by Cilium ClusterMesh.
-3. **Promotion and fencing**: `homeEpoch`, TAKEOVER, split-home detection.
-   e2e that kills the home cluster.
+3. **Promotion and fencing**, done:
+   - Each member's nodes announce `<member>/<homeEpoch>/<home>` as
+     `cluster-announce-human-nodename`, and the operators read each other's
+     with `CONFIG GET`, also through the seeds of a member with no known node.
+   - A stale or conflicting copy sets `SplitHome=True` and makes the
+     member act as a satellite (`decideHome`).
+   - The new home moves every shard or none, with FAILOVER for live
+     primaries and TAKEOVER for failing ones. It records
+     `status.promotedEpoch`, and never sends TAKEOVER outside a promotion
+     (`Promotion` condition).
+   - The e2e kills the home cluster, promotes west, and brings east back with a
+     stale copy.
 4. **`network: loadBalancer`**: per-pod LBs and announce before MEET.
 5. **`placement: spread`**.
 
@@ -407,6 +474,22 @@ is fixed.
   * all primaries are in east and west's pods are replicas;
   * `ServiceExported` is True;
   * a key written in east is read from a west replica.
+
+  Then it kills the home (`hack/global-e2e.sh promote`):
+  * It pauses the `vk-east` node container. No preStop hook runs, and the old
+    primaries keep their data and still believe they are primaries.
+  * It waits for west to flag east's primaries, then sets `home: west,
+    homeEpoch: 2` in **west's copy only**.
+  * It checks that west owns every shard, `promotedEpoch` is 2, the key
+    written in east is still there, and west takes writes.
+  * It unpauses east with its stale copy, and checks that east reports
+    `SplitHome=True`, that its nodes become replicas, and that a minute
+    later west still owns every shard.
+  * It updates east's copy, and checks that `SplitHome` clears, east goes
+    Ready, and a key written in west reaches an east replica.
+
+  A Docker test (`TestHomeEpochDocker`, `VALKEY_DOCKER_TEST=1`) runs the
+  announce/read/fence cycle against two real Valkey nodes.
   It can't share `vk-validate`, so it needs its own CI job.
   Setup gotchas:
   * `ipv4NativeRoutingCIDR` must cover only the pod CIDRs. Otherwise pods

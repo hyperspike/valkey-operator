@@ -26,6 +26,9 @@ const (
 	// infoRoleReplica is how INFO replication names a replica.
 	infoRoleReplica = "slave"
 
+	// infoRolePrimary is how INFO replication and ROLE name a primary.
+	infoRolePrimary = "master"
+
 	// nodeProbeInterval is the least time between two node probes of the
 	// same Valkey on the not-ready and surge paths. Those requeue every few
 	// seconds, and a probe dials every pod, waiting out the dial timeout for

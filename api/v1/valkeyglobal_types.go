@@ -43,12 +43,15 @@ const (
 	// GlobalConditionMemberMismatch is true when this cluster's Valkey
 	// disagrees with the ValkeyGlobal (nodes, tls or auth).
 	GlobalConditionMemberMismatch = "MemberMismatch"
-	// GlobalConditionSplitHome is true when another member claims the home
-	// with a higher epoch than this copy of the spec: this member acts as a
-	// satellite until the spec catches up.
+	// GlobalConditionSplitHome is true when another member announces a
+	// higher homeEpoch than this copy of the spec (reason StaleSpec), or the
+	// same epoch with a different home (ConflictingHome). This member then
+	// acts as a satellite until the copies agree.
 	GlobalConditionSplitHome = "SplitHome"
-	// GlobalConditionPromotion reports a promotion in progress or why one
-	// can't proceed.
+	// GlobalConditionPromotion is true while the home moves the shards of
+	// another member to its own nodes. False reports why it can't proceed
+	// (ShardWithoutLocalReplica, UnknownEpoch), that it is done (Complete),
+	// or that this member is not the home (NotHome, SplitHome).
 	GlobalConditionPromotion = "Promotion"
 	// GlobalConditionUnsupportedVersion is true while a node runs a Valkey
 	// older than GlobalMinMajorVersion. The home holds resharding until it
@@ -190,6 +193,15 @@ type ValkeyGlobalStatus struct {
 	// +optional
 	HomeEpoch int64 `json:"homeEpoch,omitempty"`
 
+	// PromotedEpoch is the homeEpoch at which this member, as the home, last
+	// found no node of another member owning slots. While it is below
+	// spec.homeEpoch a promotion is pending, and the home may take over the
+	// shards of another member's failing primaries (CLUSTER FAILOVER
+	// TAKEOVER). Once it is recorded, it never takes over a shard again
+	// until the home moves.
+	// +optional
+	PromotedEpoch int64 `json:"promotedEpoch,omitempty"`
+
 	// Members are the members as the cluster sees them.
 	// +listType=map
 	// +listMapKey=name
@@ -197,7 +209,7 @@ type ValkeyGlobalStatus struct {
 	Members []GlobalMemberStatus `json:"members,omitempty"`
 
 	// Conditions: Ready, MemberMismatch, UnsupportedVersion,
-	// ServiceExported, and later SplitHome and Promotion.
+	// ServiceExported, SplitHome and Promotion.
 	// +listType=map
 	// +listMapKey=type
 	// +optional

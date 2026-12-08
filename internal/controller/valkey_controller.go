@@ -1052,6 +1052,7 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	// and neither is a node whose hostname names no member.
 	var foreign map[string]*peerInfo
 	var members map[string]string
+	var claims map[string]homeClaim
 	if global != nil {
 		versionErr := checkGlobalVersions(allNodes)
 		cond := metav1.Condition{Type: hyperv1.GlobalConditionUnsupportedVersion, Status: metav1.ConditionFalse,
@@ -1072,6 +1073,9 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 				logger.Info("leaving a node that names no member alone", "id", id, "host", foreign[id].host)
 			}
 		}
+		// Before anything that moves a primary: a member whose copy of the
+		// spec is older than another's is fenced and acts as a satellite.
+		claims = r.reconcileHomeEpoch(ctx, valkey, global, allNodes, foreign, members)
 	}
 	stale := map[string]bool{}
 	for _, node := range allNodes {
@@ -1083,13 +1087,15 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	}
 	// A primary whose pod came back with a new ID still has its data on its
 	// replicas: promote one before the old ID is forgotten.
-	if promote := replicasToPromote(allNodes, stale); len(promote) > 0 {
+	// Only the home promotes: a satellite's nodes own no slots, and a fenced
+	// member's primaries belong to the home that replaced it.
+	if promote := replicasToPromote(allNodes, stale); len(promote) > 0 && (global == nil || global.home()) {
 		names := make([]string, 0, len(promote))
 		for _, node := range promote {
 			// A TAKEOVER sent by an earlier reconcile may already have
 			// promoted the node before gossip shows it: ask the node itself
 			// rather than send it (and report it) again.
-			if role, err := nodeRole(ctx, node); err == nil && role == "master" {
+			if role, err := nodeRole(ctx, node); err == nil && role == infoRolePrimary {
 				names = append(names, node.name)
 				continue
 			}
@@ -1128,10 +1134,16 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	}
 
 	if global != nil && !global.home() {
+		cond := metav1.Condition{Type: hyperv1.GlobalConditionPromotion, Status: metav1.ConditionFalse,
+			Reason: "NotHome", Message: fmt.Sprintf("member %s is a satellite of home %s", global.member, global.effectiveHome())}
+		if global.fenced {
+			cond.Reason, cond.Message = "SplitHome", fmt.Sprintf("member %s is fenced: see SplitHome", global.member)
+		}
+		r.globalCondition(ctx, global, cond)
 		return r.reconcileSatellite(ctx, valkey, global, allNodes, foreign)
 	}
 	if global != nil {
-		if err := r.reconcileHomeForeign(ctx, valkey, allNodes, foreign); err != nil {
+		if err := r.reconcileHomeForeign(ctx, valkey, global, allNodes, foreign, claims); err != nil {
 			return err
 		}
 	}

@@ -6,8 +6,9 @@
 #   hack/global-e2e.sh up       # create and mesh the clusters
 #   hack/global-e2e.sh deploy   # build the images, load and deploy the operator
 #   hack/global-e2e.sh test     # create the global Valkey and check it
+#   hack/global-e2e.sh promote  # kill the home, promote west, bring east back
 #   hack/global-e2e.sh down     # delete the clusters
-#   hack/global-e2e.sh all      # up, deploy, test, then down unless KEEP=1
+#   hack/global-e2e.sh all      # up, deploy, test, promote, then down unless KEEP=1
 #
 # The clusters come from `hack/minikube.sh mesh`: kube-proxy-less Cilium in
 # native routing on the north-south docker network, ClusterMesh and the MCS
@@ -146,6 +147,9 @@ known_nodes() {
 
 fail() {
 	echo "FAIL: $*" >&2
+	# The promotion test pauses east; its API server can't answer until it
+	# runs again.
+	docker unpause "$EAST" >/dev/null 2>&1 || true
 	for p in "$EAST" "$WEST"; do
 		echo "--- $p" >&2
 		k "$p" -n "$NS" get valkey,valkeyglobal,pods,serviceexport -o wide >&2 || true
@@ -215,6 +219,104 @@ test_global() {
 	log "PASS"
 }
 
+# read_replica <profile> <key> prints the key as one of the member's
+# replicas serves it (READONLY), or nothing.
+read_replica() {
+	local i got
+	for i in 0 1 2; do
+		got=$(k "$1" -n "$NS" exec "$NAME-$i" -c valkey -- sh -c \
+			'printf "READONLY\nGET %s\n" "$1" | REDISCLI_AUTH="$VALKEY_PASSWORD" valkey-cli' _ "$2" 2>/dev/null |
+			tr -d '\r' | tail -n 1 || true)
+		if [ -n "$got" ] && [ "$got" != "(nil)" ] && ! grep -q MOVED <<<"$got"; then
+			echo "$got"
+			return
+		fi
+	done
+}
+replica_has() { [ "$(read_replica "$1" "$2")" = "$3" ]; }
+
+# owns_every_shard <profile> holds when each of the member's three pods is a
+# primary owning slots.
+owns_every_shard() {
+	local i mine
+	for i in 0 1 2; do
+		mine=$(cli "$1" "$NAME-$i" CLUSTER NODES | tr -d '\r' | grep myself) || return 1
+		# id addr flags primary ping pong epoch state slot...
+		[ "$(awk '{print $3}' <<<"$mine")" = myself,master ] || return 1
+		[ "$(awk '{print NF}' <<<"$mine")" -ge 9 ] || return 1
+	done
+}
+
+# all_replicas <profile> holds when every pod of the member is a replica.
+all_replicas() {
+	local i nodes
+	for i in 0 1 2; do
+		nodes=$(cli "$1" "$NAME-$i" CLUSTER NODES | tr -d '\r') || return 1
+		grep -q 'myself,slave ' <<<"$nodes" || return 1
+	done
+}
+
+# east_failing_in_west holds once west's nodes flag every east primary.
+east_failing_in_west() {
+	[ "$(cli "$WEST" "$NAME-0" CLUSTER NODES | tr -d '\r' | grep "\.east\.$NAME-headless" |
+		grep master | grep -c 'fail')" -eq 3 ]
+}
+
+condition() {
+	k "$1" -n "$NS" get valkeyglobal "$NAME" -o jsonpath="{.status.conditions[?(@.type==\"$2\")].$3}"
+}
+condition_is() { [ "$(condition "$1" "$2" status)" = "$3" ]; }
+promoted_epoch() { [ "$(k "$1" -n "$NS" get valkeyglobal "$NAME" -o jsonpath='{.status.promotedEpoch}')" = "$2" ]; }
+
+# test_promotion kills the home cluster outright (its node container is
+# paused, so no preStop hook runs and its primaries keep their data), moves
+# the home to west in west's copy of the ValkeyGlobal, then brings east back
+# with its stale copy. East must be fenced: its nodes rejoin as replicas and
+# its operator does not take the shards back.
+test_promotion() {
+	log "writing a key in east and waiting for west to replicate it"
+	cli "$EAST" "$NAME-0" -c SET before-promotion kept >/dev/null
+	wait_for 120 "west replicates the key" replica_has "$WEST" before-promotion kept ||
+		fail "the key never reached west"
+
+	log "killing the home cluster: pausing $EAST"
+	docker pause "$EAST" >/dev/null
+	wait_for 180 "west flags east's primaries" east_failing_in_west || fail "west never flagged east's primaries"
+
+	log "promoting west in west's copy of the ValkeyGlobal (home west, homeEpoch 2)"
+	k "$WEST" -n "$NS" patch valkeyglobal "$NAME" --type merge -p '{"spec":{"home":"west","homeEpoch":2}}'
+	wait_for 300 "west owns every shard" owns_every_shard "$WEST" || fail "west did not take over the shards"
+	wait_for 120 "west records promotedEpoch 2" promoted_epoch "$WEST" 2 || fail "promotion not recorded"
+	condition_is "$WEST" SplitHome False || fail "west reports SplitHome"
+	local got
+	got=$(cli "$WEST" "$NAME-0" -c GET before-promotion | tr -d '\r')
+	[ "$got" = kept ] || fail "west lost the key written before the promotion (got '$got')"
+	echo "ok: west serves the key written in east"
+	cli "$WEST" "$NAME-0" -c SET after-promotion written-in-west >/dev/null
+	echo "ok: west takes writes"
+
+	log "bringing $EAST back with its stale copy (home east, homeEpoch 1)"
+	docker unpause "$EAST" >/dev/null
+	wait_for 300 "east is fenced (SplitHome)" condition_is "$EAST" SplitHome True || fail "east was not fenced"
+	condition "$EAST" SplitHome message
+	echo
+	wait_for 300 "east's nodes rejoin as replicas" all_replicas "$EAST" || fail "east's nodes did not become replicas"
+	# Give east's operator a few reconciles to (wrongly) fail the shards back.
+	sleep 60
+	owns_every_shard "$WEST" || fail "east took a shard back from west"
+	echo "ok: west still owns every shard"
+
+	log "updating east's copy of the ValkeyGlobal"
+	k "$EAST" -n "$NS" patch valkeyglobal "$NAME" --type merge -p '{"spec":{"home":"west","homeEpoch":2}}'
+	wait_for 180 "east no longer fenced" condition_is "$EAST" SplitHome False || fail "east still fenced"
+	wait_for 420 "east Ready" ready "$EAST" || fail "east never became Ready as a satellite"
+	wait_for 120 "east replicates the key written in west" replica_has "$EAST" after-promotion written-in-west ||
+		fail "the key written in west never reached east"
+	owns_every_shard "$WEST" || fail "west lost a shard after east caught up"
+
+	log "PASS (promotion)"
+}
+
 down() {
 	for p in "$EAST" "$WEST"; do
 		log "deleting minikube profile $p"
@@ -226,15 +328,17 @@ case ${1:-all} in
 up) up ;;
 deploy) deploy ;;
 test) test_global ;;
+promote) test_promotion ;;
 down) down ;;
 all)
 	up
 	deploy
 	test_global
+	test_promotion
 	[ -n "${KEEP:-}" ] || down
 	;;
 *)
-	echo "usage: $0 up|deploy|test|down|all" >&2
+	echo "usage: $0 up|deploy|test|promote|down|all" >&2
 	exit 2
 	;;
 esac

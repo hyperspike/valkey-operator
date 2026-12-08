@@ -224,11 +224,11 @@ def failover():
          CR, ["crd", "user"]),
         ("<b>3. west promotes</b><br>Its operator checks that every shard has a local "
          "replica, sends CLUSTER FAILOVER TAKEOVER to the most up-to-date one, and records "
-         "status.homeEpoch: 2.",
+         "status.promotedEpoch: 2. Outside a promotion it never sends TAKEOVER.",
          SATELLITE, ["deploy"]),
         ("<b>4. east comes back</b><br>Its nodes see higher config epochs and become "
-         "replicas. Its operator sees epoch 2 &gt; its spec's 1, sets SplitHome=True and "
-         "acts as a satellite until its copy is updated.",
+         "replicas. Its operator reads west's announced epoch (2 &gt; its spec's 1), "
+         "sets SplitHome=True and acts as a satellite until its copy is updated.",
          HOME, ["deploy", "valkey"]),
     ]
     prev = None

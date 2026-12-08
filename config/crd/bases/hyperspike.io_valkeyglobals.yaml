@@ -204,7 +204,7 @@ spec:
               conditions:
                 description: |-
                   Conditions: Ready, MemberMismatch, UnsupportedVersion,
-                  ServiceExported, and later SplitHome and Promotion.
+                  ServiceExported, SplitHome and Promotion.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -311,6 +311,16 @@ spec:
                 x-kubernetes-list-type: map
               observedGeneration:
                 description: ObservedGeneration is the generation the status describes.
+                format: int64
+                type: integer
+              promotedEpoch:
+                description: |-
+                  PromotedEpoch is the homeEpoch at which this member, as the home, last
+                  found no node of another member owning slots. While it is below
+                  spec.homeEpoch a promotion is pending, and the home may take over the
+                  shards of another member's failing primaries (CLUSTER FAILOVER
+                  TAKEOVER). Once it is recorded, it never takes over a shard again
+                  until the home moves.
                 format: int64
                 type: integer
             type: object
