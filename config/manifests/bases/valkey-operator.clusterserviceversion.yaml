@@ -26,6 +26,11 @@ spec:
       kind: ValkeyStreamGroup
       name: valkeystreamgroups.hyperspike.io
       version: v1
+    - description: One Valkey Cluster spanning several Kubernetes clusters.
+      displayName: Valkey Global
+      kind: ValkeyGlobal
+      name: valkeyglobals.hyperspike.io
+      version: v1
   description: |
     The Valkey Operator runs [Valkey](https://valkey.io) on Kubernetes.
 

@@ -1298,6 +1298,33 @@ spec:
                   The operator relies on dir, port, cluster-enabled and the tls-* settings.
                   Overriding them can break the cluster.
                 type: string
+              global:
+                description: |-
+                  Global makes this Valkey a member of the ValkeyGlobal with the same
+                  name: one Valkey Cluster spanning several Kubernetes clusters. Its
+                  nodes, tls, servicePassword and anonymousAuth must match the
+                  ValkeyGlobal's, or the operator holds the reconcile. The home member
+                  runs the primaries; any other member runs only replicas, nodes *
+                  (replicas+1) of them, pod i replicating shard i % nodes. Every node
+                  must run Valkey 9 or later. Surge rollouts are off. It can only be set
+                  at creation.
+                properties:
+                  member:
+                    description: |-
+                      Member is this Kubernetes cluster's entry in the ValkeyGlobal's
+                      spec.members. It is part of every node's announced hostname,
+                      <pod>.<member>.<name>-headless.<namespace>.svc.<clusterSetDomain>, so
+                      with ClusterMesh it must be the cluster's ClusterMesh name.
+                    maxLength: 63
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                required:
+                - member
+                type: object
+                x-kubernetes-validations:
+                - message: member cannot be changed
+                  rule: self.member == oldSelf.member
               image:
                 description: Image to use
                 type: string
@@ -2343,6 +2370,10 @@ spec:
                 && oldSelf.standalone)
             - message: 'issuerRef replaces certIssuer: set only one of them'
               rule: '!has(self.issuerRef) || !has(self.certIssuer)'
+            - message: global cannot be added or removed after creation
+              rule: has(self.global) == has(oldSelf.global)
+            - message: global does not apply to a standalone server
+              rule: '!has(self.global) || !has(self.standalone) || !self.standalone'
           status:
             description: ValkeyStatus defines the observed state of Valkey
             properties:

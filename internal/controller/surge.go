@@ -73,6 +73,11 @@ func surgeEligible(valkey *hyperv1.Valkey) bool {
 	if valkey.Spec.Standalone {
 		return false
 	}
+	if valkey.Spec.Global != nil {
+		// Surge pods would announce hostnames under the main headless
+		// Service, which doesn't serve them.
+		return false
+	}
 	if valkey.Spec.ExternalAccess != nil && valkey.Spec.ExternalAccess.Enabled {
 		// External clients are redirected to the addresses nodes announce;
 		// they can't reach temporary pods.

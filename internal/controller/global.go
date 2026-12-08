@@ -1,0 +1,610 @@
+package controller
+
+// A global Valkey is one Valkey Cluster whose nodes run in several
+// Kubernetes clusters (members), each with its own operator and its own
+// Valkey, joined by the ValkeyGlobal of the same name. See
+// docs/design/multi-cluster.md.
+//
+// An operator only ever manages the pods of its own member. The nodes of
+// other members show up in CLUSTER NODES, and are told apart by the hostname
+// each node announces, <pod>.<member>.<name>-headless.<ns>.svc.<domain>:
+//
+//   - a node of another member is never forgotten, promoted or resharded;
+//   - a node whose hostname names no member is left alone too, and logged;
+//   - only this member's own vanished node IDs are forgotten.
+//
+// The home member holds every primary and plans the slot space exactly as a
+// single-cluster Valkey does, over its own nodes. If a shard's primary has
+// moved to another member (a preStop failover with no local replica, say),
+// the home fails it back to a local replica before anything else, so it
+// never assigns slots that a foreign node owns.
+//
+// Any other member only adds replicas: it meets the home's seeds and makes
+// its pod i a replica of the primary owning shard i % nodes. It never
+// assigns slots, so meeting the home can't create conflicting slot owners.
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+)
+
+// +kubebuilder:rbac:groups=hyperspike.io,resources=valkeyglobals,verbs=get;list;watch
+// +kubebuilder:rbac:groups=hyperspike.io,resources=valkeyglobals/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=multicluster.x-k8s.io,resources=serviceexports,verbs=get;list;watch;create;update;patch;delete
+
+// globalContext is a member Valkey's view of its ValkeyGlobal.
+type globalContext struct {
+	spec   hyperv1.ValkeyGlobalSpec
+	member string
+	// obj is the ValkeyGlobal itself, whose status this cluster's copy
+	// reports.
+	obj *hyperv1.ValkeyGlobal
+}
+
+// home reports whether this member is the ValkeyGlobal's home.
+func (g *globalContext) home() bool {
+	return g != nil && g.spec.Home == g.member
+}
+
+// headlessDomain is the clusterset name of a member's headless Service.
+func headlessDomain(valkey *hyperv1.Valkey, member, domain string) string {
+	return fmt.Sprintf("%s.%s-headless.%s.svc.%s", member, valkey.Name, valkey.Namespace, domain)
+}
+
+// localDomain is the clusterset domain this member's pods announce
+// themselves under: a pod's hostname is <pod>.<localDomain>.
+func (g *globalContext) localDomain(valkey *hyperv1.Valkey) string {
+	return headlessDomain(valkey, g.member, g.spec.ClusterSetDomain)
+}
+
+// memberOfHost returns the member a node belongs to, from the hostname it
+// announces, or false when the hostname names no member of this Valkey.
+func (g *globalContext) memberOfHost(valkey *hyperv1.Valkey, host string) (string, bool) {
+	suffix := fmt.Sprintf(".%s-headless.%s.svc.%s", valkey.Name, valkey.Namespace, g.spec.ClusterSetDomain)
+	rest, ok := strings.CutSuffix(strings.TrimSuffix(host, "."), suffix)
+	if !ok {
+		return "", false
+	}
+	pod, member, ok := strings.Cut(rest, ".")
+	if !ok || strings.Contains(member, ".") || !strings.HasPrefix(pod, valkey.Name+"-") {
+		return "", false
+	}
+	if !slices.ContainsFunc(g.spec.Members, func(m hyperv1.GlobalMember) bool { return m.Name == member }) {
+		return "", false
+	}
+	return member, true
+}
+
+// seeds returns the addresses this member meets to join the home: the
+// home's seeds, or its first pod by default.
+func (g *globalContext) seeds(valkey *hyperv1.Valkey) []string {
+	for _, m := range g.spec.Members {
+		if m.Name != g.spec.Home {
+			continue
+		}
+		if len(m.Seeds) > 0 {
+			return m.Seeds
+		}
+		return []string{net.JoinHostPort(
+			fmt.Sprintf("%s-0.%s", valkey.Name, headlessDomain(valkey, m.Name, g.spec.ClusterSetDomain)),
+			strconv.Itoa(ValkeyPort))}
+	}
+	return nil
+}
+
+// globalMismatch returns why a member Valkey disagrees with its
+// ValkeyGlobal, or "" when it doesn't.
+func globalMismatch(valkey *hyperv1.Valkey, global *hyperv1.ValkeyGlobal) string {
+	member := valkey.Spec.Global.Member
+	if !slices.ContainsFunc(global.Spec.Members, func(m hyperv1.GlobalMember) bool { return m.Name == member }) {
+		return fmt.Sprintf("member %q is not in ValkeyGlobal %s's spec.members", member, global.Name)
+	}
+	if valkey.Spec.Shards != global.Spec.Shards {
+		return fmt.Sprintf("spec.nodes is %d, ValkeyGlobal %s has shards %d", valkey.Spec.Shards, global.Name, global.Spec.Shards)
+	}
+	if valkey.Spec.TLS != global.Spec.TLS {
+		return fmt.Sprintf("spec.tls is %t, ValkeyGlobal %s has tls %t", valkey.Spec.TLS, global.Name, global.Spec.TLS)
+	}
+	if valkey.Spec.AnonymousAuth != global.Spec.AnonymousAuth {
+		return fmt.Sprintf("spec.anonymousAuth is %t, ValkeyGlobal %s has %t", valkey.Spec.AnonymousAuth, global.Name, global.Spec.AnonymousAuth)
+	}
+	if !valkey.Spec.AnonymousAuth {
+		a, b := valkey.Spec.ServicePassword, global.Spec.ServicePassword
+		if a == nil || b == nil || a.Name != b.Name || a.Key != b.Key {
+			return fmt.Sprintf("spec.servicePassword must name the Secret and key of ValkeyGlobal %s's servicePassword", global.Name)
+		}
+	}
+	if valkey.Spec.ExternalAccess != nil && valkey.Spec.ExternalAccess.Enabled {
+		return "externalAccess is not supported with global"
+	}
+	return ""
+}
+
+// loadGlobal returns the member's view of its ValkeyGlobal, nil for a
+// Valkey that is not global, or a not-ready error while the ValkeyGlobal is
+// missing or disagrees with the Valkey.
+//
+// A missing ValkeyGlobal holds the whole reconcile, on purpose, even for a
+// member that is already running: without the spec the operator can't tell
+// the other members' nodes from strangers, and acting as a single-cluster
+// Valkey would forget them and reassign their slots. The running pods keep
+// serving; only the operator waits.
+func (r *ValkeyReconciler) loadGlobal(ctx context.Context, valkey *hyperv1.Valkey) (*globalContext, error) {
+	if valkey.Spec.Global == nil {
+		return nil, nil
+	}
+	global := &hyperv1.ValkeyGlobal{}
+	if err := r.Get(ctx, types.NamespacedName{Name: valkey.Name, Namespace: valkey.Namespace}, global); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "GlobalMissing", "Validate", "%s",
+				fmt.Sprintf("ValkeyGlobal %s/%s is missing: the operator holds this member until it exists", valkey.Namespace, valkey.Name))
+			return nil, notReadyf("waiting for ValkeyGlobal %s/%s", valkey.Namespace, valkey.Name)
+		}
+		return nil, err
+	}
+	g := &globalContext{spec: global.Spec, member: valkey.Spec.Global.Member, obj: global}
+	why := globalMismatch(valkey, global)
+	r.patchGlobalStatus(ctx, g, func(st *hyperv1.ValkeyGlobalStatus) {
+		st.Member = g.member
+		st.ObservedGeneration = global.Generation
+		cond := metav1.Condition{Type: hyperv1.GlobalConditionMemberMismatch, Status: metav1.ConditionFalse,
+			Reason: "Matches", Message: "Valkey " + valkey.Name + " matches the ValkeyGlobal"}
+		if why != "" {
+			cond.Status, cond.Reason, cond.Message = metav1.ConditionTrue, "Mismatch", why
+		}
+		meta.SetStatusCondition(&st.Conditions, cond)
+	})
+	if why != "" {
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "GlobalMismatch", "Validate", "%s", why)
+		return nil, notReadyf("%s", why)
+	}
+	return g, nil
+}
+
+// patchGlobalStatus applies mutate to this cluster's copy of the
+// ValkeyGlobal status and patches it when that changed anything. Status is
+// reporting only, so a failed patch is logged, not returned: the next
+// reconcile writes it again.
+func (r *ValkeyReconciler) patchGlobalStatus(ctx context.Context, g *globalContext, mutate func(*hyperv1.ValkeyGlobalStatus)) {
+	if g == nil || g.obj == nil {
+		return
+	}
+	before := g.obj.DeepCopy()
+	mutate(&g.obj.Status)
+	if equality.Semantic.DeepEqual(before.Status, g.obj.Status) {
+		return
+	}
+	if err := r.Status().Patch(ctx, g.obj, client.MergeFrom(before)); err != nil {
+		log.FromContext(ctx).Info("failed to update ValkeyGlobal status", "error", err.Error())
+	}
+}
+
+// memberStatuses reports each member as this cluster sees it: its own
+// nodes from the local view, the others' from the peers the local nodes
+// list. A member is reachable while any of its nodes is not failing.
+func (g *globalContext) memberStatuses(local []*valkeyNode, foreign map[string]*peerInfo, members map[string]string) []hyperv1.GlobalMemberStatus {
+	out := make([]hyperv1.GlobalMemberStatus, 0, len(g.spec.Members))
+	for _, m := range g.spec.Members {
+		st := hyperv1.GlobalMemberStatus{Name: m.Name}
+		if m.Name == g.member {
+			for _, n := range local {
+				st.Nodes++
+				if n.isPrimary() && len(n.slots) > 0 {
+					st.Primaries++
+				}
+			}
+			st.Reachable = st.Nodes > 0
+		} else {
+			for id, p := range foreign {
+				if members[id] != m.Name {
+					continue
+				}
+				st.Nodes++
+				if p.failing() {
+					continue
+				}
+				st.Reachable = true
+				if p.isPrimary() && len(p.slots) > 0 {
+					st.Primaries++
+				}
+			}
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+// unreachableMembers returns, sorted, the members that status reports
+// unreachable or doesn't report at all.
+func (g *globalContext) unreachableMembers() []string {
+	reachable := map[string]bool{}
+	if g.obj != nil {
+		for _, m := range g.obj.Status.Members {
+			reachable[m.Name] = m.Reachable
+		}
+	}
+	var out []string
+	for _, m := range g.spec.Members {
+		if !reachable[m.Name] {
+			out = append(out, m.Name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// globalCondition sets one condition on this cluster's ValkeyGlobal status.
+func (r *ValkeyReconciler) globalCondition(ctx context.Context, g *globalContext, cond metav1.Condition) {
+	r.patchGlobalStatus(ctx, g, func(st *hyperv1.ValkeyGlobalStatus) {
+		meta.SetStatusCondition(&st.Conditions, cond)
+	})
+}
+
+// serviceExportGK is the MCS API's ServiceExport. It is handled
+// unstructured, in whichever version the API server prefers (v1beta1 with
+// Cilium 1.20's MCS-API, v1alpha1 on older implementations), so the
+// operator neither depends on the MCS API module nor needs its CRD
+// installed.
+var serviceExportGK = schema.GroupKind{Group: "multicluster.x-k8s.io", Kind: "ServiceExport"}
+
+// upsertServiceExport exports this member's headless Service to the
+// clusterset, so the other members resolve
+// <pod>.<member>.<name>-headless.<ns>.svc.<domain>. Without the MCS API it
+// reports ServiceExported=False and carries on: seeds given as addresses
+// still work.
+func (r *ValkeyReconciler) upsertServiceExport(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext) error {
+	cond := metav1.Condition{Type: hyperv1.GlobalConditionServiceExported, Status: metav1.ConditionTrue,
+		Reason: "Exported", Message: "ServiceExport " + valkey.Name + "-headless exists"}
+	defer func() { r.globalCondition(ctx, g, cond) }()
+
+	mapping, err := r.RESTMapper().RESTMapping(serviceExportGK)
+	if err != nil {
+		if meta.IsNoMatchError(err) {
+			cond.Status, cond.Reason = metav1.ConditionFalse, "MCSNotInstalled"
+			cond.Message = "the MCS API (ServiceExport) is not installed: give the members' seeds as addresses"
+			return nil
+		}
+		return err
+	}
+	export := &unstructured.Unstructured{}
+	export.SetGroupVersionKind(mapping.GroupVersionKind)
+	export.SetName(valkey.Name + "-headless")
+	export.SetNamespace(valkey.Namespace)
+	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, export, func() error {
+		export.SetLabels(mergeLabels(export.GetLabels(), labels(valkey)))
+		return controllerutil.SetControllerReference(valkey, export, r.Scheme)
+	})
+	if err != nil {
+		cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, "Failed", err.Error()
+		return err
+	}
+	if op == controllerutil.OperationResultCreated {
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
+			fmt.Sprintf("ServiceExport %s/%s-headless is created", valkey.Namespace, valkey.Name))
+	}
+	return nil
+}
+
+// peerInfo is one entry of a node's CLUSTER NODES.
+type peerInfo struct {
+	id      string
+	ip      string
+	host    string
+	flags   []string
+	primary string
+	slots   []slotRange
+}
+
+func (p *peerInfo) isPrimary() bool { return slices.Contains(p.flags, "master") }
+
+func (p *peerInfo) failing() bool {
+	return slices.Contains(p.flags, "fail") || slices.Contains(p.flags, "fail?")
+}
+
+// hostOf returns the hostname of a CLUSTER NODES address,
+// ip:port@cport[,hostname[,aux=value...]], or "".
+func hostOf(addr string) string {
+	_, rest, ok := strings.Cut(addr, ",")
+	if !ok {
+		return ""
+	}
+	host, _, _ := strings.Cut(rest, ",")
+	if strings.Contains(host, "=") {
+		return ""
+	}
+	return host
+}
+
+// foreignPeers returns, by ID, the peers the local nodes list that are not
+// this member's: other members' nodes, and nodes whose hostname names no
+// member (member ""). Handshakes are not listed. A local node's ID is never
+// foreign, whatever hostname a peer lists it under: right after a restart a
+// peer may not have its hostname yet.
+func (g *globalContext) foreignPeers(valkey *hyperv1.Valkey, nodes []*valkeyNode) (map[string]*peerInfo, map[string]string) {
+	local := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		if n.id != "" {
+			local[n.id] = true
+		}
+	}
+	peers := map[string]*peerInfo{}
+	members := map[string]string{}
+	for _, n := range nodes {
+		for id, p := range n.peers {
+			if local[id] {
+				continue
+			}
+			if _, seen := members[id]; seen {
+				continue
+			}
+			m, ok := g.memberOfHost(valkey, p.host)
+			if ok && m == g.member {
+				continue
+			}
+			peers[id] = p
+			members[id] = m
+		}
+	}
+	return peers, members
+}
+
+// checkGlobalVersions refuses nodes older than the global minimum. A node
+// whose version is unknown (0) is let through: INFO may just have failed.
+func checkGlobalVersions(nodes []*valkeyNode) error {
+	for _, n := range nodes {
+		if n.majorVersion > 0 && n.majorVersion < hyperv1.GlobalMinMajorVersion {
+			return notReadyf("%s runs Valkey %d; a global Valkey needs %d or later",
+				n.name, n.majorVersion, hyperv1.GlobalMinMajorVersion)
+		}
+	}
+	return nil
+}
+
+// shardOwner returns the primary among peers that owns slot, if any is
+// healthy.
+func shardOwner(peers map[string]*peerInfo, slot int) *peerInfo {
+	for _, p := range peers {
+		if !p.isPrimary() || p.failing() {
+			continue
+		}
+		for _, r := range p.slots {
+			if r.start <= slot && slot <= r.end {
+				return p
+			}
+		}
+	}
+	return nil
+}
+
+// planSatellite maps each local node to the primary it must replicate: the
+// one owning the first slot of shard index % shards. It returns only the
+// nodes that must be told, or a not-ready error while a shard has no
+// primary yet. A local node that owns slots holds the satellite back: one
+// can win an election when a home primary dies, and the home fails the shard
+// back, so the satellite waits for that rather than act on it.
+func planSatellite(nodes []*valkeyNode, peers map[string]*peerInfo, shards int) (map[*valkeyNode]*peerInfo, error) {
+	out := map[*valkeyNode]*peerInfo{}
+	for _, n := range nodes {
+		if len(n.slots) > 0 {
+			return nil, notReadyf("%s owns slots; waiting for the home to fail its shard back", n.name)
+		}
+		shard := n.index % shards
+		want := shardOwner(peers, shardSlotRange(shard, shards).start)
+		if want == nil {
+			return nil, notReadyf("no primary owns shard %d yet", shard)
+		}
+		if n.primary != want.id {
+			out[n] = want
+		}
+	}
+	return out, nil
+}
+
+// failBackHome picks, for each healthy foreign primary that owns slots, the
+// local replica to fail it back to: the most up-to-date synced one. Shards
+// whose foreign primary has no local replica come back in missing. A foreign
+// primary flagged fail or pfail comes back in failing: a plain FAILOVER needs
+// the primary's agreement, so its shard is left to Valkey's own election.
+func failBackHome(nodes []*valkeyNode, peers map[string]*peerInfo) (back []*valkeyNode, missing, failing []string) {
+	ids := make([]string, 0, len(peers))
+	for id, p := range peers {
+		if !p.isPrimary() || len(p.slots) == 0 {
+			continue
+		}
+		if p.failing() {
+			failing = append(failing, p.host)
+			continue
+		}
+		ids = append(ids, id)
+	}
+	sort.Strings(failing)
+	sort.Strings(ids)
+	for _, id := range ids {
+		var best *valkeyNode
+		for _, n := range nodes {
+			if n.primary != id || !n.synced {
+				continue
+			}
+			if best == nil || n.replOffset > best.replOffset ||
+				(n.replOffset == best.replOffset && n.index < best.index) {
+				best = n
+			}
+		}
+		if best == nil {
+			missing = append(missing, peers[id].host)
+			continue
+		}
+		back = append(back, best)
+	}
+	return back, missing, failing
+}
+
+// reconcileHomeForeign fails shards owned by other members back to the home.
+// It returns nil once no foreign node owns slots.
+func (r *ValkeyReconciler) reconcileHomeForeign(ctx context.Context, valkey *hyperv1.Valkey, nodes []*valkeyNode, peers map[string]*peerInfo) error {
+	back, missing, failing := failBackHome(nodes, peers)
+	for _, n := range back {
+		if err := n.client.Do(ctx, n.client.B().ClusterFailover().Build()).Error(); err != nil {
+			return fmt.Errorf("failing shard back to %s: %w", n.name, err)
+		}
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Failover", "Failover", "%s",
+			fmt.Sprintf("Failing the shard of %s back to the home member", n.name))
+	}
+	if len(back) > 0 {
+		return notReadyf("waiting for %d shards to fail back to the home", len(back))
+	}
+	if len(missing) > 0 {
+		return notReadyf("primaries %v of another member own slots and have no synced replica here", missing)
+	}
+	// The home never plans slots that a foreign node still owns.
+	if len(failing) > 0 {
+		return notReadyf("primaries %v of another member own slots and are failing; waiting for an election", failing)
+	}
+	return nil
+}
+
+// reconcileSatellite joins a non-home member to the cluster and keeps each
+// of its nodes replicating its shard's primary.
+func (r *ValkeyReconciler) reconcileSatellite(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext, nodes []*valkeyNode, peers map[string]*peerInfo) error {
+	logger := log.FromContext(ctx)
+	if len(nodes) == 0 {
+		return notReadyf("no local node is reachable")
+	}
+	known := false
+	for _, p := range peers {
+		if p.isPrimary() && len(p.slots) > 0 {
+			known = true
+			break
+		}
+	}
+	if !known {
+		met, known := 0, 0
+		n := nodes[0]
+		for _, seed := range g.seeds(valkey) {
+			host, port, err := net.SplitHostPort(seed)
+			if err != nil {
+				logger.Info("ignoring malformed seed", "seed", seed, "error", err.Error())
+				continue
+			}
+			p, err := strconv.Atoi(port)
+			if err != nil {
+				logger.Info("ignoring malformed seed", "seed", seed, "error", err.Error())
+				continue
+			}
+			// CLUSTER MEET takes an IP; the operator resolves the seed itself.
+			ips, err := net.DefaultResolver.LookupHost(ctx, host)
+			if err != nil || len(ips) == 0 {
+				logger.Info("seed does not resolve", "seed", seed, "error", fmt.Sprint(err))
+				continue
+			}
+			// MEET on a known address starts a new handshake (a transient
+			// extra node), so a seed already known, or mid-handshake, is left
+			// to gossip.
+			if n.knownIPs[ips[0]] {
+				known++
+				continue
+			}
+			if err := n.client.Do(ctx, n.client.B().ClusterMeet().Ip(ips[0]).Port(int64(p)).Build()).Error(); err != nil {
+				logger.Info("cluster meet with seed failed", "seed", seed, "error", err.Error())
+				continue
+			}
+			met++
+			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Meet", "%s",
+				fmt.Sprintf("Met seed %s of home member %s", seed, g.spec.Home))
+		}
+		return notReadyf("joining home member %s (%d seeds met, %d already known)", g.spec.Home, met, known)
+	}
+
+	plan, err := planSatellite(nodes, peers, int(shardCount(valkey)))
+	if err != nil {
+		return err
+	}
+	for n, p := range plan {
+		if err := n.client.Do(ctx, n.client.B().ClusterReplicate().NodeId(p.id).Build()).Error(); err != nil {
+			return fmt.Errorf("making %s a replica of %s: %w", n.name, p.host, err)
+		}
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Setting", "Configure", "%s",
+			fmt.Sprintf("Configured %s as a replica of %s", n.name, p.host))
+	}
+	return nil
+}
+
+// forgetOnForeignTimeout bounds the forgets sent to one node of another
+// member, so a dead address that gossip has not flagged yet can't stall the
+// reconcile.
+const forgetOnForeignTimeout = 5 * time.Second
+
+// forgetOnForeign sends CLUSTER FORGET for this member's removed node IDs to
+// the reachable nodes of the other members. A node whose hostname names no
+// member is left alone: it is not sent the password. It is best effort: a
+// node that can't be reached, or a forget that fails, is logged and retried
+// by the next reconcile that still finds the ID.
+func (r *ValkeyReconciler) forgetOnForeign(ctx context.Context, valkey *hyperv1.Valkey, foreign map[string]*peerInfo, members map[string]string, stale map[string]bool) {
+	logger := log.FromContext(ctx)
+	ids := make([]string, 0, len(foreign))
+	for id := range foreign {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, pid := range ids {
+		p := foreign[pid]
+		if p.ip == "" || p.failing() || members[pid] == "" {
+			continue
+		}
+		func() {
+			nctx, cancel := context.WithTimeout(ctx, forgetOnForeignTimeout)
+			defer cancel()
+			vc, err := r.getClient(nctx, valkey, net.JoinHostPort(p.ip, strconv.Itoa(ValkeyPort)))
+			if err != nil {
+				logger.Info("cannot reach a node of another member to forget removed nodes", "host", p.host, "error", err.Error())
+				return
+			}
+			defer vc.Close()
+			for id := range stale {
+				if err := vc.Do(nctx, vc.B().ClusterForget().NodeId(id).Build()).Error(); err != nil &&
+					!strings.Contains(strings.ToLower(err.Error()), "unknown node") {
+					logger.Info("cluster forget on another member failed", "host", p.host, "forget", id, "error", err.Error())
+				}
+			}
+		}()
+	}
+}
+
+// globalKnownNodesOK checks the cluster_known_nodes each local pod reports.
+// The other members' nodes are not counted by this member, so every local
+// pod must agree on the total, which must include at least the local pods,
+// and for a satellite at least one node of the home.
+func globalKnownNodesOK(known []int, local int, home bool) (bool, string) {
+	for i, k := range known {
+		if k != known[0] {
+			return false, fmt.Sprintf("pods disagree on the number of nodes (%d and %d)", known[0], known[i])
+		}
+	}
+	if len(known) == 0 {
+		return false, "no pod reported its cluster"
+	}
+	if known[0] < local || (!home && known[0] == local) {
+		return false, fmt.Sprintf("cluster knows %d nodes, this member alone runs %d", known[0], local)
+	}
+	return true, ""
+}

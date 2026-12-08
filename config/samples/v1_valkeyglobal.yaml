@@ -1,0 +1,19 @@
+# Apply the same ValkeyGlobal in every member cluster, next to a Valkey of
+# the same name whose spec.global.member names that cluster.
+apiVersion: hyperspike.io/v1
+kind: ValkeyGlobal
+metadata:
+  labels:
+    app.kubernetes.io/name: valkey-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: valkey-sample
+spec:
+  members:
+  - name: east
+  - name: west
+  home: east
+  shards: 3
+  network: ClusterMesh
+  servicePassword:
+    name: valkey-sample-auth
+    key: password

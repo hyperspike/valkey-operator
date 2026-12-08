@@ -69,6 +69,9 @@ type valkeyNode struct {
 	host string
 	// zone is the host's topology.kubernetes.io/zone ("" if unknown).
 	zone string
+	// peers are the other nodes this node's CLUSTER NODES lists (handshakes
+	// aside), by ID, with the hostname they announce and the slots they own.
+	peers map[string]*peerInfo
 }
 
 // separation ranks how far apart two nodes run: 0 on the same host, 1 on

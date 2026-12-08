@@ -2,18 +2,23 @@
 
 
 export CILIUM_CLI_MODE=classic
-export SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
+# $0, not BASH_SOURCE, and no &>: /bin/sh may be dash, where neither works.
+export SCRIPT_DIR=$( cd -- "$( dirname -- "$0" )" >/dev/null 2>&1 && pwd )
 
 
-bootcluster_linux() {
-	name=$1
-	clusterid=$2
+# kpr_start starts a minikube profile with no kube-proxy and a blank CNI,
+# for Cilium to take over (kpr_cilium).
+#
+#   kpr_start <profile> <cluster name> <pod CIDR> <service CIDR> [static IP]
+#
+# The DNS domain is cluster.<cluster name>. A static IP on the north-south
+# network keeps several profiles from being handed the same address.
+kpr_start() {
+	profile=$1
+	name=$2
 	podcidr=$3
 	servicecidr=$4
-
-	helm repo add cilium https://helm.cilium.io/ || true
-	helm repo update cilium
-	helm pull cilium/cilium --untar
+	staticip=${5:-}
 
 	echo "---
 kind: ConfigMap
@@ -24,7 +29,7 @@ metadata:
 data:
   description: This CM intentionally left blank to fake out minikube/kubeadm
 " > blank.yaml
-	minikube start --memory 4g --container-runtime=cri-o \
+	minikube start --memory "${MEMORY:-4g}" --container-runtime=cri-o \
 		--kubernetes-version=v${K8S_VERSION} \
 		--extra-config kubeadm.pod-network-cidr=$podcidr \
 		--service-cluster-ip-range $servicecidr \
@@ -32,7 +37,27 @@ data:
 		--network north-south \
 		--subnet 10.59.0.0/16 \
 		--host-only-cidr 10.59.0.0/16 \
-		--dns-domain cluster.$name --cni=blank.yaml --profile=$name
+		${staticip:+--static-ip $staticip} \
+		--dns-domain cluster.$name --cni=blank.yaml --profile=$profile
+}
+
+# kpr_cilium installs Cilium in a profile started by kpr_start, as its CNI
+# and kube-proxy replacement, in native routing mode.
+#
+#   kpr_cilium <profile> <cluster name> <cluster id> <pod CIDR> [extra helm args...]
+#
+# The cluster name is Cilium's cluster.name, the ClusterMesh name.
+kpr_cilium() {
+	profile=$1
+	name=$2
+	clusterid=$3
+	podcidr=$4
+	shift 4
+
+	helm repo add cilium https://helm.cilium.io/ || true
+	helm repo update cilium
+	chartdir=$(mktemp -d)
+	helm pull cilium/cilium --version "${CILIUM_VERSION}" --untar --untardir "$chartdir"
 
 	echo "---
 apiVersion: v1
@@ -52,8 +77,8 @@ data:
     #  addresses:
     #  - 192.168.39.0/24
 ---
-" > .cni-$name.yaml
-	helm template cilium cilium --validate --version ${CILIUM_VERSION} --namespace kube-system \
+" > .cni-$profile.yaml
+	helm template cilium "$chartdir/cilium" --validate --version ${CILIUM_VERSION} --namespace kube-system \
 		--set cluster.name=$name \
 		--set cluster.id=$clusterid \
 		--set externalIPs.enabled=true \
@@ -64,7 +89,7 @@ data:
 		--set operator.replicas=1 \
 		--set socketLB.enabled=true \
 		--set kubeProxyReplacement=true \
-		--set k8sServiceHost=$(minikube ip -p $name) \
+		--set k8sServiceHost=$(minikube ip -p $profile) \
 		--set hubble.relay.enabled=true \
 		--set hubble.peerService.clusterDomain=cluster.$name \
 		--set hubble.ui.enabled=true \
@@ -77,6 +102,7 @@ data:
 		--set localRedirectPolicy=true \
 		--set l2announcements.enabled=true \
 		--set l2podAnnouncements.enabled=true \
+		--set 'l2podAnnouncements.interfacePattern=^eth0$' \
 		--set loadBalancer.l7.backend=envoy \
 		--set-string extraConfig.enable-envoy-config=true \
 		--set socketLB.hostNamespaceOnly=true \
@@ -85,7 +111,7 @@ data:
 		--set bgpControlPlane.enabled=true \
 		--set endpointRoutes.enabled=true \
 		--set nodePort.enabled=true \
-		--set k8sServicePort=8443 >> .cni-$name.yaml
+		--set k8sServicePort=8443 "$@" >> .cni-$profile.yaml
 		#--set authentication.enabled=true \
 		#--set authentication.mutual.spire.enabled=true \
 		#--set authentication.mutual.spire.install.enabled=true \
@@ -103,10 +129,114 @@ data:
 		#--set clustermesh.config.domain=$name.mesh.cilium.io \
 		#--set clustermesh.apiserver.kvstoremesh.enabled=true \
 		#--set clustermesh.apiserver.replicas=3 \
-	minikube kubectl  -p $name --  apply -f .cni-$name.yaml
-	minikube node add -p $name
-	minikube node add -p $name
+	minikube kubectl -p $profile -- apply -f .cni-$profile.yaml
+	rm -rf "$chartdir"
+}
+
+# bootcluster_kpr starts a kube-proxy-less profile with Cilium and adds
+# worker nodes.
+#
+#   bootcluster_kpr <profile> <cluster name> <cluster id> <pod CIDR> \
+#     <service CIDR> <extra nodes> [extra helm args...]
+bootcluster_kpr() {
+	profile=$1
+	name=$2
+	clusterid=$3
+	podcidr=$4
+	servicecidr=$5
+	extranodes=$6
+	shift 6
+	kpr_start "$profile" "$name" "$podcidr" "$servicecidr"
+	kpr_cilium "$profile" "$name" "$clusterid" "$podcidr" "$@"
+	i=0
+	while [ $i -lt "$extranodes" ]; do
+		minikube node add -p $profile
+		i=$((i+1))
+	done
 	# sleep 15 #@TODO build a watch loop
+}
+
+bootcluster_linux() {
+	bootcluster_kpr "$1" "$1" "$2" "$3" "$4" 2
+}
+
+# mesh starts two kube-proxy-less clusters, east and west, on the same
+# docker network and joins them with Cilium ClusterMesh and the MCS API, for
+# a global Valkey (docs/design/multi-cluster.md). The Cilium cluster names
+# are the ValkeyGlobal member names: MCS serves each pod as
+# <pod>.<cluster name>.<service>.<namespace>.svc.clusterset.local.
+#
+#   EAST=vk-east WEST=vk-west MEMORY=2500m hack/minikube.sh mesh
+#
+# The mesh is configured statically in the Helm values (no cilium
+# clustermesh enable/connect, which need a Helm release): each cluster's
+# clustermesh-apiserver listens on NodePort 32379 of its static node IP,
+# each lists the other in clustermesh.config, and one shared CA signs the
+# Helm-generated certificates on both sides. It works on macOS too (docker
+# driver). The current kube context is put back afterwards: minikube start
+# switches it.
+mesh() {
+	set -e
+	east=${EAST:-vk-east}
+	west=${WEST:-vk-west}
+	east_ip=${EAST_IP:-10.59.0.10}
+	west_ip=${WEST_IP:-10.59.0.20}
+	port=32379
+	prev=$(kubectl config current-context 2>/dev/null || true)
+	restore() { [ -n "$prev" ] && kubectl config use-context "$prev" >/dev/null; }
+	trap restore EXIT
+
+	cadir=$(mktemp -d)
+	openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=Cilium CA" \
+		-keyout "$cadir/ca.key" -out "$cadir/ca.crt" 2>/dev/null
+	ca_cert=$(base64 < "$cadir/ca.crt" | tr -d '\n')
+	ca_key=$(base64 < "$cadir/ca.key" | tr -d '\n')
+	rm -rf "$cadir"
+
+	kpr_start "$east" east 10.101.0.0/16 10.96.0.0/16 "$east_ip"
+	kpr_start "$west" west 10.102.0.0/16 10.96.0.0/16 "$west_ip"
+
+	# <profile> <name> <id> <pod CIDR> <peer name> <peer IP>
+	for spec in "$east east 1 10.101.0.0/16 west $west_ip" "$west west 2 10.102.0.0/16 east $east_ip"; do
+		# shellcheck disable=SC2086 # word-split the spec on purpose
+		set -- $spec
+		# Only the pod CIDRs are routed natively: with the node subnet in
+		# it too, pods reach the other cluster's nodes (its clustermesh
+		# apiserver) unmasqueraded, from addresses that cluster can't
+		# route back to until the mesh is up.
+		kpr_cilium "$1" "$2" "$3" "$4" \
+			--set ipv4NativeRoutingCIDR=10.100.0.0/14 \
+			--set tls.ca.cert="$ca_cert" \
+			--set tls.ca.key="$ca_key" \
+			--set clustermesh.useAPIServer=true \
+			--set clustermesh.apiserver.service.type=NodePort \
+			--set clustermesh.apiserver.service.nodePort=$port \
+			--set clustermesh.apiserver.tls.auto.enabled=true \
+			--set clustermesh.apiserver.tls.auto.method=helm \
+			--set clustermesh.config.enabled=true \
+			--set "clustermesh.config.clusters[0].name=$5" \
+			--set "clustermesh.config.clusters[0].ips[0]=$6" \
+			--set "clustermesh.config.clusters[0].port=$port" \
+			--set clustermesh.enableEndpointSliceSynchronization=true \
+			--set clustermesh.mcsapi.enabled=true \
+			--set clustermesh.mcsapi.corednsAutoConfigure.enabled=true \
+			--set clustermesh.mcsapi.corednsAutoConfigure.coredns.clusterDomain=cluster.$2
+	done
+	for p in "$east" "$west"; do
+		cilium status --context "$p" --wait --wait-duration 10m
+	done
+	# The CoreDNS MCS autoconfig job is a Helm hook; applied with the rest
+	# of the chart it starts before the CNI and gives up. Run it again now
+	# Cilium is up, so CoreDNS serves clusterset.local.
+	for p in "$east" "$west"; do
+		kubectl --context "$p" -n kube-system delete job cilium-coredns-mcsapi-autoconfig --ignore-not-found
+		kubectl --context "$p" apply -f ".cni-$p.yaml" -l k8s-app=cilium-coredns-mcsapi-autoconfig
+		kubectl --context "$p" -n kube-system wait --for=condition=complete --timeout=300s \
+			job/cilium-coredns-mcsapi-autoconfig
+	done
+	for p in "$east" "$west"; do
+		cilium clustermesh status --context "$p" --wait --wait-duration 5m
+	done
 }
 
 bootcluster_macos() {
@@ -165,6 +295,11 @@ addons() {
 		kubectl apply -f $SCRIPT_DIR/prometheus.yaml
 	fi
 }
+
+if [ "${1:-}" = mesh ]; then
+	mesh
+	exit 0
+fi
 
 OS=$(uname)
 

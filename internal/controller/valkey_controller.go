@@ -33,6 +33,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,10 +60,13 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
@@ -194,6 +198,13 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 
+	// A global member waits for its ValkeyGlobal, and for its spec to agree
+	// with it, before it creates anything.
+	global, err := r.loadGlobal(ctx, valkey)
+	if err != nil {
+		return r.requeueIfNotReady(ctx, valkey, err)
+	}
+
 	// status.persistence must hold the mode the nodes' files are in before
 	// valkey.conf is rendered from it or the pods are rolled.
 	if err = r.initPersistenceStatus(ctx, valkey); err != nil {
@@ -214,6 +225,11 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 	if err = r.upsertServiceAccount(ctx, valkey); err != nil {
 		return ctrl.Result{}, err
+	}
+	if global != nil {
+		if err = r.upsertServiceExport(ctx, valkey, global); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	if valkey.Spec.ServiceMonitor {
 		if err = r.upsertServiceMonitor(ctx, valkey); err != nil {
@@ -490,6 +506,13 @@ func resolveEndpointType(valkey *hyperv1.Valkey) string {
 // the announce flag was added, so clusters on ip endpoints don't restart on
 // upgrade.
 func valkeyCommand(valkey *hyperv1.Valkey) []string {
+	return valkeyCommandFor(valkey, nil)
+}
+
+// valkeyCommandFor is valkeyCommand for a member of a global Valkey: its
+// nodes always announce their clusterset hostname, which names the member,
+// so that every member's operator can tell its own nodes from the others'.
+func valkeyCommandFor(valkey *hyperv1.Valkey, global *globalContext) []string {
 	var cmd []string
 	if valkey.Spec.AnonymousAuth {
 		cmd = []string{
@@ -504,6 +527,9 @@ func valkeyCommand(valkey *hyperv1.Valkey) []string {
 			"--requirepass", "$(VALKEY_PASSWORD)",
 			"--primaryauth", "$(VALKEY_PASSWORD)",
 		}
+	}
+	if global != nil {
+		return append(cmd, "--cluster-announce-hostname", "$(POD_NAME)."+global.localDomain(valkey))
 	}
 	if !valkey.Spec.Standalone && resolveEndpointType(valkey) == "hostname" {
 		cmd = append(cmd, "--cluster-announce-hostname",
@@ -614,12 +640,31 @@ func (r *ValkeyReconciler) checkState(ctx context.Context, valkey *hyperv1.Valke
 	// Every node must agree: right after a scale-down a removed node can
 	// linger in some nodes' views while others have already forgotten it.
 	expected := int(podCount(valkey))
+	global, err := r.loadGlobal(ctx, valkey)
+	if err != nil {
+		return err
+	}
+	// The other members' nodes count towards cluster_known_nodes, but this
+	// member doesn't run them: the pods must agree on the total instead.
+	expectedKnown := expected
+	if global != nil {
+		expectedKnown = -1
+	}
+	known := make([]int, 0, expected)
 	pods, err := r.getPodIPs(ctx, valkey)
 	if err != nil {
 		return err
 	}
 	healthy, reason := len(pods) == expected, fmt.Sprintf("%d of %d pods have an IP", len(pods), expected)
-	for ip, pod := range pods {
+	// Walk the pods in order, so the reason (which ends up in conditions) is
+	// the same from one reconcile to the next.
+	ips := make([]string, 0, len(pods))
+	for ip := range pods {
+		ips = append(ips, ip)
+	}
+	sort.Slice(ips, func(i, j int) bool { return pods[ips[i]] < pods[ips[j]] })
+	for _, ip := range ips {
+		pod := pods[ip]
 		if !healthy {
 			break
 		}
@@ -642,9 +687,26 @@ func (r *ValkeyReconciler) checkState(ctx context.Context, valkey *hyperv1.Valke
 			healthy, reason = false, fmt.Sprintf("%s: cluster info: %v", pod, err)
 			break
 		}
-		if ok, why := clusterHealthy(info, expected); !ok {
+		if ok, why := clusterHealthy(info, expectedKnown); !ok && healthy {
 			healthy, reason = false, pod+": "+why
 		}
+		known = append(known, clusterKnownNodes(info))
+	}
+	if healthy && global != nil && !valkey.Spec.Standalone {
+		healthy, reason = globalKnownNodesOK(known, expected, global.home())
+	}
+	if global != nil {
+		cond := metav1.Condition{Type: hyperv1.GlobalConditionReady, Status: metav1.ConditionTrue,
+			Reason: "ClusterOK", Message: "every member is reachable and this member's nodes see a healthy cluster"}
+		if !healthy {
+			cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, "NotReady", reason
+		} else if down := global.unreachableMembers(); len(down) > 0 {
+			// The member's own Valkey stays Ready: its nodes serve. Only the
+			// global view is degraded.
+			cond.Status, cond.Reason = metav1.ConditionFalse, "MemberUnreachable"
+			cond.Message = fmt.Sprintf("members %v are unreachable", down)
+		}
+		r.globalCondition(ctx, global, cond)
 	}
 	if valkey.Status.Ready != healthy {
 		valkey.Status.Ready = healthy
@@ -660,7 +722,8 @@ func (r *ValkeyReconciler) checkState(ctx context.Context, valkey *hyperv1.Valke
 }
 
 // clusterHealthy checks CLUSTER INFO output: the cluster must be ok, own every
-// slot, and know exactly the expected number of nodes.
+// slot, and know exactly the expected number of nodes (unless expectedNodes
+// is negative).
 func clusterHealthy(info string, expectedNodes int) (bool, string) {
 	fields := map[string]string{}
 	for _, line := range strings.Split(info, "\n") {
@@ -675,10 +738,23 @@ func clusterHealthy(info string, expectedNodes int) (bool, string) {
 	if fields["cluster_slots_assigned"] != strconv.Itoa(clusterSlots) {
 		return false, "only " + fields["cluster_slots_assigned"] + " slots assigned"
 	}
-	if fields["cluster_known_nodes"] != strconv.Itoa(expectedNodes) {
+	if expectedNodes >= 0 && fields["cluster_known_nodes"] != strconv.Itoa(expectedNodes) {
 		return false, fmt.Sprintf("cluster knows %s nodes, expected %d", fields["cluster_known_nodes"], expectedNodes)
 	}
 	return true, ""
+}
+
+// clusterKnownNodes returns CLUSTER INFO's cluster_known_nodes, or -1.
+func clusterKnownNodes(info string) int {
+	for _, line := range strings.Split(info, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(strings.TrimPrefix(line, "txt:")), ":")
+		if ok && k == "cluster_known_nodes" {
+			if n, err := strconv.Atoi(v); err == nil {
+				return n
+			}
+		}
+	}
+	return -1
 }
 
 func (r *ValkeyReconciler) upsertService(ctx context.Context, valkey *hyperv1.Valkey) error {
@@ -862,6 +938,11 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 
 	logger.Info("initializing cluster")
 
+	global, err := r.loadGlobal(ctx, valkey)
+	if err != nil {
+		return err
+	}
+
 	cluster, closeClients, err := r.buildCluster(ctx, valkey)
 	defer closeClients()
 	if err != nil {
@@ -953,7 +1034,8 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	// A pod that is about to be removed may be left out while it is
 	// unreachable (crash-looping, say), but only when the reachable nodes own
 	// every slot between them: otherwise it may hold data that must move first.
-	if len(unreachableRemoved) > 0 && !coversAllSlots(allNodes) {
+	// A satellite's nodes own no slots, so they can always be left out.
+	if len(unreachableRemoved) > 0 && (global == nil || global.home()) && !coversAllSlots(allNodes) {
 		return notReadyf("nodes %v are unreachable and the others do not own every slot",
 			unreachableRemoved)
 	}
@@ -965,6 +1047,31 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	liveIDs := map[string]bool{}
 	for _, node := range allNodes {
 		liveIDs[node.id] = true
+	}
+	// In a global Valkey the other members' nodes are not ours to forget,
+	// and neither is a node whose hostname names no member.
+	var foreign map[string]*peerInfo
+	var members map[string]string
+	if global != nil {
+		versionErr := checkGlobalVersions(allNodes)
+		cond := metav1.Condition{Type: hyperv1.GlobalConditionUnsupportedVersion, Status: metav1.ConditionFalse,
+			Reason: "Supported", Message: fmt.Sprintf("every node runs Valkey %d or later", hyperv1.GlobalMinMajorVersion)}
+		if versionErr != nil {
+			cond.Status, cond.Reason, cond.Message = metav1.ConditionTrue, "TooOld", versionErr.Error()
+		}
+		r.globalCondition(ctx, global, cond)
+		if versionErr != nil {
+			return versionErr
+		}
+		foreign, members = global.foreignPeers(valkey, allNodes)
+		statuses := global.memberStatuses(allNodes, foreign, members)
+		r.patchGlobalStatus(ctx, global, func(st *hyperv1.ValkeyGlobalStatus) { st.Members = statuses })
+		for id, m := range members {
+			liveIDs[id] = true
+			if m == "" {
+				logger.Info("leaving a node that names no member alone", "id", id, "host", foreign[id].host)
+			}
+		}
 	}
 	stale := map[string]bool{}
 	for _, node := range allNodes {
@@ -1011,8 +1118,22 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Forget", "%s",
 			fmt.Sprintf("Node %s removed from %s/%s", id, valkey.Namespace, valkey.Name))
 	}
+	// The other members' nodes know the removed IDs too and would gossip
+	// them straight back.
+	if global != nil && len(stale) > 0 {
+		r.forgetOnForeign(ctx, valkey, foreign, members, stale)
+	}
 	if err := clusterConverged(allNodes, podIPAddrs); err != nil {
 		return err
+	}
+
+	if global != nil && !global.home() {
+		return r.reconcileSatellite(ctx, valkey, global, allNodes, foreign)
+	}
+	if global != nil {
+		if err := r.reconcileHomeForeign(ctx, valkey, allNodes, foreign); err != nil {
+			return err
+		}
 	}
 
 	// Pick each shard's primary among the pods that survive the desired size.
@@ -1126,6 +1247,7 @@ func (r *ValkeyReconciler) getClusterNodes(ctx context.Context, valkey *hyperv1.
 			knownIPs:     map[string]bool{},
 			peerAddrs:    map[string]string{},
 			handshakeIPs: map[string]bool{},
+			peers:        map[string]*peerInfo{},
 		}
 	}
 	zones := r.hostZones(ctx, nodes)
@@ -1193,6 +1315,16 @@ func (r *ValkeyReconciler) getClusterNodes(ctx context.Context, valkey *hyperv1.
 			} else {
 				node.knownIDs[parts[0]] = true
 				node.peerAddrs[parts[0]] = ip
+				if !slices.Contains(flags, "myself") {
+					peer := &peerInfo{id: parts[0], ip: ip, host: hostOf(parts[1]), flags: flags}
+					if !slices.Contains(flags, "master") {
+						peer.primary = parts[3]
+					}
+					if len(parts) > 8 {
+						peer.slots = parseSlotFields(parts[8:])
+					}
+					node.peers[parts[0]] = peer
+				}
 			}
 			if slices.Contains(flags, "myself") {
 				if !slices.Contains(flags, "master") {
@@ -2178,6 +2310,17 @@ func (r *ValkeyReconciler) upsertCertificate(ctx context.Context, valkey *hyperv
 			},
 		},
 	}
+	global, err := r.loadGlobal(ctx, valkey)
+	if err != nil {
+		return err
+	}
+	if global != nil {
+		// Every member's nodes, by the clusterset names they announce.
+		for _, m := range global.spec.Members {
+			cert.Spec.DNSNames = append(cert.Spec.DNSNames,
+				"*."+headlessDomain(valkey, m.Name, global.spec.ClusterSetDomain))
+		}
+	}
 
 	op, err := r.applyCertificate(ctx, valkey, cert)
 	if err != nil {
@@ -2967,6 +3110,10 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	logger := log.FromContext(ctx)
 
 	logger.Info("upserting statefulset")
+	global, err := r.loadGlobal(ctx, valkey)
+	if err != nil {
+		return err
+	}
 	tls := "no"
 	endpointType := resolveEndpointType(valkey)
 	if valkey.Spec.TLS {
@@ -3037,7 +3184,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 							},
 							Name:            Valkey,
 							ImagePullPolicy: corev1.PullIfNotPresent,
-							Command:         valkeyCommand(valkey),
+							Command:         valkeyCommandFor(valkey, global),
 							Env: []corev1.EnvVar{
 								{
 									Name: "POD_NAME",
@@ -3196,6 +3343,16 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 			},
 		},
 	}
+	if global != nil {
+		// The preStop hook hands a primary's slots to a replica in this
+		// member first, so a rollout doesn't move a shard to another region.
+		for i := range sts.Spec.Template.Spec.Containers {
+			c := &sts.Spec.Template.Spec.Containers[i]
+			if c.Name == Valkey {
+				c.Env = append(c.Env, corev1.EnvVar{Name: "VALKEY_LOCAL_HOST_SUFFIX", Value: "." + global.localDomain(valkey)})
+			}
+		}
+	}
 	if valkey.Spec.EmptyDir != nil {
 		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, corev1.Volume{
 			Name:         dataVolumeName,
@@ -3307,7 +3464,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	}
 
 	existingSts := &appsv1.StatefulSet{}
-	err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: valkey.Name}, existingSts)
+	err = r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: valkey.Name}, existingSts)
 	if err != nil && apierrors.IsNotFound(err) {
 		if err := r.Create(ctx, sts); err != nil {
 			logger.Error(err, "failed to update statefulset")
@@ -3761,6 +3918,14 @@ func (r *ValkeyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&hyperv1.Valkey{}).
 		Owns(&appsv1.StatefulSet{}).
+		// A member Valkey shares its name with its ValkeyGlobal.
+		// Only spec changes (and creation and deletion) matter: the operator
+		// writes the status itself, and reacting to that would reconcile in a
+		// loop with no backoff.
+		Watches(&hyperv1.ValkeyGlobal{}, handler.EnqueueRequestsFromMapFunc(
+			func(_ context.Context, obj client.Object) []reconcile.Request {
+				return []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(obj)}}
+			}), builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		// A reshard can keep one reconcile busy for a while; don't let it
 		// stall every other Valkey in the cluster.
 		WithOptions(controller.Options{MaxConcurrentReconciles: 4}).

@@ -17,4 +17,6 @@ resources:
 - valkey_viewer_role.yaml
 - valkeystreamgroup_editor_role.yaml
 - valkeystreamgroup_viewer_role.yaml
+- valkeyglobal_editor_role.yaml
+- valkeyglobal_viewer_role.yaml
 

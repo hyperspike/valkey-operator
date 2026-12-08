@@ -42,3 +42,4 @@ valkey-operator-*-chart.tgz
 /bundle/
 /bundle.Dockerfile
 /.bundle-overlay/
+.cni-*.yaml
