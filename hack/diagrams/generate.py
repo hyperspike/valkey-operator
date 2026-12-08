@@ -63,6 +63,7 @@ def _k8s(icon):
 # Icon styles, by what they stand for.
 ICON = {
     "valkey": _logo("valkey"),
+    "cilium": _logo("cilium"),
     "deploy": _k8s("deploy"),
     "crd": _k8s("crd"),
     "ns": _k8s("ns"),
@@ -187,7 +188,8 @@ def topology():
 
     mesh = d.box("<b>Cilium ClusterMesh</b><br><br>pod IPs routed<br>between clusters<br><br>"
                  "clusterset.local<br>DNS names<br><br>6379 replication<br>16379 cluster bus",
-                 570, 225, 120, 275, NETWORK + "fontSize=12;")
+                 570, 225, 120, 275, NETWORK + "fontSize=12;", icons=["cilium"], size=36,
+                 place="top")
     d.edge(east_ns, mesh, style=BOTH, exit=(1, 0.5), entry=(0, 0.5))
     d.edge(mesh, west_ns, style=BOTH, exit=(1, 0.5), entry=(0, 0.5))
 
