@@ -112,25 +112,35 @@ func (r *ValkeyReconciler) advanceRollout(ctx context.Context, valkey *hyperv1.V
 		}
 		return true, err
 	}
+	if surgeEligible(valkey) {
+		// Start temporary copies first. Reconcile hands the rollout to
+		// reconcileSurge from here on.
+		return true, r.startSurge(ctx, valkey, sts)
+	}
+	if reason, err := r.stepRollout(ctx, valkey, sts, partition); err != nil || reason != "" {
+		if reason != "" {
+			logger.Info("holding rollout", "partition", partition, "reason", reason)
+		}
+		return true, err
+	}
+	return true, nil
+}
+
+// stepRollout replaces the next pod of a held rollout, whose gate
+// (rolloutBlocked) is open: a primary is handed over first, then the
+// partition is lowered by one. It returns why it may not do so yet, or "".
+func (r *ValkeyReconciler) stepRollout(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet, partition int32) (string, error) {
 	next := partition - 1
 	if next < 0 {
 		next = 0
 	}
-	if surgeEligible(valkey) {
-		// No replica to fail over to: start temporary ones. Reconcile hands
-		// the rollout to reconcileSurge from here on.
-		return true, r.startSurge(ctx, valkey, sts)
-	}
 	if !valkey.Spec.Standalone {
 		if reason, err := r.handOffPrimary(ctx, valkey, sts, int(next)); err != nil || reason != "" {
-			if reason != "" {
-				logger.Info("holding rollout", "partition", partition, "reason", reason)
-			}
-			return true, err
+			return reason, err
 		}
 	}
 	if err := r.setPartition(ctx, sts, next); err != nil {
-		return true, err
+		return "", err
 	}
 	pod := fmt.Sprintf("%s-%d", valkey.Name, next)
 	switch {
@@ -151,7 +161,7 @@ func (r *ValkeyReconciler) advanceRollout(ctx context.Context, valkey *hyperv1.V
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Rolling", "Rollout", "%s",
 			fmt.Sprintf("Replacing replica pod %s", pod))
 	}
-	return true, nil
+	return "", nil
 }
 
 // failoverTimeout is how long a planned failover may take before it is

@@ -46,7 +46,10 @@ const (
 	// rolloutName is the Valkey CR with replicas whose pods are rolled while
 	// a client keeps writing.
 	rolloutName = "e2e-rollout"
-	writerPod   = "e2e-writer"
+	// ephemeralName is the Valkey CR with replicas on emptyDir, whose
+	// replaced pods come back empty and resync from their shard.
+	ephemeralName = "e2e-ephemeral"
+	writerPod     = "e2e-writer"
 	// maxWriteFailures is how many single writes may fail while the rollout
 	// runs: a graceful failover pauses its shard for well under a second, an
 	// ungraceful one fails writes for the whole cluster-node-timeout.
@@ -229,6 +232,13 @@ func waitForRollout(name, before string, pods int) {
 	}, 20*time.Minute, 5*time.Second).Should(Succeed())
 }
 
+// podIndex is the StatefulSet ordinal of a pod.
+func podIndex(pod string) int {
+	i, err := strconv.Atoi(pod[strings.LastIndex(pod, "-")+1:])
+	Expect(err).NotTo(HaveOccurred())
+	return i
+}
+
 func password() string {
 	enc, err := kubectl("get", "secret", clusterName, "-o", "jsonpath={.data.password}")
 	Expect(err).NotTo(HaveOccurred())
@@ -310,6 +320,169 @@ func podGenerations(name string) string {
 		`jsonpath={range .items[*]}{.metadata.name} {.metadata.uid} {.status.containerStatuses[*].restartCount}{"\n"}{end}`)
 	Expect(err).NotTo(HaveOccurred())
 	return out
+}
+
+// crPassword returns the password of the named CR.
+func crPassword(name string) string {
+	enc, err := kubectl("get", "secret", name, "-o", "jsonpath={.data.password}")
+	Expect(err).NotTo(HaveOccurred())
+	pw, err := base64.StdEncoding.DecodeString(enc)
+	Expect(err).NotTo(HaveOccurred())
+	return string(pw)
+}
+
+// restartOperator deletes the operator's pod and waits for its replacement.
+func restartOperator() {
+	By("restarting the operator")
+	_, err := kubectl("-n", namespace, "delete", "pod", "-l", "control-plane=controller-manager", "--wait=true")
+	Expect(err).NotTo(HaveOccurred())
+	Eventually(func() error {
+		_, err := kubectl("-n", namespace, "rollout", "status", "deploy/valkey-operator-controller-manager", "--timeout=10s")
+		return err
+	}, 3*time.Minute, 5*time.Second).Should(Succeed())
+}
+
+// waitForPartitionBelow waits until a rollout of the named StatefulSet away
+// from revision `before` has its RollingUpdate partition below n: the pods
+// from n-1 up are being or have been rolled.
+func waitForPartitionBelow(name, before string, n int) {
+	Eventually(func(g Gomega) {
+		out, err := kubectl("get", "sts", name, "-o",
+			"jsonpath={.status.updateRevision} {.spec.updateStrategy.rollingUpdate.partition}")
+		g.Expect(err).NotTo(HaveOccurred())
+		f := strings.Fields(out)
+		g.Expect(f).To(HaveLen(2), out)
+		g.Expect(f[0]).NotTo(Equal(before), "the rollout has not started")
+		p, err := strconv.Atoi(f[1])
+		g.Expect(err).NotTo(HaveOccurred(), out)
+		g.Expect(p).To(BeNumerically("<", n))
+	}, 15*time.Minute, 2*time.Second).Should(Succeed())
+}
+
+// primaryWatch samples, about once a second, which node owns each shard's
+// slots, so a test can count how often each shard failed over. Events can't
+// tell: the recorder merges and rate-limits them.
+type primaryWatch struct {
+	stop chan struct{}
+	done chan struct{}
+	// owners maps each shard (its first slot) to the node IDs that owned it,
+	// in order, repeats collapsed.
+	owners map[int][]string
+}
+
+func watchPrimaries(name, pw string, pods int) *primaryWatch {
+	w := &primaryWatch{stop: make(chan struct{}), done: make(chan struct{}), owners: map[int][]string{}}
+	go func() {
+		defer GinkgoRecover()
+		defer close(w.done)
+		for {
+			select {
+			case <-w.stop:
+				return
+			case <-time.After(time.Second):
+			}
+			for i := 0; i < pods; i++ {
+				out, err := valkeyCLI(fmt.Sprintf("%s-%d", name, i), pw, "", "cluster", "nodes")
+				if err != nil {
+					continue
+				}
+				for shard, id := range slotOwners(out) {
+					if o := w.owners[shard]; len(o) == 0 || o[len(o)-1] != id {
+						w.owners[shard] = append(o, id)
+					}
+				}
+				break
+			}
+		}
+	}()
+	return w
+}
+
+// Stop ends the sampling and returns the owners of each shard.
+func (w *primaryWatch) Stop() map[int][]string {
+	close(w.stop)
+	<-w.done
+	return w.owners
+}
+
+// slotOwners maps the first slot of each healthy primary in CLUSTER NODES
+// output to its node ID.
+func slotOwners(nodes string) map[int]string {
+	out := map[int]string{}
+	for _, l := range utils.GetNonEmptyLines(nodes) {
+		f := strings.Fields(l)
+		if len(f) < 9 || !strings.Contains(f[2], "master") || strings.Contains(f[2], "fail") {
+			continue
+		}
+		first := -1
+		for _, r := range f[8:] {
+			if strings.HasPrefix(r, "[") {
+				continue
+			}
+			start, _, _ := strings.Cut(r, "-")
+			n, err := strconv.Atoi(start)
+			if err == nil && (first < 0 || n < first) {
+				first = n
+			}
+		}
+		if first >= 0 {
+			out[first] = f[0]
+		}
+	}
+	return out
+}
+
+// expectFailovers checks every one of `shards` shards changed hands exactly
+// `times` times.
+func expectFailovers(owners map[int][]string, shards, times int) {
+	GinkgoWriter.Printf("shard owners: %v\n", owners)
+	Expect(owners).To(HaveLen(shards), "%v", owners)
+	for shard, o := range owners {
+		Expect(o).To(HaveLen(times+1), "shard at slot %d: %v", shard, owners)
+	}
+}
+
+// expectFailoversAtMost is expectFailovers for a rollout whose number of
+// handovers depends on where the primaries sit: a primary on a high ordinal
+// is rolled first and handed to a replica not yet rolled, which then hands
+// the shard over again.
+func expectFailoversAtMost(owners map[int][]string, shards, times int) {
+	GinkgoWriter.Printf("shard owners: %v\n", owners)
+	Expect(owners).To(HaveLen(shards), "%v", owners)
+	for shard, o := range owners {
+		Expect(len(o)).To(BeNumerically("<=", times+1), "shard at slot %d: %v", shard, owners)
+	}
+}
+
+// expectClusterNodes waits until every pod of the named CR lists exactly
+// `pods` healthy nodes: no surge pod and no stale node ID left behind.
+func expectClusterNodes(name, pw string, pods int) {
+	By(fmt.Sprintf("checking every node knows exactly the %d pods", pods))
+	Eventually(func(g Gomega) {
+		for i := 0; i < pods; i++ {
+			nodes, err := valkeyCLI(fmt.Sprintf("%s-%d", name, i), pw, "", "cluster", "nodes")
+			g.Expect(err).NotTo(HaveOccurred(), nodes)
+			lines := utils.GetNonEmptyLines(nodes)
+			g.Expect(lines).To(HaveLen(pods), nodes)
+			for _, l := range lines {
+				g.Expect(l).NotTo(MatchRegexp(`\b(fail\??|noaddr|handshake)\b`), nodes)
+			}
+		}
+	}, 3*time.Minute, 5*time.Second).Should(Succeed())
+}
+
+// primaryPod returns a pod of the named CR that is a primary.
+func primaryPod(name, pw string, pods int) string {
+	for i := 0; i < pods; i++ {
+		pod := fmt.Sprintf("%s-%d", name, i)
+		out, err := valkeyCLI(pod, pw, "", "role")
+		Expect(err).NotTo(HaveOccurred(), out)
+		if strings.HasPrefix(out, "master") {
+			return pod
+		}
+	}
+	Fail("no primary found")
+	return ""
 }
 
 func apply(manifest string) error {
@@ -395,6 +568,7 @@ var _ = Describe("valkey-operator", Ordered, func() {
 		_, _ = kubectl("delete", "pod", writerPod, "--ignore-not-found", "--wait=false")
 		_, _ = kubectl("delete", "valkey", rolloutName, "--ignore-not-found", "--wait=true")
 		_, _ = kubectl("delete", "pvc", "-l", "app.kubernetes.io/instance="+rolloutName, "--ignore-not-found")
+		_, _ = kubectl("delete", "valkey", ephemeralName, "--ignore-not-found", "--wait=true")
 		_, _ = kubectl("delete", "valkey", standaloneName, "--ignore-not-found", "--wait=true")
 		_, _ = kubectl("delete", "pvc", "-l", "app.kubernetes.io/instance="+standaloneName, "--ignore-not-found")
 		_, _ = kubectl("delete", "valkey", tlsName, "--ignore-not-found", "--wait=true")
@@ -490,6 +664,41 @@ spec:
 			g.Expect(utils.GetNonEmptyLines(nodes)).To(HaveLen(3), nodes)
 		}, 3*time.Minute, 5*time.Second).Should(Succeed())
 
+		checkWrites(clusterName, pw)
+		expectAllKeys(pw)
+		Expect(eventReasons(clusterName)).NotTo(ContainSubstring("FailoverTimeout"))
+	})
+
+	It("resumes a surge rollout after the operator restarts", func() {
+		pw := password()
+		startWriter(clusterName, pw)
+		watch := watchPrimaries(clusterName, pw, 3)
+
+		By("changing the config again, which rolls every pod through surge pods")
+		before, err := kubectl("get", "sts", clusterName, "-o", "jsonpath={.status.currentRevision}")
+		Expect(err).NotTo(HaveOccurred())
+		_, err = kubectl("patch", "valkey", clusterName, "--type", "merge",
+			"-p", `{"spec":{"extraConfig":"# e2e surge rollout, restarted\n"}}`)
+		Expect(err).NotTo(HaveOccurred())
+		// Every shard is on its surge pod and the main pods are being rolled.
+		waitForPartitionBelow(clusterName, before, 3)
+		restartOperator()
+		waitForRollout(clusterName, before, 3)
+
+		By("removing the surge pods once the shards fail back")
+		Eventually(func(g Gomega) {
+			names, err := kubectl("get", "pods", "-l",
+				"app.kubernetes.io/component=valkey-surge,app.kubernetes.io/instance="+clusterName, "-o", "name")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(utils.GetNonEmptyLines(names)).To(BeEmpty())
+			_, err = kubectl("get", "sts", clusterName+"-surge")
+			g.Expect(err).To(HaveOccurred())
+		}, 10*time.Minute, 5*time.Second).Should(Succeed())
+		waitForCluster(3)
+		expectClusterNodes(clusterName, pw, 3)
+
+		// Each shard fails over to its surge pod and back exactly once.
+		expectFailovers(watch.Stop(), 3, 2)
 		checkWrites(clusterName, pw)
 		expectAllKeys(pw)
 		Expect(eventReasons(clusterName)).NotTo(ContainSubstring("FailoverTimeout"))
@@ -628,6 +837,125 @@ spec:
 		checkWrites(rolloutName, pw)
 
 		Expect(eventReasons(rolloutName)).NotTo(ContainSubstring("FailoverTimeout"))
+	})
+
+	It("hands a primary's slots over when its node is drained", func() {
+		pw := crPassword(rolloutName)
+		primary := primaryPod(rolloutName, pw, 6)
+		host, err := kubectl("get", "pod", primary, "-o", "jsonpath={.spec.nodeName}")
+		Expect(err).NotTo(HaveOccurred())
+		host = strings.TrimSpace(host)
+		Expect(host).NotTo(BeEmpty())
+		startWriter(rolloutName, pw)
+
+		By(fmt.Sprintf("draining %s of %s, outside a rollout", host, primary))
+		// Only the primary is evicted: the drain goes through the eviction
+		// API and the PodDisruptionBudget like any other, and the cordon
+		// keeps the pod off the node until it is lifted.
+		defer func() { _, _ = kubectl("uncordon", host) }()
+		out, err := kubectl("drain", host, "--pod-selector=statefulset.kubernetes.io/pod-name="+primary,
+			"--ignore-daemonsets", "--delete-emptydir-data", "--timeout=3m")
+		Expect(err).NotTo(HaveOccurred(), out)
+
+		By("serving every slot from the remaining pods while it is gone")
+		Eventually(func(g Gomega) {
+			info, err := valkeyCLI(fmt.Sprintf("%s-%d", rolloutName, (podIndex(primary)+1)%6), pw, "", "cluster", "info")
+			g.Expect(err).NotTo(HaveOccurred(), info)
+			g.Expect(info).To(ContainSubstring("cluster_state:ok"))
+		}, time.Minute, 2*time.Second).Should(Succeed())
+		_, err = kubectl("uncordon", host)
+		Expect(err).NotTo(HaveOccurred())
+		waitForReady(rolloutName, 6)
+
+		By("bringing the old primary back as a replica")
+		out, err = valkeyCLI(primary, pw, "", "role")
+		Expect(err).NotTo(HaveOccurred(), out)
+		Expect(out).To(HavePrefix("slave"))
+
+		// A primary stopped without a handover fails its shard's writes for
+		// the whole cluster-node-timeout.
+		checkWrites(rolloutName, pw)
+		Expect(eventReasons(primary)).NotTo(ContainSubstring("FailedPreStopHook"))
+	})
+
+	It("rolls a cluster with replicas through surge pods when asked to", func() {
+		pw := crPassword(rolloutName)
+		startWriter(rolloutName, pw)
+
+		By("turning surge on and changing the config")
+		before, err := kubectl("get", "sts", rolloutName, "-o", "jsonpath={.status.currentRevision}")
+		Expect(err).NotTo(HaveOccurred())
+		_, err = kubectl("patch", "valkey", rolloutName, "--type", "merge",
+			"-p", `{"spec":{"rollout":{"surge":true},"extraConfig":"# e2e replica surge rollout\n"}}`)
+		Expect(err).NotTo(HaveOccurred())
+
+		By("starting one surge replica per shard before any pod is replaced")
+		Eventually(func(g Gomega) {
+			replicas, err := kubectl("get", "sts", rolloutName+"-surge", "-o", "jsonpath={.spec.replicas}")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(replicas).To(Equal("3"))
+		}, 5*time.Minute, 2*time.Second).Should(Succeed())
+		Eventually(func(g Gomega) {
+			nodes, err := valkeyCLI(rolloutName+"-0", pw, "", "cluster", "nodes")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(utils.GetNonEmptyLines(nodes)).To(HaveLen(9), nodes)
+			// Each shard has its primary, its replica and a surge replica.
+			g.Expect(strings.Count(nodes, "slave")).To(Equal(6), nodes)
+		}, 5*time.Minute, 2*time.Second).Should(Succeed())
+
+		waitForRollout(rolloutName, before, 6)
+		By("removing the surge pods once every pod is rolled")
+		Eventually(func(g Gomega) {
+			names, err := kubectl("get", "pods", "-l",
+				"app.kubernetes.io/component=valkey-surge,app.kubernetes.io/instance="+rolloutName, "-o", "name")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(utils.GetNonEmptyLines(names)).To(BeEmpty())
+		}, 10*time.Minute, 5*time.Second).Should(Succeed())
+		waitForReady(rolloutName, 6)
+		expectClusterNodes(rolloutName, pw, 6)
+
+		checkWrites(rolloutName, pw)
+		Expect(eventReasons(rolloutName)).NotTo(ContainSubstring("FailoverTimeout"))
+	})
+
+	It("rolls a cluster with replicas on emptyDir through an operator restart", func() {
+		// The PVC-backed CRs are done with; their pods would only crowd the node.
+		_, _ = kubectl("delete", "valkey", rolloutName, "--ignore-not-found", "--wait=true")
+		manifest := fmt.Sprintf(`apiVersion: hyperspike.io/v1
+kind: Valkey
+metadata:
+  name: %s
+  namespace: default
+spec:
+  nodes: 3
+  replicas: 1
+  emptyDir: {}
+`, ephemeralName)
+		Expect(apply(manifest)).To(Succeed())
+		waitForReady(ephemeralName, 6)
+		pw := crPassword(ephemeralName)
+		startWriter(ephemeralName, pw)
+		watch := watchPrimaries(ephemeralName, pw, 6)
+
+		By("changing the config, which rolls every pod")
+		before, err := kubectl("get", "sts", ephemeralName, "-o", "jsonpath={.status.currentRevision}")
+		Expect(err).NotTo(HaveOccurred())
+		_, err = kubectl("patch", "valkey", ephemeralName, "--type", "merge",
+			"-p", `{"spec":{"extraConfig":"# e2e emptyDir rollout\n"}}`)
+		Expect(err).NotTo(HaveOccurred())
+		// The replicas came back empty and resynced; the primaries are next.
+		waitForPartitionBelow(ephemeralName, before, 4)
+		restartOperator()
+		waitForRollout(ephemeralName, before, 6)
+		waitForReady(ephemeralName, 6)
+		expectClusterNodes(ephemeralName, pw, 6)
+
+		// A shard is handed over once when its primary is on a low ordinal
+		// (its replica is rolled first), twice when it is on a high one.
+		expectFailoversAtMost(watch.Stop(), 3, 2)
+		checkWrites(ephemeralName, pw)
+		Expect(eventReasons(ephemeralName)).NotTo(ContainSubstring("FailoverTimeout"))
+		_, _ = kubectl("delete", "valkey", ephemeralName, "--ignore-not-found", "--wait=true")
 	})
 
 	It("loads renewed certificates without restarting any pod", func() {

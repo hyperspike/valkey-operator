@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -37,9 +38,26 @@ import (
 //  6. The surge StatefulSet is deleted. Once its pods are gone the normal
 //     reconcile forgets their node IDs, as for any removed pod.
 //
-// Every step is derived from the cluster's state (planSurge), so an operator
-// restart resumes where it left off. While surge pods exist the rest of the
-// cluster reconcile is held: it would forget the surge nodes it doesn't know.
+// A cluster with replicas fails over to them directly, but rolling a pod
+// still leaves its shard one copy short. With spec.rollout.surge set, it
+// gets one surge pod per shard instead, an extra replica of the shard's
+// primary (planReplicaSurge):
+//
+//  1. The <name>-surge StatefulSet runs one emptyDir pod per shard.
+//  2. Surge pod j is met and made a replica of the primary of shard j (the
+//     shards ordered by their first slot), and fully synced.
+//  3. The main pods are rolled exactly as without surge pods (stepRollout):
+//     one at a time, a primary handed over to a synced main replica first.
+//     Surge pods are never handed a shard, so they are never failed back.
+//     A main pod that comes back empty (emptyDir) is made a replica of the
+//     shard with the fewest main replicas.
+//  4. The surge StatefulSet is deleted. If an unplanned failover promoted a
+//     surge pod, its shard is failed back to a main replica first.
+//
+// Every step is derived from the cluster's state (planSurge,
+// planReplicaSurge), so an operator restart resumes where it left off. While
+// surge pods exist the rest of the cluster reconcile is held: it would forget
+// the surge nodes it doesn't know.
 
 // ValkeySurge is the component label of the temporary surge pods.
 const ValkeySurge = "valkey-surge"
@@ -48,9 +66,11 @@ func surgeName(valkey *hyperv1.Valkey) string {
 	return valkey.Name + "-surge"
 }
 
-// surgeEligible reports whether a rollout of this Valkey uses surge pods.
+// surgeEligible reports whether a rollout of this Valkey uses surge pods: by
+// default without replicas, and with them only when spec.rollout.surge is
+// set.
 func surgeEligible(valkey *hyperv1.Valkey) bool {
-	if valkey.Spec.Standalone || replicaCount(valkey) != 0 {
+	if valkey.Spec.Standalone {
 		return false
 	}
 	if valkey.Spec.ExternalAccess != nil && valkey.Spec.ExternalAccess.Enabled {
@@ -58,10 +78,23 @@ func surgeEligible(valkey *hyperv1.Valkey) bool {
 		// they can't reach temporary pods.
 		return false
 	}
-	if r := valkey.Spec.Rollout; r != nil && r.Surge != nil && !*r.Surge {
-		return false
+	if r := valkey.Spec.Rollout; r != nil && r.Surge != nil {
+		return *r.Surge
 	}
-	return true
+	return replicaCount(valkey) == 0
+}
+
+// surgePodCount is how many surge pods a rollout starts: one per main pod
+// without replicas (each takes its pod's shard over), one per shard with
+// them (each is an extra replica).
+func surgePodCount(valkey *hyperv1.Valkey, main *appsv1.StatefulSet) int32 {
+	if replicaCount(valkey) > 0 {
+		return shardCount(valkey)
+	}
+	if main.Spec.Replicas != nil {
+		return *main.Spec.Replicas
+	}
+	return 0
 }
 
 // surgeInProgress reports whether a surge rollout is under way: the surge
@@ -93,16 +126,19 @@ func (r *ValkeyReconciler) startSurge(ctx context.Context, valkey *hyperv1.Valke
 	if err := r.Create(ctx, svc); err != nil && !apierrors.IsAlreadyExists(err) {
 		return err
 	}
-	sts := surgeStatefulSet(valkey, main)
+	sts := surgeStatefulSet(valkey, main, surgePodCount(valkey, main))
 	if err := controllerutil.SetControllerReference(valkey, sts, r.Scheme); err != nil {
 		return err
 	}
 	if err := r.Create(ctx, sts); err != nil && !apierrors.IsAlreadyExists(err) {
 		return err
 	}
+	why := "so every shard can fail over during the rollout"
+	if replicaCount(valkey) > 0 {
+		why = "so no shard is a copy short during the rollout"
+	}
 	r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Surge", "Rollout", "%s",
-		fmt.Sprintf("Starting %d temporary pods (%s) so every shard can fail over during the rollout",
-			*sts.Spec.Replicas, sts.Name))
+		fmt.Sprintf("Starting %d temporary pods (%s) %s", *sts.Spec.Replicas, sts.Name, why))
 	return nil
 }
 
@@ -127,11 +163,12 @@ func surgeService(valkey *hyperv1.Valkey) *corev1.Service {
 	}
 }
 
-// surgeStatefulSet builds the surge StatefulSet: the main pod template with
-// the surge component label, data on an emptyDir and its hostname under the
-// surge Service. It is never updated: OnDelete keeps its pods (which may
-// hold every primary) from being rolled by a later template change.
-func surgeStatefulSet(valkey *hyperv1.Valkey, main *appsv1.StatefulSet) *appsv1.StatefulSet {
+// surgeStatefulSet builds the surge StatefulSet of `replicas` pods: the main
+// pod template with the surge component label, data on an emptyDir and its
+// hostname under the surge Service. It is never updated: OnDelete keeps its
+// pods (which may hold every primary) from being rolled by a later template
+// change.
+func surgeStatefulSet(valkey *hyperv1.Valkey, main *appsv1.StatefulSet, replicas int32) *appsv1.StatefulSet {
 	tmpl := main.Spec.Template.DeepCopy()
 	sel := componentSelector(valkey, ValkeySurge)
 	tmpl.Labels = mergeLabels(tmpl.Labels, sel)
@@ -152,10 +189,6 @@ func surgeStatefulSet(valkey *hyperv1.Valkey, main *appsv1.StatefulSet) *appsv1.
 		for i, arg := range c.Command {
 			c.Command[i] = strings.Replace(arg, "."+valkey.Name+"-headless.", "."+surgeName(valkey)+"-headless.", 1)
 		}
-	}
-	replicas := int32(0)
-	if main.Spec.Replicas != nil {
-		replicas = *main.Spec.Replicas
 	}
 	return &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
@@ -186,7 +219,8 @@ const (
 	surgeFailover
 	// surgeForget: every node that knows id forgets it.
 	surgeForget
-	// surgeLower: lower the main StatefulSet's partition by one.
+	// surgeLower: lower the main StatefulSet's partition by one (with
+	// replicas: replace the next pod as a rollout without surge pods does).
 	surgeLower
 	// surgeDelete: delete the surge StatefulSet and Service.
 	surgeDelete
@@ -380,7 +414,15 @@ func (r *ValkeyReconciler) reconcileSurge(ctx context.Context, valkey *hyperv1.V
 		return requeue, nil
 	}
 
-	step := planSurge(byOrdinal(mainNodes, mainCount), byOrdinal(surgeNodes, surgeCount), updated, int(partition))
+	// The surge StatefulSet's size says which kind of surge this is: one pod
+	// per main pod, or one per shard of a cluster with replicas.
+	withReplicas := surgeCount < mainCount
+	var step surgeStep
+	if withReplicas {
+		step = planReplicaSurge(byOrdinal(mainNodes, mainCount), byOrdinal(surgeNodes, surgeCount), updated, int(partition))
+	} else {
+		step = planSurge(byOrdinal(mainNodes, mainCount), byOrdinal(surgeNodes, surgeCount), updated, int(partition))
+	}
 	all := make([]*valkeyNode, 0, len(mainNodes)+len(surgeNodes))
 	for _, n := range mainNodes {
 		all = append(all, n)
@@ -388,7 +430,29 @@ func (r *ValkeyReconciler) reconcileSurge(ctx context.Context, valkey *hyperv1.V
 	for _, n := range surgeNodes {
 		all = append(all, n)
 	}
+	if withReplicas && step.action == surgeLower {
+		return r.stepReplicaSurge(ctx, valkey, sts, partition)
+	}
 	return r.runSurgeStep(ctx, valkey, step, all, sts, surgeSts, partition)
+}
+
+// stepReplicaSurge replaces the next main pod of a surge rollout with
+// replicas, through the same gate and handover as a rollout without surge
+// pods.
+func (r *ValkeyReconciler) stepReplicaSurge(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet, partition int32) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+	requeue := ctrl.Result{RequeueAfter: 3 * time.Second}
+	reason, err := r.rolloutBlocked(ctx, valkey, sts, partition)
+	if err == nil && reason == "" {
+		reason, err = r.stepRollout(ctx, valkey, sts, partition)
+	}
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if reason != "" {
+		logger.Info("surge rollout waiting", "partition", partition, "reason", reason)
+	}
+	return requeue, nil
 }
 
 // runSurgeStep carries out one planned step and says when to come back.
@@ -456,4 +520,147 @@ func (r *ValkeyReconciler) runSurgeStep(ctx context.Context, valkey *hyperv1.Val
 			fmt.Sprintf("Rollout complete; removing the temporary pods (%s)", surgeSts.Name))
 	}
 	return requeue, nil
+}
+
+// planReplicaSurge returns the next step of a surge rollout of a cluster with
+// replicas. main and surge are indexed by ordinal (nil for a missing pod);
+// surge pod j is an extra replica of shard j, the shards ordered by their
+// first slot. updated says which main pods run the new template, and
+// partition is the main StatefulSet's.
+func planReplicaSurge(main, surge []*valkeyNode, updated map[string]bool, partition int) surgeStep { // nolint:gocyclo
+	ownsSlots := func(v *valkeyNode) bool { return v.isPrimary() && len(v.slots) > 0 }
+	for j, m := range main {
+		if m == nil || !m.connected {
+			return waitFor("main pod %d is not reachable", j)
+		}
+	}
+	allUpdated := partition == 0
+	for _, m := range main {
+		if !updated[m.name] {
+			allUpdated = false
+		}
+	}
+	for j, s := range surge {
+		if s == nil || !s.connected {
+			return waitFor("surge pod %d is not reachable", j)
+		}
+	}
+	all := make([]*valkeyNode, 0, len(main)+len(surge))
+	all = append(all, main...)
+	all = append(all, surge...)
+
+	// Every node and the first primary know each other; gossip spreads the
+	// rest.
+	var anchor *valkeyNode
+	for _, v := range all {
+		if ownsSlots(v) {
+			anchor = v
+			break
+		}
+	}
+	if anchor == nil {
+		return waitFor("no node owns slots")
+	}
+	knows := func(a, b *valkeyNode) bool { return a.knownIDs[b.id] || a.knownIPs[b.ip] }
+	for _, v := range all {
+		if v == anchor {
+			continue
+		}
+		if !knows(anchor, v) {
+			return surgeStep{action: surgeMeet, node: anchor, peer: v}
+		}
+		if !knows(v, anchor) {
+			return surgeStep{action: surgeMeet, node: v, peer: anchor}
+		}
+	}
+	// Forget the IDs no current pod has: a main pod that came back empty on
+	// emptyDir has a new ID, and its old one would linger as a failed node.
+	live := map[string]bool{}
+	for _, v := range all {
+		live[v.id] = true
+	}
+	for _, v := range all {
+		for id := range v.knownIDs {
+			if !live[id] && id != v.primary {
+				return surgeStep{action: surgeForget, id: id}
+			}
+		}
+	}
+
+	primaries := make([]*valkeyNode, 0)
+	for _, v := range all {
+		if ownsSlots(v) {
+			primaries = append(primaries, v)
+		}
+	}
+	if len(primaries) != len(surge) {
+		return waitFor("%d primaries, want %d", len(primaries), len(surge))
+	}
+	sort.Slice(primaries, func(a, b int) bool { return firstSlot(primaries[a]) < firstSlot(primaries[b]) })
+
+	// A main pod that came back empty joins the shard with the fewest main
+	// replicas.
+	for _, m := range main {
+		if !m.isPrimary() || ownsSlots(m) {
+			continue
+		}
+		var to *valkeyNode
+		least := 0
+		for _, p := range primaries {
+			n := 0
+			for _, o := range main {
+				if o.primary == p.id {
+					n++
+				}
+			}
+			if to == nil || n < least {
+				to, least = p, n
+			}
+		}
+		return surgeStep{action: surgeReplicate, node: m, peer: to}
+	}
+	// A surge pod an unplanned failover promoted hands its shard back to a
+	// main replica; surgeDelete never removes a primary.
+	for _, s := range surge {
+		if !ownsSlots(s) {
+			continue
+		}
+		if to := failoverCandidate(s, main, updated); to != nil {
+			return surgeStep{action: surgeFailover, node: to}
+		}
+		return waitFor("%s owns slots and has no synced main replica to fail back to", s.name)
+	}
+	if !allUpdated {
+		for j, s := range surge {
+			if s.primary != primaries[j].id {
+				return surgeStep{action: surgeReplicate, node: s, peer: primaries[j]}
+			}
+		}
+	}
+	// Once every main pod is rolled, the surge pods are about to go: only
+	// the main replicas must hold a full copy, so a surge replica stuck
+	// re-syncing (or with its link down) does not hold up surgeDelete.
+	syncing := all
+	if allUpdated {
+		syncing = main
+	}
+	for _, v := range syncing {
+		if !v.isPrimary() && !v.synced {
+			return waitFor("%s is still syncing", v.name)
+		}
+	}
+	if allUpdated {
+		// Rolled, and every shard is served and fully copied by main pods.
+		return surgeStep{action: surgeDelete}
+	}
+	return surgeStep{action: surgeLower}
+}
+
+// firstSlot is the lowest slot a node owns.
+func firstSlot(v *valkeyNode) int {
+	first := clusterSlots
+	for _, r := range v.slots {
+		first = min(first, r.start)
+	}
+	return first
 }
