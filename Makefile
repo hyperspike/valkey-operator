@@ -280,8 +280,10 @@ OPERATOR_SDK_SHA256_darwin_arm64 := 098ae8b9dbe7dfd557e8e7ed0f1996736922dd4b9846
 helm-gen: manifests kustomize helmify ## Generate Helm chart from Kustomize manifests
 	$Qcd config/manager && $(KUSTOMIZE) edit set image controller=${IMG_CONTROLLER}
 	$Q$(KUSTOMIZE) build config/default | $(HELMIFY) -crd-dir valkey-operator
-	$Qsed s@\\\(app.kubernetes.io/name\\\)@\'\\\1\'@ -i valkey-operator/templates/deployment.yaml
-	$Qsed s@\\\(app.kubernetes.io/instance\\\)@\'\\\1\'@ -i valkey-operator/templates/deployment.yaml
+	@# Some helmify versions drop the quotes around the downward API label keys;
+	@# re-add them only when missing (the old unconditional sed doubled them, #446).
+	$Qsed -E "s@labels\[(app\.kubernetes\.io/(name|instance))\]@labels['\1']@" valkey-operator/templates/deployment.yaml > valkey-operator/templates/deployment.yaml.tmp && mv valkey-operator/templates/deployment.yaml.tmp valkey-operator/templates/deployment.yaml
+	$Qif grep -n "''" valkey-operator/templates/deployment.yaml; then echo "helm-gen: doubled quotes in deployment.yaml"; exit 1; fi
 	$Qawk '/serviceAccountName:/{print "      {{- with .Values.controllerManager.imagePullSecrets }}";print "      imagePullSecrets:";print "        {{- toYaml . | nindent 8 }}";print "      {{- end }}"}{print}' valkey-operator/templates/deployment.yaml > valkey-operator/templates/deployment.yaml.tmp && mv valkey-operator/templates/deployment.yaml.tmp valkey-operator/templates/deployment.yaml
 
 helm-package: helm-gen helm ## Package Helm chart
