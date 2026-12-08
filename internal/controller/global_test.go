@@ -10,6 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -296,10 +297,13 @@ func serviceExportFixture(t *testing.T, mcs bool) (*ValkeyReconciler, client.Cli
 	if err := hyperv1.AddToScheme(s); err != nil {
 		t.Fatal(err)
 	}
-	mapper := meta.NewDefaultRESTMapper(nil)
+	// Like discovery, the mapper knows which version of each group is
+	// preferred.
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{hyperv1.GroupVersion,
+		{Group: serviceExportGK.Group, Version: "v1beta1"}})
 	mapper.Add(hyperv1.GroupVersion.WithKind("ValkeyGlobal"), meta.RESTScopeNamespace)
 	if mcs {
-		mapper.Add(serviceExportGVK, meta.RESTScopeNamespace)
+		mapper.Add(serviceExportGK.WithVersion("v1beta1"), meta.RESTScopeNamespace)
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithRESTMapper(mapper).WithObjects(vk, g).
 		WithStatusSubresource(&hyperv1.ValkeyGlobal{}).Build()
@@ -332,7 +336,7 @@ func TestUpsertServiceExport(t *testing.T) {
 		t.Fatalf("with MCS: %v", err)
 	}
 	export := &unstructured.Unstructured{}
-	export.SetGroupVersionKind(serviceExportGVK)
+	export.SetGroupVersionKind(serviceExportGK.WithVersion("v1beta1"))
 	if err := c.Get(ctx, client.ObjectKey{Name: "cache-headless", Namespace: "cache"}, export); err != nil {
 		t.Fatalf("ServiceExport not created: %v", err)
 	}

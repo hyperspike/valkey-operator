@@ -232,10 +232,12 @@ func (r *ValkeyReconciler) globalCondition(ctx context.Context, g *globalContext
 	})
 }
 
-// serviceExportGVK is the MCS API's ServiceExport. It is handled
-// unstructured, so the operator neither depends on the MCS API module nor
-// needs its CRD installed.
-var serviceExportGVK = schema.GroupVersionKind{Group: "multicluster.x-k8s.io", Version: "v1alpha1", Kind: "ServiceExport"}
+// serviceExportGK is the MCS API's ServiceExport. It is handled
+// unstructured, in whichever version the API server prefers (v1beta1 with
+// Cilium 1.20's MCS-API, v1alpha1 on older implementations), so the
+// operator neither depends on the MCS API module nor needs its CRD
+// installed.
+var serviceExportGK = schema.GroupKind{Group: "multicluster.x-k8s.io", Kind: "ServiceExport"}
 
 // upsertServiceExport exports this member's headless Service to the
 // clusterset, so the other members resolve
@@ -247,7 +249,8 @@ func (r *ValkeyReconciler) upsertServiceExport(ctx context.Context, valkey *hype
 		Reason: "Exported", Message: "ServiceExport " + valkey.Name + "-headless exists"}
 	defer func() { r.globalCondition(ctx, g, cond) }()
 
-	if _, err := r.RESTMapper().RESTMapping(serviceExportGVK.GroupKind(), serviceExportGVK.Version); err != nil {
+	mapping, err := r.RESTMapper().RESTMapping(serviceExportGK)
+	if err != nil {
 		if meta.IsNoMatchError(err) {
 			cond.Status, cond.Reason = metav1.ConditionFalse, "MCSNotInstalled"
 			cond.Message = "the MCS API (ServiceExport) is not installed: give the members' seeds as addresses"
@@ -256,7 +259,7 @@ func (r *ValkeyReconciler) upsertServiceExport(ctx context.Context, valkey *hype
 		return err
 	}
 	export := &unstructured.Unstructured{}
-	export.SetGroupVersionKind(serviceExportGVK)
+	export.SetGroupVersionKind(mapping.GroupVersionKind)
 	export.SetName(valkey.Name + "-headless")
 	export.SetNamespace(valkey.Namespace)
 	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, export, func() error {
