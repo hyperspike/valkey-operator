@@ -22,6 +22,16 @@ jobs:
       run: go version
     - name: Build it
       run: make V=1
+  bundle:
+    runs-on: ubuntu-26.04
+    steps:
+    - uses: actions/checkout@v6
+    - name: Setup Go
+      uses: actions/setup-go@v7
+      with:
+        go-version-file: go.mod
+    - name: Generate and validate the OLM bundle
+      run: make bundle V=1
   build-operator-container:
     runs-on: ubuntu-26.04
     steps:

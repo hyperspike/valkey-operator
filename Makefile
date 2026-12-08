@@ -245,6 +245,7 @@ GOLANGCI_LINT ?= $(LOCALBIN)/golangci-lint-$(GOLANGCI_LINT_VERSION)
 HELMIFY ?= $(LOCALBIN)/helmify-$(HELMIFY_VERSION)
 HELM ?= $(LOCALBIN)/helm-$(HELM_VERSION)
 GOSEC ?= $(LOCALBIN)/gosec-$(GOSEC_VERSION)
+OPERATOR_SDK ?= $(LOCALBIN)/operator-sdk-$(OPERATOR_SDK_VERSION)
 
 ## Tool Versions
 KUSTOMIZE_VERSION ?= v5.8.2
@@ -254,6 +255,7 @@ GOLANGCI_LINT_VERSION ?= v2.15.0
 HELMIFY_VERSION ?= v0.4.20
 HELM_VERSION ?= v3.22.1
 GOSEC_VERSION ?= v2.30.0
+OPERATOR_SDK_VERSION ?= v1.42.3
 
 helm-gen: manifests kustomize helmify ## Generate Helm chart from Kustomize manifests
 	$Qcd config/manager && $(KUSTOMIZE) edit set image controller=${IMG_CONTROLLER}
@@ -280,6 +282,40 @@ helm-index: helm ## Merge the packaged chart into $(HELM_INDEX_DIR)/index.yaml (
 	$Q$(HELM) repo index .helm-index --url $(HELM_REPO_URL) --merge $(HELM_INDEX_DIR)/index.yaml
 	$Qcp .helm-index/index.yaml $(HELM_INDEX_DIR)/index.yaml
 	$Qrm -rf .helm-index
+
+##@ OLM Bundle
+
+# OLM needs a semver bundle version: a release tag without its leading v, or
+# 0.0.0-<sha> for an untagged commit.
+BUNDLE_VERSION ?= $(if $(filter v%,$(VERSION)),$(patsubst v%,%,$(VERSION)),0.0.0-$(SHA))
+BUNDLE_CHANNELS ?= alpha
+BUNDLE_DEFAULT_CHANNEL ?= alpha
+BUNDLE_IMG ?= $(REGISTRY)/valkey-operator-bundle:$(VERSION)
+BUNDLE_GEN_FLAGS ?= -q --overwrite --version $(BUNDLE_VERSION) \
+	--channels=$(BUNDLE_CHANNELS) --default-channel=$(BUNDLE_DEFAULT_CHANNEL)
+# USE_IMAGE_DIGESTS=true pins the bundle's images by digest instead of tag.
+USE_IMAGE_DIGESTS ?= false
+ifeq ($(USE_IMAGE_DIGESTS), true)
+	BUNDLE_GEN_FLAGS += --use-image-digests
+endif
+
+.PHONY: bundle bundle-build bundle-push bundle-run
+bundle: manifests kustomize operator-sdk ## Generate the OLM bundle in bundle/ and validate it.
+	$Qcd config/manager && $(KUSTOMIZE) edit set image controller=$(IMG_CONTROLLER)
+	$Q$(KUSTOMIZE) build config/manifests | $(OPERATOR_SDK) generate bundle $(BUNDLE_GEN_FLAGS)
+	$Qsed -e 's@containerImage: .*@containerImage: $(IMG_CONTROLLER)@' \
+		bundle/manifests/valkey-operator.clusterserviceversion.yaml > bundle/csv.tmp \
+		&& mv bundle/csv.tmp bundle/manifests/valkey-operator.clusterserviceversion.yaml
+	$Q$(OPERATOR_SDK) bundle validate ./bundle --select-optional suite=operatorframework
+
+bundle-build: ## Build the bundle image (run make bundle first).
+	$(CONTAINER_TOOL) build -f bundle.Dockerfile -t $(BUNDLE_IMG) .
+
+bundle-push: ## Push the bundle image.
+	$(CONTAINER_TOOL) push $(BUNDLE_IMG)
+
+bundle-run: operator-sdk ## Install the pushed bundle image into the current cluster through OLM.
+	$(OPERATOR_SDK) run bundle $(BUNDLE_IMG) --namespace valkey-operator-system
 
 .PHONY: tunnel registry-proxy prometheus-proxy
 tunnel: ## turn on minikube's tunnel to test ingress and get UI access
@@ -324,6 +360,17 @@ $(HELM): $(LOCALBIN)
 gosec-bin: $(GOSEC) ## Download gosec locally if necessary.
 $(GOSEC): $(LOCALBIN)
 	$(call go-install-tool,$(GOSEC),github.com/securego/gosec/v2/cmd/gosec,${GOSEC_VERSION})
+
+.PHONY: operator-sdk
+operator-sdk: $(OPERATOR_SDK) ## Download operator-sdk locally if necessary.
+$(OPERATOR_SDK): $(LOCALBIN)
+	@{ \
+	set -e ;\
+	echo "Downloading operator-sdk $(OPERATOR_SDK_VERSION)" ;\
+	os=$$(go env GOOS) ; arch=$$(go env GOARCH) ;\
+	curl -sSLfo $(OPERATOR_SDK) https://github.com/operator-framework/operator-sdk/releases/download/$(OPERATOR_SDK_VERSION)/operator-sdk_$${os}_$${arch} ;\
+	chmod +x $(OPERATOR_SDK) ;\
+	}
 
 # go-install-tool will 'go install' any package with custom target and name of binary, if it doesn't exist
 # $1 - target path with name of binary (ideally with version)

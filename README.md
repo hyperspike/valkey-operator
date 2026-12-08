@@ -356,6 +356,22 @@ helm install valkey-operator valkey-operator/valkey-operator --namespace valkey-
 Chart versions carry a `-chart` suffix, which Helm treats as a pre-release:
 pass `--version` (or `--devel`) or Helm won't find one.
 
+### OLM
+
+Each release publishes an [OLM](https://olm.operatorframework.io) bundle
+image, `ghcr.io/hyperspike/valkey-operator-bundle:<tag>`, and attaches the
+bundle manifests to the release as `valkey-operator-<tag>-bundle.tgz`. To
+install a bundle into a cluster that runs OLM:
+
+```sh
+LATEST=$(curl -s https://api.github.com/repos/hyperspike/valkey-operator/releases/latest | jq -cr .tag_name)
+operator-sdk run bundle ghcr.io/hyperspike/valkey-operator-bundle:$LATEST --namespace valkey-operator-system
+```
+
+The bundle installs the operator for all namespaces and runs it with
+`--install-crds=false`, since OLM manages the CRDs. `make bundle` generates
+and validates a bundle locally, in `bundle/`.
+
 ### Verifying the container image
 
 ```sh
