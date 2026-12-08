@@ -200,7 +200,7 @@ spec:
   group: workers
   create: true          # XGROUP CREATE ... MKSTREAM if the group is missing
   reap:
-    idleAfter: 10m      # stale after 10m without a command (0 turns this off)
+    idleAfter: 10m      # stale after 10m without a command (0s turns this off)
     podSelector:        # optional: also stale once no such pod exists
       matchLabels:
         app: worker
@@ -213,7 +213,17 @@ Every `interval` the operator lists the group's consumers. A consumer is stale
 when its `idle` time (the time since its last command, successful or not) is
 over `idleAfter`, or, with `podSelector`, when its name matches no selected
 pod's name, hostname or IP. It is never judged on `inactive`, which only moves
-on successful reads, so a healthy worker polling a quiet stream is kept.
+on successful reads, so a worker that keeps polling a quiet stream is kept.
+
+`idle` counts from when the consumer's last command was issued, so it keeps
+growing while a client sits blocked in `XREADGROUP` or works on an entry.
+Make `idleAfter` longer than your clients' `BLOCK` timeout and the longest
+they spend on one entry, and don't use `BLOCK 0`: a worker blocked or busy
+for longer than `idleAfter` is reaped, and its in-progress entries are moved
+to `claimTo`. With `podSelector`, a consumer is only reaped for matching no
+pod once it has been idle for 30s, and pods are read from the API server
+rather than the operator's cache, so a just-started worker isn't mistaken
+for a gone one.
 
 With `pending: claim`, a stale consumer's pending entries are moved to
 `claimTo` with `XCLAIM` before `XGROUP DELCONSUMER` deletes it, so no entry

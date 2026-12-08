@@ -270,10 +270,10 @@ func TestStreamGroupReapDocker(t *testing.T) { // nolint:gocyclo
 		s := newStreamTest(t, addr)
 		s.createGroup()
 		s.read("c", 1)
-		deleted, _, err := deleteConsumer(context.Background(), s.vc, s.stream, s.group,
+		kept, _, err := deleteConsumer(context.Background(), s.vc, s.stream, s.group,
 			streamConsumer{name: "c", idle: time.Hour}, true)
-		if err != nil || deleted {
-			t.Fatalf("deleteConsumer = %v, %v; want kept", deleted, err)
+		if err != nil || kept != keptActive {
+			t.Fatalf("deleteConsumer = %q, %v; want kept as %q", kept, err, keptActive)
 		}
 		if _, ok := s.consumers()["c"]; !ok {
 			t.Error("consumer c was deleted")

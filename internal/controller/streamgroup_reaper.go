@@ -128,14 +128,15 @@ type livePeers map[string]bool
 
 // staleConsumers returns the consumers to reap: those idle for longer than
 // idleAfter (when it is not 0), and, when live is set, those matching no
-// live pod. claimTo is never stale: it is ours, and it is idle by design.
-func staleConsumers(consumers []streamConsumer, idleAfter time.Duration, live livePeers, claimTo string) []streamConsumer {
+// live pod that have been idle for at least podGrace. claimTo is never
+// stale: it is ours, and it is idle by design.
+func staleConsumers(consumers []streamConsumer, idleAfter time.Duration, live livePeers, podGrace time.Duration, claimTo string) []streamConsumer {
 	var out []streamConsumer
 	for _, c := range consumers {
 		if c.name == claimTo {
 			continue
 		}
-		if (idleAfter > 0 && c.idle > idleAfter) || (live != nil && !live[c.name]) {
+		if (idleAfter > 0 && c.idle > idleAfter) || (live != nil && !live[c.name] && c.idle >= podGrace) {
 			out = append(out, c)
 		}
 	}
@@ -159,8 +160,11 @@ func consumerPending(ctx context.Context, vc valkeyClient.Client, stream, group,
 	out := make([]pendingEntry, 0, len(entries))
 	for _, e := range entries {
 		fields, err := e.ToArray()
-		if err != nil || len(fields) < 3 {
-			return nil, fmt.Errorf("parsing XPENDING entry: %v", err)
+		if err != nil {
+			return nil, fmt.Errorf("parsing XPENDING entry: %w", err)
+		}
+		if len(fields) < 3 {
+			return nil, fmt.Errorf("parsing XPENDING entry: got %d fields, want at least 3", len(fields))
 		}
 		id, err := fields[0].ToString()
 		if err != nil {
@@ -195,7 +199,8 @@ func claimPending(ctx context.Context, vc valkeyClient.Client, stream, group, co
 		if len(batch) == 0 {
 			return claimed, true, nil
 		}
-		if slices.Equal(batch, last) {
+		// Compare the IDs only: the idle times grow between calls.
+		if slices.EqualFunc(batch, last, func(a, b pendingEntry) bool { return a.id == b.id }) {
 			return claimed, false, errClaimStalled
 		}
 		minIdle := batch[0].idle
@@ -216,27 +221,35 @@ func claimPending(ctx context.Context, vc valkeyClient.Client, stream, group, co
 	return claimed, false, nil
 }
 
+// Reasons deleteConsumer keeps a consumer.
+const (
+	keptGone    = "already deleted"
+	keptActive  = "active again"
+	keptPending = "received pending entries after the claim"
+)
+
 // deleteConsumer runs XGROUP DELCONSUMER after checking, once more, that the
 // consumer has stayed idle since it was judged stale (its idle time did not
 // go down) and, when requireEmpty, that it holds no pending entries. It
-// returns whether the consumer was deleted, and the number of pending
-// entries Valkey dropped with it.
-func deleteConsumer(ctx context.Context, vc valkeyClient.Client, stream, group string, stale streamConsumer, requireEmpty bool) (deleted bool, dropped int64, err error) {
+// returns why the consumer was not deleted ("" when it was), and the number
+// of pending entries Valkey dropped with it.
+func deleteConsumer(ctx context.Context, vc valkeyClient.Client, stream, group string, stale streamConsumer, requireEmpty bool) (kept string, dropped int64, err error) {
 	consumers, err := streamConsumers(ctx, vc, stream, group)
 	if err != nil {
-		return false, 0, err
+		return "", 0, err
 	}
 	i := slices.IndexFunc(consumers, func(c streamConsumer) bool { return c.name == stale.name })
-	if i < 0 {
-		// Someone else deleted it.
-		return false, 0, nil
-	}
-	if now := consumers[i]; now.idle < stale.idle || (requireEmpty && now.pending > 0) {
-		return false, 0, nil
+	switch {
+	case i < 0:
+		return keptGone, 0, nil
+	case consumers[i].idle < stale.idle:
+		return keptActive, 0, nil
+	case requireEmpty && consumers[i].pending > 0:
+		return keptPending, 0, nil
 	}
 	dropped, err = vc.Do(ctx, vc.B().Arbitrary("XGROUP", "DELCONSUMER").Keys(stream).Args(group, stale.name).Build()).AsInt64()
 	if err != nil {
-		return false, 0, err
+		return "", 0, err
 	}
-	return true, dropped, nil
+	return "", dropped, nil
 }

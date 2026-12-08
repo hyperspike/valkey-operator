@@ -56,6 +56,10 @@ const (
 	defaultStreamClaimTo      = "reaper"
 	streamGroupNotReadyRetry  = 30 * time.Second
 	streamGroupPartialRequeue = time.Second
+	// defaultStreamPodGrace is how long a consumer must have been idle
+	// before it can be reaped for matching no pod. It covers a pod whose IP
+	// or hostname reaches the API server after the pod has started reading.
+	defaultStreamPodGrace = 30 * time.Second
 )
 
 // streamGroupLabels are the labels of the stream metrics: the
@@ -87,7 +91,13 @@ type ValkeyStreamGroupReconciler struct {
 	client.Client
 	Scheme   *runtime.Scheme
 	Recorder events.EventRecorder
+	// APIReader reads pods straight from the API server: the cache can lag,
+	// and a just-started pod missing from it would have its consumer reaped.
+	// When nil, the Client is used.
+	APIReader client.Reader
 
+	// podGrace replaces defaultStreamPodGrace in tests.
+	podGrace *time.Duration
 	// dial replaces connect in tests.
 	dial func(ctx context.Context, valkey *hyperv1.Valkey) (valkeyClient.Client, error)
 }
@@ -101,6 +111,9 @@ func (r *ValkeyStreamGroupReconciler) Reconcile(ctx context.Context, req ctrl.Re
 
 	sg := &hyperv1.ValkeyStreamGroup{}
 	if err := r.Get(ctx, req.NamespacedName, sg); err != nil {
+		if apierrors.IsNotFound(err) {
+			deleteStreamGroupMetrics(req.Namespace, req.Name)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	orig := sg.DeepCopy()
@@ -121,6 +134,14 @@ func (r *ValkeyStreamGroupReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		logger.Error(err, "failed to reconcile stream group", "stream", sg.Spec.Stream, "group", sg.Spec.Group)
 	}
 	return result, nil
+}
+
+// deleteStreamGroupMetrics drops the metric series of a deleted
+// ValkeyStreamGroup.
+func deleteStreamGroupMetrics(namespace, name string) {
+	for _, c := range []*prometheus.CounterVec{streamConsumersReaped, streamPendingReclaimed, streamPendingDropped} {
+		c.DeleteLabelValues(namespace, name)
+	}
 }
 
 func durationOr(d *metav1.Duration, def time.Duration) time.Duration {
@@ -178,9 +199,11 @@ func (r *ValkeyStreamGroupReconciler) reconcileGroup(ctx context.Context, sg *hy
 		return retry, notReady(reasonReapFailed, "listing consumers: %v", err), err
 	}
 
-	// The pods are listed after the consumers, never before: a pod that
-	// starts in between has a consumer we haven't seen, rather than a
-	// consumer we'd reap for lack of its pod.
+	// The pods are listed after the consumers, never before, and from the
+	// API server rather than the cache: a pod that starts in between has a
+	// consumer we haven't seen, rather than a consumer we'd reap for lack of
+	// its pod. A consumer must also have been idle for podGrace, in case its
+	// pod's IP or hostname is not reported yet.
 	var live livePeers
 	if sel := sg.Spec.Reap.PodSelector; sel != nil {
 		if live, err = r.livePeers(ctx, sg.Namespace, sel); err != nil {
@@ -193,7 +216,11 @@ func (r *ValkeyStreamGroupReconciler) reconcileGroup(ctx context.Context, sg *hy
 		claimTo = defaultStreamClaimTo
 	}
 	claim := sg.Spec.Reap.Pending != hyperv1.PendingDrop
-	stale := staleConsumers(consumers, durationOr(sg.Spec.Reap.IdleAfter, defaultStreamIdleAfter), live, claimTo)
+	podGrace := defaultStreamPodGrace
+	if r.podGrace != nil {
+		podGrace = *r.podGrace
+	}
+	stale := staleConsumers(consumers, durationOr(sg.Spec.Reap.IdleAfter, defaultStreamIdleAfter), live, podGrace, claimTo)
 
 	var errs []error
 	partial := false
@@ -248,12 +275,13 @@ func (r *ValkeyStreamGroupReconciler) reap(ctx context.Context, sg *hyperv1.Valk
 		}
 	}
 
-	deleted, dropped, err := deleteConsumer(ctx, vc, stream, group, c, claim)
-	if err != nil || !deleted {
-		if err == nil {
-			logger.Info("stale consumer became active again, keeping it", "consumer", c.name)
-		}
+	kept, dropped, err := deleteConsumer(ctx, vc, stream, group, c, claim)
+	if err != nil {
 		return true, err
+	}
+	if kept != "" {
+		logger.Info("not deleting stale consumer", "consumer", c.name, "reason", kept)
+		return true, nil
 	}
 	now := metav1.Now()
 	sg.Status.Reaped++
@@ -281,7 +309,11 @@ func (r *ValkeyStreamGroupReconciler) livePeers(ctx context.Context, namespace s
 		return nil, err
 	}
 	pods := &corev1.PodList{}
-	if err := r.List(ctx, pods, client.InNamespace(namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	if err := reader.List(ctx, pods, client.InNamespace(namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
 		return nil, err
 	}
 	live := livePeers{}

@@ -46,9 +46,15 @@ func TestStaleConsumers(t *testing.T) {
 		{"nothing stale with idle off and no selector", 0, nil, []string{}},
 		{"empty selector match reaps all but claimTo", 0, livePeers{}, []string{"old", "fresh", "10.0.0.7", "gone"}},
 	}
+	t.Run("pod grace keeps recently active consumers", func(t *testing.T) {
+		got := names(staleConsumers(consumers, 0, livePeers{}, time.Minute, "reaper"))
+		if want := []string{"old"}; !slices.Equal(got, want) {
+			t.Errorf("stale = %v, want %v", got, want)
+		}
+	})
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := names(staleConsumers(consumers, tt.idleAfter, tt.live, "reaper")); !slices.Equal(got, tt.want) {
+			if got := names(staleConsumers(consumers, tt.idleAfter, tt.live, 0, "reaper")); !slices.Equal(got, tt.want) {
 				t.Errorf("stale = %v, want %v", got, tt.want)
 			}
 		})
@@ -66,7 +72,8 @@ func streamGroupFixture(t *testing.T, objs ...client.Object) (*ValkeyStreamGroup
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).
 		WithStatusSubresource(&hyperv1.Valkey{}, &hyperv1.ValkeyStreamGroup{}).Build()
-	return &ValkeyStreamGroupReconciler{Client: c, Scheme: s, Recorder: events.NewFakeRecorder(100)}, c
+	noGrace := time.Duration(0)
+	return &ValkeyStreamGroupReconciler{Client: c, Scheme: s, Recorder: events.NewFakeRecorder(100), podGrace: &noGrace}, c
 }
 
 func testStreamGroup(spec hyperv1.ValkeyStreamGroupSpec) *hyperv1.ValkeyStreamGroup {

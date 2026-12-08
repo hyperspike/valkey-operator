@@ -45,8 +45,12 @@ type StreamReapSpec struct {
 	// IdleAfter is how long a consumer may go without issuing a command
 	// against the group (XINFO CONSUMERS "idle") before it is stale. It is
 	// never judged on "inactive", which only advances on successful reads, so
-	// a healthy consumer polling a quiet stream is not reaped. 0 turns the
-	// idle check off, leaving only podSelector.
+	// a consumer that keeps polling a quiet stream is not reaped. The idle
+	// time counts from when a command was issued, so it keeps growing while
+	// a client is blocked in XREADGROUP or busy with an entry: IdleAfter must
+	// be longer than the clients' BLOCK timeout (never BLOCK 0) and than the
+	// longest time they spend on an entry. "0s" turns the idle check off,
+	// leaving only podSelector.
 	// +kubebuilder:default:="10m"
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="idleAfter must not be negative"
 	// +optional
