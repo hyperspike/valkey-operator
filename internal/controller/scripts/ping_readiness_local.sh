@@ -43,3 +43,49 @@ if [ ! -f "$VALKEY_STATUS_FILE" ] && [ "$nodes" != "1" ]; then
     touch "$VALKEY_STATUS_FILE"
   fi
 fi
+
+# Once per server process (keyed on its run_id: /tmp outlives a container
+# restart), a node is only Ready when it serves its share of the data: a
+# primary that owns slots, or a replica whose sync with its primary has
+# finished. A pod that comes back empty (on emptyDir, or a new replica) is
+# then not Ready until it holds a full copy, so neither the StatefulSet nor a
+# drain paced by the PodDisruptionBudget moves on while it is the shard's only
+# missing copy. Liveness only pings, so a replica that cannot sync stays
+# NotReady rather than being restarted.
+VALKEY_SYNC_FILE=/tmp/.valkey_sync_check
+if [ "$nodes" != "1" ]; then
+  rc=0
+  info=$(timeout -s 15 $1 valkey-cli -h localhost -p $VALKEY_PORT_NUMBER INFO server replication | tr -d '\r') || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "info: $rc"
+    exit 1
+  fi
+  run_id=$(echo "$info" | sed -n 's/^run_id://p')
+  if [ ! -f "$VALKEY_SYNC_FILE" ] || [ "$(cat "$VALKEY_SYNC_FILE")" != "$run_id" ]; then
+    case "$(echo "$info" | sed -n 's/^role://p')" in
+      master)
+        # CLUSTER NODES fields 9 and on are the slots a node owns.
+        slots=$(timeout -s 15 $1 valkey-cli -h localhost -p $VALKEY_PORT_NUMBER CLUSTER NODES | tr -d '\r' | awk '/myself/ { print NF - 8 }') || true
+        if [ "${slots:-0}" -le 0 ]; then
+          echo "primary owns no slots"
+          exit 1
+        fi
+        ;;
+      slave)
+        if ! echo "$info" | grep -q '^master_link_status:up$'; then
+          echo "no link to the primary"
+          exit 1
+        fi
+        if ! echo "$info" | grep -q '^master_sync_in_progress:0$'; then
+          echo "sync in progress"
+          exit 1
+        fi
+        ;;
+      *)
+        echo "unknown role"
+        exit 1
+        ;;
+    esac
+    echo "$run_id" > "$VALKEY_SYNC_FILE"
+  fi
+fi

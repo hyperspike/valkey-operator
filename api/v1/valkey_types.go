@@ -263,15 +263,23 @@ type ValkeySpec struct {
 
 // RolloutSpec configures how pod template changes are rolled out.
 type RolloutSpec struct {
-	// Surge, for a cluster with no replicas, starts a temporary emptyDir
-	// replica of every primary (a separate <name>-surge StatefulSet on the
-	// new pod template), fails each shard over to it, rolls the pods, fails
-	// back and removes the temporary pods. Each shard then only pauses for a
-	// graceful failover instead of being down while its pod restarts. It
-	// doubles the pods (and their resource requests) while the rollout runs.
-	// Set it to false to roll the pods one at a time instead. It has no effect
-	// with replicas, which are failed over to directly, or with external
-	// access, whose clients can't reach the temporary pods. Defaults to true.
+	// Surge starts temporary emptyDir pods (a separate <name>-surge
+	// StatefulSet on the new pod template) for the length of a rollout, and
+	// removes them once it is done.
+	//
+	// Without replicas there is one per pod: each shard is failed over to
+	// its temporary copy, its pod rolled, and failed back, so the shard only
+	// pauses for a graceful failover instead of being down while its pod
+	// restarts. This is the default; set it to false to roll the pods one at
+	// a time instead.
+	//
+	// With replicas, setting it to true adds one temporary replica per
+	// shard, so no shard drops below replicas+1 copies while its pods are
+	// rolled. It is off by default: replicas are failed over to directly.
+	//
+	// It doubles the pods (and their resource requests) without replicas,
+	// adds one per shard with them, and has no effect with external access,
+	// whose clients can't reach the temporary pods.
 	// +optional
 	Surge *bool `json:"surge,omitempty"`
 }

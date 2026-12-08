@@ -8,9 +8,10 @@
   2. CLUSTER MEET and K8S redisness-probe after meet.
   3. Check that the node is in the cluster (e.g. using CLUSTER NODES).
   4. Migrate slots to it or start replicating from another node.
-  5. Rediness gate (on the pod) until a replica has finished loading/replicating.
+  5. ~~Rediness gate (on the pod) until a replica has finished loading/replicating.~~ Done ([#432](https://github.com/hyperspike/valkey-operator/issues/432)).
   6. Check that the node is part of the cluster and has slots
-* Upgrade, without impact on the redundancy:
+* ~~Upgrade, without impact on the redundancy:~~ Done ([#432](https://github.com/hyperspike/valkey-operator/issues/432)):
+  `spec.rollout.surge: true` adds a temporary replica per shard for the length of a rollout.
   1. Add one new upgraded pod and make it a replica of an existing primary.
   2. Upgrade all other replica nodes of this primary, one by one or a few at a time. (This can be done be removing an old and adding a new upgraded one in its place.)
   3. Trigger a manual failover to one of the replicas.
