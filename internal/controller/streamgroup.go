@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -233,7 +234,7 @@ func (r *ValkeyStreamGroupReconciler) reconcileGroup(ctx context.Context, sg *hy
 	}
 
 	if consumers, err = streamConsumers(ctx, vc, stream, group); err == nil {
-		sg.Status.Consumers = int32(len(consumers)) // nolint:gosec // a group can't hold 2^31 consumers
+		sg.Status.Consumers = int32(min(len(consumers), math.MaxInt32))
 		sg.Status.Pending = 0
 		for _, c := range consumers {
 			sg.Status.Pending += c.pending
