@@ -231,6 +231,11 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			return ctrl.Result{}, err
 		}
 	}
+	if global.loadBalancer() {
+		if err = r.upsertGlobalLBServices(ctx, valkey, global); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	if valkey.Spec.ServiceMonitor {
 		if err = r.upsertServiceMonitor(ctx, valkey); err != nil {
 			return ctrl.Result{}, err
@@ -339,7 +344,9 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 	// balanceNodes meets new pods and forgets removed ones, so it runs before
 	// checkState, which requires the cluster to know exactly the desired nodes.
-	if !standalone && externalType != LoadBalancer {
+	// It matches the addresses nodes list against pod IPs, which nodes that
+	// announce a LoadBalancer IP are never listed under.
+	if !standalone && externalType != LoadBalancer && !global.loadBalancer() {
 		if err := r.balanceNodes(ctx, valkey); err != nil {
 			return r.requeueIfNotReady(ctx, valkey, err)
 		}
@@ -528,6 +535,9 @@ func valkeyCommandFor(valkey *hyperv1.Valkey, global *globalContext) []string {
 			"--primaryauth", "$(VALKEY_PASSWORD)",
 		}
 	}
+	if global.loadBalancer() {
+		return globalLBCommand(valkey, global)
+	}
 	if global != nil {
 		return append(cmd, "--cluster-announce-hostname", "$(POD_NAME)."+global.localDomain(valkey))
 	}
@@ -536,6 +546,24 @@ func valkeyCommandFor(valkey *hyperv1.Valkey, global *globalContext) []string {
 			fmt.Sprintf("$(POD_NAME).%s-headless.%s.svc.%s", valkey.Name, valkey.Namespace, valkey.Spec.ClusterDomain))
 	}
 	return cmd
+}
+
+// globalLBCommand is the command of a member on network LoadBalancer: a
+// shell that reads the pod's LoadBalancer IP from the ConfigMap the operator
+// writes (absent until its Service has an address) and announces it from the
+// start, so that a restarted node never gossips its pod IP, which the other
+// members can't reach. The password is expanded by the shell, quoted, never
+// spliced into the script.
+func globalLBCommand(valkey *hyperv1.Valkey, global *globalContext) []string {
+	auth := `--protected-mode no`
+	if !valkey.Spec.AnonymousAuth {
+		auth = `--requirepass "$VALKEY_PASSWORD" --primaryauth "$VALKEY_PASSWORD"`
+	}
+	script := `ip=""; f="` + globalLBMountPath + `/$POD_NAME"; if [ -r "$f" ]; then read -r ip < "$f" || true; fi; ` +
+		`set -- ` + valkeyConfPath + ` ` + auth + ` --cluster-announce-hostname "$POD_NAME.` + global.localDomain(valkey) + `"; ` +
+		`if [ -n "$ip" ]; then set -- "$@" --cluster-announce-ip "$ip" --replica-announce-ip "$ip"; fi; ` +
+		`exec valkey-server "$@"`
+	return []string{"sh", "-c", script}
 }
 
 func labels(valkey *hyperv1.Valkey) map[string]string {
@@ -967,8 +995,15 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 
 	// With LoadBalancer external access the nodes announce the LoadBalancer
 	// IPs, so the address a peer is listed under is not its pod IP.
-	podIPAddrs := valkey.Spec.ExternalAccess == nil || !valkey.Spec.ExternalAccess.Enabled ||
-		valkey.Spec.ExternalAccess.Type != LoadBalancer
+	podIPAddrs := (valkey.Spec.ExternalAccess == nil || !valkey.Spec.ExternalAccess.Enabled ||
+		valkey.Spec.ExternalAccess.Type != LoadBalancer) && !global.loadBalancer()
+	// A global Valkey on network LoadBalancer: every node announces its
+	// LoadBalancer IP before anything meets another member.
+	if global.loadBalancer() {
+		if err := r.announceLoadBalancer(ctx, valkey, connectedNodes); err != nil {
+			return err
+		}
+	}
 
 	// ensure that all nodes in the cluster are connected to each other
 	for _, node := range connectedNodes {
@@ -1034,8 +1069,10 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	// A pod that is about to be removed may be left out while it is
 	// unreachable (crash-looping, say), but only when the reachable nodes own
 	// every slot between them: otherwise it may hold data that must move first.
-	// A satellite's nodes own no slots, so they can always be left out.
-	if len(unreachableRemoved) > 0 && (global == nil || global.home()) && !coversAllSlots(allNodes) {
+	// In a global Valkey the other members' primaries count too (checked
+	// below, once they are known): a satellite's nodes own no slots, but a
+	// fenced old home's still may.
+	if len(unreachableRemoved) > 0 && global == nil && !coversAllSlots(allNodes) {
 		return notReadyf("nodes %v are unreachable and the others do not own every slot",
 			unreachableRemoved)
 	}
@@ -1052,6 +1089,7 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	// and neither is a node whose hostname names no member.
 	var foreign map[string]*peerInfo
 	var members map[string]string
+	var claims map[string]homeClaim
 	if global != nil {
 		versionErr := checkGlobalVersions(allNodes)
 		cond := metav1.Condition{Type: hyperv1.GlobalConditionUnsupportedVersion, Status: metav1.ConditionFalse,
@@ -1064,6 +1102,10 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 			return versionErr
 		}
 		foreign, members = global.foreignPeers(valkey, allNodes)
+		if len(unreachableRemoved) > 0 && !coversAllSlotsWithForeign(allNodes, foreign) {
+			return notReadyf("nodes %v are unreachable and the others do not own every slot",
+				unreachableRemoved)
+		}
 		statuses := global.memberStatuses(allNodes, foreign, members)
 		r.patchGlobalStatus(ctx, global, func(st *hyperv1.ValkeyGlobalStatus) { st.Members = statuses })
 		for id, m := range members {
@@ -1072,6 +1114,9 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 				logger.Info("leaving a node that names no member alone", "id", id, "host", foreign[id].host)
 			}
 		}
+		// Before anything that moves a primary: a member whose copy of the
+		// spec is older than another's is fenced and acts as a satellite.
+		claims = r.reconcileHomeEpoch(ctx, valkey, global, allNodes, foreign, members)
 	}
 	stale := map[string]bool{}
 	for _, node := range allNodes {
@@ -1083,13 +1128,29 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	}
 	// A primary whose pod came back with a new ID still has its data on its
 	// replicas: promote one before the old ID is forgotten.
-	if promote := replicasToPromote(allNodes, stale); len(promote) > 0 {
+	// Only the home of placement Home promotes: a fenced member's primaries
+	// belong to the home that replaced it, and with placement Spread
+	// Valkey's election always has a majority. Otherwise a vanished primary
+	// that still owns slots is not forgotten either: its shard is left to
+	// Valkey's election (or the new home's promotion), and forgetting it
+	// would leave the slots unowned with the data on an orphaned replica.
+	promote := replicasToPromote(allNodes, stale)
+	if len(promote) > 0 && global != nil && !global.promotes() {
+		for _, node := range promote {
+			if ownsSlotsInView(allNodes, node.primary) {
+				delete(stale, node.primary)
+				logger.Info("keeping a vanished primary that owns slots for an election", "id", node.primary, "replica", node.name)
+			}
+		}
+		promote = nil
+	}
+	if len(promote) > 0 {
 		names := make([]string, 0, len(promote))
 		for _, node := range promote {
 			// A TAKEOVER sent by an earlier reconcile may already have
 			// promoted the node before gossip shows it: ask the node itself
 			// rather than send it (and report it) again.
-			if role, err := nodeRole(ctx, node); err == nil && role == "master" {
+			if role, err := nodeRole(ctx, node); err == nil && role == infoRolePrimary {
 				names = append(names, node.name)
 				continue
 			}
@@ -1127,11 +1188,35 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 		return err
 	}
 
+	// With placement Spread the home only creates the slots; once they
+	// exist, every member places its own shards. The home keeps creating
+	// until every slot is owned (an interrupted creation is finished), unless
+	// another member's primary already owns some: the cluster exists. A home
+	// that knows of no slot at all first asks the other members, so that one
+	// that lost its nodes.conf joins them instead of creating a second
+	// cluster.
+	if global.spread() && global.home() && len(allNodes) > 0 && !slotsAssigned(allNodes, foreign) {
+		if member := r.memberWithSlots(ctx, valkey, global); member != "" {
+			return r.meetMember(ctx, valkey, global, allNodes, member)
+		}
+	}
+	if global.spread() && (!global.home() || foreignOwnsSlots(foreign) || coversAllSlotsWithForeign(allNodes, foreign)) {
+		r.globalCondition(ctx, global, metav1.Condition{Type: hyperv1.GlobalConditionPromotion,
+			Status: metav1.ConditionFalse, Reason: "Spread",
+			Message: "primaries are spread over the members: Valkey's own election replaces a lost member's"})
+		return r.reconcileSpread(ctx, valkey, global, allNodes, foreign, claims)
+	}
 	if global != nil && !global.home() {
+		cond := metav1.Condition{Type: hyperv1.GlobalConditionPromotion, Status: metav1.ConditionFalse,
+			Reason: "NotHome", Message: fmt.Sprintf("member %s is a satellite of home %s", global.member, global.effectiveHome())}
+		if global.fenced {
+			cond.Reason, cond.Message = "SplitHome", fmt.Sprintf("member %s is fenced: see SplitHome", global.member)
+		}
+		r.globalCondition(ctx, global, cond)
 		return r.reconcileSatellite(ctx, valkey, global, allNodes, foreign)
 	}
-	if global != nil {
-		if err := r.reconcileHomeForeign(ctx, valkey, allNodes, foreign); err != nil {
+	if global != nil && !global.spread() {
+		if err := r.reconcileHomeForeign(ctx, valkey, global, allNodes, foreign, claims); err != nil {
 			return err
 		}
 	}
@@ -3350,7 +3435,21 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 			c := &sts.Spec.Template.Spec.Containers[i]
 			if c.Name == Valkey {
 				c.Env = append(c.Env, corev1.EnvVar{Name: "VALKEY_LOCAL_HOST_SUFFIX", Value: "." + global.localDomain(valkey)})
+				if global.loadBalancer() {
+					c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: "global-lb", MountPath: globalLBMountPath, ReadOnly: true})
+				}
 			}
+		}
+		if global.loadBalancer() {
+			// Optional: the pods start before any Service has an address. Not
+			// a subPath mount, so the addresses written later show up.
+			sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, corev1.Volume{
+				Name: "global-lb",
+				VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: globalLBConfigMapName(valkey)},
+					Optional:             ptr.To(true),
+				}},
+			})
 		}
 	}
 	if valkey.Spec.EmptyDir != nil {

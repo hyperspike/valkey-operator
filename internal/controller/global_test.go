@@ -216,37 +216,322 @@ func TestPlanSatellite(t *testing.T) {
 	}
 }
 
-func TestFailBackHome(t *testing.T) {
+func TestPlanHomeForeign(t *testing.T) {
 	peers := map[string]*peerInfo{
 		"w0":  primaryPeer("w0", 0),
 		"w1":  primaryPeer("w1", 1),
 		"rep": {id: "rep", flags: []string{"slave"}, primary: "x"},
 	}
+	claims := map[string]homeClaim{"w0": {"west", 1, "east"}, "w1": {"west", 1, "east"}}
 	nodes := []*valkeyNode{
 		{name: "cache-0", index: 0, primary: "w0", synced: true, replOffset: 10},
 		{name: "cache-3", index: 3, primary: "w0", synced: true, replOffset: 20},
 		{name: "cache-1", index: 1, primary: "w1", synced: false},
 	}
-	back, missing, failing := failBackHome(nodes, peers)
-	if len(back) != 1 || back[0].name != "cache-3" {
-		t.Errorf("back = %v, want the most up-to-date replica cache-3", back)
+	plan := planHomeForeign(nodes, peers, claims, false)
+	if len(plan.back) != 1 || plan.back[0].name != "cache-3" {
+		t.Errorf("back = %v, want the most up-to-date replica cache-3", plan.back)
 	}
-	if len(missing) != 1 || missing[0] != "w1.east" {
-		t.Errorf("missing = %v, want w1 (its local replica is not synced)", missing)
+	if len(plan.missing) != 1 || plan.missing[0] != "w1.east" {
+		t.Errorf("missing = %v, want w1 (its local replica is not synced)", plan.missing)
 	}
-	if len(failing) != 0 {
-		t.Errorf("failing = %v, want none", failing)
+	if len(plan.failing)+len(plan.takeover)+len(plan.unknown) != 0 {
+		t.Errorf("plan = %+v, want only back and missing", plan)
 	}
 
-	// A failing foreign primary is left to Valkey's election: a plain
-	// FAILOVER would be refused.
-	peers["w0"].flags = []string{"master", "fail?"}
-	back, _, failing = failBackHome(nodes, peers)
-	if len(back) != 0 {
-		t.Errorf("back = %v, want no fail-back to a failing primary", back)
+	// A healthy primary whose member's epoch can't be read is not touched:
+	// that member may hold a newer copy of the spec.
+	plan = planHomeForeign(nodes, peers, map[string]homeClaim{"w1": claims["w1"]}, false)
+	if len(plan.back) != 0 || len(plan.unknown) != 1 || plan.unknown[0] != peers["w0"].host {
+		t.Errorf("unknown epoch: plan = %+v, want w0 held", plan)
 	}
-	if len(failing) != 1 || failing[0] != peers["w0"].host {
-		t.Errorf("failing = %v, want w0", failing)
+
+	// Outside a promotion a failing foreign primary is left to Valkey's
+	// election: a plain FAILOVER would be refused, and TAKEOVER is only for
+	// a promotion.
+	peers["w0"].flags = []string{"master", "fail?"}
+	plan = planHomeForeign(nodes, peers, claims, false)
+	if len(plan.back)+len(plan.takeover) != 0 {
+		t.Errorf("plan = %+v, want nothing sent to a failing primary's replicas", plan)
+	}
+	if len(plan.failing) != 1 || plan.failing[0] != peers["w0"].host {
+		t.Errorf("failing = %v, want w0", plan.failing)
+	}
+
+	// During a promotion a primary only suspected down (fail?) that the
+	// operator still reads is a brief delay: a plain FAILOVER keeps its
+	// writes.
+	plan = planHomeForeign(nodes, peers, claims, true)
+	if len(plan.takeover) != 0 || len(plan.back) != 1 || plan.back[0].name != "cache-3" {
+		t.Errorf("reachable fail?: plan = %+v, want a plain FAILOVER to cache-3", plan)
+	}
+
+	// One the operator can't read either is gone: the most up-to-date local
+	// replica takes it over, link down or not, and no epoch is needed from a
+	// member that is gone. With every primary in the home, a dead home never
+	// gets past fail?.
+	nodes[0].synced, nodes[1].synced = false, false
+	plan = planHomeForeign(nodes, peers, map[string]homeClaim{}, true)
+	if len(plan.takeover) != 1 || plan.takeover[0].name != "cache-3" {
+		t.Errorf("unreachable fail?: takeover = %v, want cache-3", plan.takeover)
+	}
+
+	// The same once the cluster agrees it failed.
+	peers["w0"].flags = []string{"master", "fail"}
+	plan = planHomeForeign(nodes, peers, map[string]homeClaim{}, true)
+	if len(plan.takeover) != 1 || plan.takeover[0].name != "cache-3" {
+		t.Errorf("takeover = %v, want cache-3", plan.takeover)
+	}
+	if len(plan.failing) != 0 {
+		t.Errorf("failing = %v, want none during a promotion", plan.failing)
+	}
+
+	// A member that answers with no claim (an operator without home epochs)
+	// can't announce a newer home: its shard fails back.
+	peers["w0"].flags = []string{"master"}
+	nodes[0].synced, nodes[1].synced = true, true
+	plan = planHomeForeign(nodes, peers, map[string]homeClaim{"w0": {}, "w1": claims["w1"]}, false)
+	if len(plan.back) != 1 || plan.back[0].name != "cache-3" || len(plan.unknown) != 0 {
+		t.Errorf("empty claim: plan = %+v, want w0 failed back", plan)
+	}
+}
+
+func TestParseHomeClaim(t *testing.T) {
+	c, ok := parseHomeClaim("west/2/west")
+	if !ok || c != (homeClaim{"west", 2, "west"}) {
+		t.Errorf("parse = %+v, %t", c, ok)
+	}
+	if c.String() != "west/2/west" {
+		t.Errorf("String() = %q", c.String())
+	}
+	for _, bad := range []string{"", "west", "west/2", "west/x/east", "west/0/east", "/1/east", "west/1/", "a/1/b/c"} {
+		if _, ok := parseHomeClaim(bad); ok {
+			t.Errorf("parsed %q", bad)
+		}
+	}
+}
+
+func TestDecideHome(t *testing.T) {
+	_, _, east := testGlobal("east")
+
+	v := decideHome(east, []homeClaim{{"west", 1, "east"}})
+	if v.split || v.home != "east" || v.epoch != 1 || v.reason != "Agreed" {
+		t.Errorf("agreed: %+v", v)
+	}
+	// Nothing announced (the others are gone): the spec stands.
+	if v = decideHome(east, nil); v.split || v.home != "east" {
+		t.Errorf("no claims: %+v", v)
+	}
+
+	// The home came back after west was promoted: its copy is stale.
+	v = decideHome(east, []homeClaim{{"west", 2, "west"}})
+	if !v.split || v.reason != "StaleSpec" || v.home != "west" || v.epoch != 2 {
+		t.Errorf("stale: %+v", v)
+	}
+	if !strings.Contains(v.message, "[west] announce home west") {
+		t.Errorf("stale message: %s", v.message)
+	}
+	// An older claim is outranked by this copy.
+	_, _, west := testGlobal("west")
+	west.spec.Home, west.spec.HomeEpoch = "west", 2
+	if v = decideHome(west, []homeClaim{{"east", 1, "east"}}); v.split || v.home != "west" || v.epoch != 2 {
+		t.Errorf("newer copy: %+v", v)
+	}
+
+	// Same epoch, two homes: neither acts as the home.
+	east.spec.HomeEpoch = 2
+	v = decideHome(east, []homeClaim{{"west", 2, "west"}})
+	if !v.split || v.reason != "ConflictingHome" || v.home != "" {
+		t.Errorf("conflict: %+v", v)
+	}
+	v = decideHome(west, []homeClaim{{"east", 2, "east"}})
+	if !v.split || v.reason != "ConflictingHome" {
+		t.Errorf("conflict seen from west: %+v", v)
+	}
+
+	// A newer epoch on which the others disagree: stale, with no home to
+	// follow.
+	east.spec.HomeEpoch = 1
+	v = decideHome(east, []homeClaim{{"west", 3, "west"}, {"north", 3, "north"}})
+	if !v.split || v.reason != "StaleSpec" || v.home != "" || v.epoch != 3 {
+		t.Errorf("stale and conflicting: %+v", v)
+	}
+}
+
+func TestFencedHome(t *testing.T) {
+	vk, _, g := testGlobal("east")
+	if !g.home() || g.effectiveHome() != "east" {
+		t.Fatal("east should be the home")
+	}
+	g.fenced, g.announcedHome = true, "west"
+	if g.home() {
+		t.Error("a fenced member acts as the home")
+	}
+	if g.effectiveHome() != "west" {
+		t.Errorf("effectiveHome = %s, want west", g.effectiveHome())
+	}
+	want := "cache-0.west.cache-headless.cache.svc.clusterset.local:6379"
+	if got := g.seeds(vk); len(got) != 1 || got[0] != want {
+		t.Errorf("fenced seeds = %v, want the announced home's %s", got, want)
+	}
+	// Fenced with no agreed home: none, never the spec's (this member).
+	g.announcedHome = ""
+	if g.effectiveHome() != "" {
+		t.Errorf("effectiveHome = %s, want none", g.effectiveHome())
+	}
+	r := &ValkeyReconciler{}
+	err := r.meetHome(context.Background(), vk, g, []*valkeyNode{{name: "cache-0"}})
+	if !errors.Is(err, errClusterNotReady) || !strings.Contains(err.Error(), "disagree") {
+		t.Errorf("meetHome = %v, want a wait for the members to agree", err)
+	}
+	// Fenced, and the newest epoch names this member: it meets no one.
+	g.announcedHome = "east"
+	err = r.meetHome(context.Background(), vk, g, []*valkeyNode{{name: "cache-0"}})
+	if !errors.Is(err, errClusterNotReady) || !strings.Contains(err.Error(), "stale") {
+		t.Errorf("meetHome = %v, want a wait for the spec to catch up", err)
+	}
+}
+
+func TestPromoting(t *testing.T) {
+	_, obj, g := testGlobal("west")
+	g.obj = obj
+	g.spec.Home, g.spec.HomeEpoch = "west", 2
+	obj.Status.PromotedEpoch = 0
+	if !g.promoting() {
+		t.Error("not promoting at epoch 2 with nothing recorded")
+	}
+	obj.Status.PromotedEpoch = 2
+	if g.promoting() {
+		t.Error("promoting after the epoch was recorded")
+	}
+	g.spec.HomeEpoch = 0 // defaults to 1
+	obj.Status.PromotedEpoch = 1
+	if g.promoting() {
+		t.Error("an unset homeEpoch is 1")
+	}
+	// Epoch 1 is the first home, not a promotion, even with nothing
+	// recorded (a new home, or an upgraded operator).
+	obj.Status.PromotedEpoch = 0
+	if g.promoting() {
+		t.Error("promoting at epoch 1 with nothing recorded")
+	}
+}
+
+func TestCoversAllSlotsWithForeign(t *testing.T) {
+	local := []*valkeyNode{{name: "cache-0", slots: []slotRange{{0, 8191}}}}
+	foreign := map[string]*peerInfo{
+		"w0": {id: "w0", flags: []string{"master"}, slots: []slotRange{{8192, clusterSlots - 1}}},
+	}
+	if !coversAllSlotsWithForeign(local, foreign) {
+		t.Error("local and foreign primaries own every slot, want covered")
+	}
+	foreign["w0"].slots = []slotRange{{8192, 10000}}
+	if coversAllSlotsWithForeign(local, foreign) {
+		t.Error("slots 10001+ are owned by no reachable node, want not covered")
+	}
+}
+
+func TestOwnsSlotsInView(t *testing.T) {
+	nodes := []*valkeyNode{
+		{name: "cache-0", peers: map[string]*peerInfo{"old": {id: "old", slots: []slotRange{{0, 10}}}}},
+		{name: "cache-1", peers: map[string]*peerInfo{"gone": {id: "gone"}}},
+	}
+	if !ownsSlotsInView(nodes, "old") {
+		t.Error("old owns slots in cache-0's view")
+	}
+	if ownsSlotsInView(nodes, "gone") || ownsSlotsInView(nodes, "nobody") {
+		t.Error("a node with no slots, or unknown, owns none")
+	}
+}
+
+func TestClaimTargets(t *testing.T) {
+	vk, g, _ := testGlobal("east")
+	g.Spec.Members = append(g.Spec.Members, hyperv1.GlobalMember{Name: "north", Seeds: []string{"10.3.0.1:6379"}},
+		hyperv1.GlobalMember{Name: "south"})
+	gc := &globalContext{spec: g.Spec, member: "east"}
+	foreign := map[string]*peerInfo{
+		"w0": {id: "w0", ip: "10.2.0.1", flags: []string{"slave"}},
+		"w1": {id: "w1", ip: "10.2.0.2", flags: []string{"slave", "fail?"}},
+		"x":  {id: "x", ip: "10.9.0.1", flags: []string{"master"}},
+		"s0": {id: "s0", ip: "10.4.0.1", flags: []string{"master", "fail"}},
+	}
+	members := map[string]string{"w0": "west", "w1": "west", "x": "", "s0": "south"}
+	got := gc.claimTargets(vk, foreign, members)
+	want := []claimTarget{
+		{id: "w0", addr: "10.2.0.1:6379"},
+		{id: "w1", addr: "10.2.0.2:6379"},
+		{addr: "10.3.0.1:6379"},
+		{addr: "cache-0.south.cache-headless.cache.svc.clusterset.local:6379"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("targets = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("target %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func globalStatus(t *testing.T, c client.Client) hyperv1.ValkeyGlobalStatus {
+	t.Helper()
+	got := &hyperv1.ValkeyGlobal{}
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "cache", Namespace: "cache"}, got); err != nil {
+		t.Fatal(err)
+	}
+	return got.Status
+}
+
+func TestReconcileHomeForeignPromotion(t *testing.T) {
+	ctx := context.Background()
+	local := []*valkeyNode{{name: "cache-0", index: 0, primary: "e0"}}
+
+	// A promotion with a shard that has no local replica does nothing.
+	r, c, g, vk := serviceExportFixture(t, false)
+	g.spec.Home, g.spec.HomeEpoch, g.member = "west", 2, "west"
+	peers := map[string]*peerInfo{
+		"e0": {id: "e0", host: "cache-0.east", flags: []string{"master", "fail"}, slots: []slotRange{{0, 5460}}},
+		"e1": {id: "e1", host: "cache-1.east", flags: []string{"master", "fail"}, slots: []slotRange{{5461, 10922}}},
+	}
+	err := r.reconcileHomeForeign(ctx, vk, g, local, peers, nil)
+	if !errors.Is(err, errClusterNotReady) || !strings.Contains(err.Error(), "cache-1.east") {
+		t.Errorf("missing replica: err = %v", err)
+	}
+	st := globalStatus(t, c)
+	if cond := meta.FindStatusCondition(st.Conditions, hyperv1.GlobalConditionPromotion); cond == nil ||
+		cond.Reason != "ShardWithoutLocalReplica" {
+		t.Errorf("missing replica: condition %+v", cond)
+	}
+	if st.PromotedEpoch != 0 {
+		t.Errorf("promotedEpoch = %d, want nothing recorded", st.PromotedEpoch)
+	}
+
+	// Once no other member owns slots, the epoch is recorded.
+	err = r.reconcileHomeForeign(ctx, vk, g, local, map[string]*peerInfo{}, nil)
+	if err != nil {
+		t.Fatalf("no foreign owners: %v", err)
+	}
+	st = globalStatus(t, c)
+	if st.PromotedEpoch != 2 {
+		t.Errorf("promotedEpoch = %d, want 2", st.PromotedEpoch)
+	}
+	if cond := meta.FindStatusCondition(st.Conditions, hyperv1.GlobalConditionPromotion); cond == nil ||
+		cond.Status != metav1.ConditionFalse || cond.Reason != "Complete" {
+		t.Errorf("complete: condition %+v", cond)
+	}
+
+	// After that, a failing foreign primary is left to an election.
+	delete(peers, "e1")
+	err = r.reconcileHomeForeign(ctx, vk, g, local, peers, nil)
+	if !errors.Is(err, errClusterNotReady) || !strings.Contains(err.Error(), "election") {
+		t.Errorf("after the promotion: err = %v, want a wait for an election", err)
+	}
+
+	// A healthy foreign primary with no readable epoch is held.
+	peers["e0"].flags = []string{"master"}
+	err = r.reconcileHomeForeign(ctx, vk, g, local, peers, nil)
+	if !errors.Is(err, errClusterNotReady) || !strings.Contains(err.Error(), "can't be read") {
+		t.Errorf("unknown epoch: err = %v", err)
 	}
 }
 

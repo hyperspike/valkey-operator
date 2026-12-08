@@ -162,11 +162,12 @@ bootcluster_linux() {
 
 # mesh starts two kube-proxy-less clusters, east and west, on the same
 # docker network and joins them with Cilium ClusterMesh and the MCS API, for
-# a global Valkey (docs/design/multi-cluster.md). The Cilium cluster names
-# are the ValkeyGlobal member names: MCS serves each pod as
+# a global Valkey (docs/design/multi-cluster.md). With NORTH set it starts a
+# third, north, and meshes all three. The Cilium cluster names are the
+# ValkeyGlobal member names: MCS serves each pod as
 # <pod>.<cluster name>.<service>.<namespace>.svc.clusterset.local.
 #
-#   EAST=vk-east WEST=vk-west MEMORY=2500m hack/minikube.sh mesh
+#   EAST=vk-east WEST=vk-west [NORTH=vk-north] MEMORY=2500m hack/minikube.sh mesh
 #
 # The mesh is configured statically in the Helm values (no cilium
 # clustermesh enable/connect, which need a Helm release): each cluster's
@@ -179,9 +180,19 @@ mesh() {
 	set -e
 	east=${EAST:-vk-east}
 	west=${WEST:-vk-west}
+	north=${NORTH:-}
 	east_ip=${EAST_IP:-10.59.0.10}
 	west_ip=${WEST_IP:-10.59.0.20}
+	north_ip=${NORTH_IP:-10.59.0.30}
 	port=32379
+	# <profile> <name> <id> <pod CIDR> <node IP>, one line per cluster.
+	clusters="$east east 1 10.101.0.0/16 $east_ip
+$west west 2 10.102.0.0/16 $west_ip"
+	if [ -n "$north" ]; then
+		clusters="$clusters
+$north north 3 10.103.0.0/16 $north_ip"
+	fi
+	profiles=$(echo "$clusters" | awk '{print $1}')
 	prev=$(kubectl config current-context 2>/dev/null || true)
 	restore() { [ -n "$prev" ] && kubectl config use-context "$prev" >/dev/null; }
 	trap restore EXIT
@@ -193,18 +204,30 @@ mesh() {
 	ca_key=$(base64 < "$cadir/ca.key" | tr -d '\n')
 	rm -rf "$cadir"
 
-	kpr_start "$east" east 10.101.0.0/16 10.96.0.0/16 "$east_ip"
-	kpr_start "$west" west 10.102.0.0/16 10.96.0.0/16 "$west_ip"
+	# The loops read the cluster list on fd 3: the commands inside read
+	# stdin themselves.
+	while read -r p name _ cidr ip <&3; do
+		kpr_start "$p" "$name" "$cidr" 10.96.0.0/16 "$ip"
+	done 3<<EOF
+$clusters
+EOF
 
-	# <profile> <name> <id> <pod CIDR> <peer name> <peer IP>
-	for spec in "$east east 1 10.101.0.0/16 west $west_ip" "$west west 2 10.102.0.0/16 east $east_ip"; do
-		# shellcheck disable=SC2086 # word-split the spec on purpose
-		set -- $spec
+	while read -r p name id cidr _ <&3; do
+		# Every other cluster, as clustermesh.config entries.
+		peers=""
+		i=0
+		for peer in $(echo "$clusters" | awk -v me="$name" '$2 != me {print $2 "=" $5}'); do
+			peers="$peers --set clustermesh.config.clusters[$i].name=${peer%%=*}"
+			peers="$peers --set clustermesh.config.clusters[$i].ips[0]=${peer#*=}"
+			peers="$peers --set clustermesh.config.clusters[$i].port=$port"
+			i=$((i + 1))
+		done
 		# Only the pod CIDRs are routed natively: with the node subnet in
 		# it too, pods reach the other cluster's nodes (its clustermesh
 		# apiserver) unmasqueraded, from addresses that cluster can't
 		# route back to until the mesh is up.
-		kpr_cilium "$1" "$2" "$3" "$4" \
+		# shellcheck disable=SC2086 # word-split the peer flags on purpose
+		kpr_cilium "$p" "$name" "$id" "$cidr" \
 			--set ipv4NativeRoutingCIDR=10.100.0.0/14 \
 			--set tls.ca.cert="$ca_cert" \
 			--set tls.ca.key="$ca_key" \
@@ -214,27 +237,27 @@ mesh() {
 			--set clustermesh.apiserver.tls.auto.enabled=true \
 			--set clustermesh.apiserver.tls.auto.method=helm \
 			--set clustermesh.config.enabled=true \
-			--set "clustermesh.config.clusters[0].name=$5" \
-			--set "clustermesh.config.clusters[0].ips[0]=$6" \
-			--set "clustermesh.config.clusters[0].port=$port" \
+			$peers \
 			--set clustermesh.enableEndpointSliceSynchronization=true \
 			--set clustermesh.mcsapi.enabled=true \
 			--set clustermesh.mcsapi.corednsAutoConfigure.enabled=true \
-			--set clustermesh.mcsapi.corednsAutoConfigure.coredns.clusterDomain=cluster.$2
-	done
-	for p in "$east" "$west"; do
+			--set clustermesh.mcsapi.corednsAutoConfigure.coredns.clusterDomain=cluster.$name
+	done 3<<EOF
+$clusters
+EOF
+	for p in $profiles; do
 		cilium status --context "$p" --wait --wait-duration 10m
 	done
 	# The CoreDNS MCS autoconfig job is a Helm hook; applied with the rest
 	# of the chart it starts before the CNI and gives up. Run it again now
 	# Cilium is up, so CoreDNS serves clusterset.local.
-	for p in "$east" "$west"; do
+	for p in $profiles; do
 		kubectl --context "$p" -n kube-system delete job cilium-coredns-mcsapi-autoconfig --ignore-not-found
 		kubectl --context "$p" apply -f ".cni-$p.yaml" -l k8s-app=cilium-coredns-mcsapi-autoconfig
 		kubectl --context "$p" -n kube-system wait --for=condition=complete --timeout=300s \
 			job/cilium-coredns-mcsapi-autoconfig
 	done
-	for p in "$east" "$west"; do
+	for p in $profiles; do
 		cilium clustermesh status --context "$p" --wait --wait-duration 5m
 	done
 }

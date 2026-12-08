@@ -14,6 +14,10 @@ spec:
   home: east
   shards: 3
   network: ClusterMesh
+  # Home keeps every primary in the home. Spread (3 or more members) puts
+  # shard i's primary in the i-th member by name, so Valkey's own failover
+  # survives losing any one member.
+  placement: Home
   servicePassword:
     name: valkey-sample-auth
     key: password

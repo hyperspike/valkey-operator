@@ -357,7 +357,7 @@ func (r *ValkeyReconciler) replicationBlocked(ctx context.Context, valkey *hyper
 		}
 		f := infoFields(info)
 		switch f["role"] {
-		case "master":
+		case infoRolePrimary:
 			primaries++
 		case infoRoleReplica:
 			if f["master_link_status"] != "up" {
