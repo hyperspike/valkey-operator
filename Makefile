@@ -79,6 +79,10 @@ manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and Cust
 generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.
 	$Q$(CONTROLLER_GEN) object:headerFile="hack/boilerplate.go.txt" paths="./..."
 
+.PHONY: e2e-global
+e2e-global: ## Run the two-cluster global Valkey e2e on minikube profiles vk-east and vk-west (Cilium ClusterMesh). KEEP=1 keeps the clusters.
+	$QK8S_VERSION=$(K8S_VERSION) CILIUM_VERSION=$(CILIUM_VERSION) hack/global-e2e.sh all
+
 .PHONY: docs-diagrams
 docs-diagrams: ## Regenerate docs/img/*.drawio and their PNGs (needs the draw.io desktop app, or DRAWIO=<path>).
 	$Qpython3 hack/diagrams/generate.py
@@ -233,6 +237,13 @@ install-cr: ## Install the sample CR into the minikube cluster
 
 minikube-delete: ## Delete the minikube cluster
 	$Qminikube delete -p north
+
+.PHONY: minikube-mesh minikube-mesh-delete
+minikube-mesh: ## Spool up two kube-proxy-less minikube clusters (vk-east, vk-west) joined by Cilium ClusterMesh with the MCS API
+	$QK8S_VERSION=$(K8S_VERSION) CILIUM_VERSION=$(CILIUM_VERSION) hack/minikube.sh mesh
+
+minikube-mesh-delete: ## Delete the ClusterMesh minikube clusters
+	$Qminikube delete -p vk-east; minikube delete -p vk-west
 
 ##@ Dependencies
 

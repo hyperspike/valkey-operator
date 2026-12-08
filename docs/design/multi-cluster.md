@@ -1,7 +1,7 @@
 # Design: multi-cluster (global) Valkey
 
 Issue: [#102](https://github.com/hyperspike/valkey-operator/issues/102)
-Status: draft. Phases 0 (the `ValkeyGlobal` CRD) and 1 (member reconcile) are implemented on `design/multi-cluster-102`; nothing has run across two real clusters yet.
+Status: draft. Phases 0 (the `ValkeyGlobal` CRD), 1 (member reconcile) and 2 (status, `ServiceExport`, two-cluster e2e) are implemented on `design/multi-cluster-102`. `make e2e-global` passes on two minikube clusters joined by Cilium ClusterMesh.
 
 ## Goal
 
@@ -374,7 +374,7 @@ is fixed.
 2. **`ValkeyGlobal` status and conditions, ClusterMesh e2e**: a small
    controller that writes `status.members`/conditions (each cluster writes
    its own copy), `ServiceExport` of the headless Service (or docs for
-   creating it), and e2e on two kind clusters joined by Cilium ClusterMesh.
+   creating it), and e2e on two minikube clusters joined by Cilium ClusterMesh.
 3. **Promotion and fencing**: `homeEpoch`, TAKEOVER, split-home detection.
    e2e that kills the home cluster.
 4. **`network: loadBalancer`**: per-pod LBs and announce before MEET.
@@ -390,9 +390,30 @@ is fixed.
   tests (`global_test.go`) cover it instead: hostname parsing and member
   extraction, foreign-peer classification, the satellite plan, fail-back
   picks, known-node health, and the mismatch checks.
-* e2e: two kind clusters with Cilium ClusterMesh (`cilium clustermesh enable`
-  / `connect`), distinct PodCIDRs and cluster IDs. This can't share the
-  `vk-validate` cluster, so it needs its own make target and its own CI job.
+* e2e: `make e2e-global` (`hack/global-e2e.sh`). `hack/minikube.sh mesh`
+  starts two kube-proxy-less minikube profiles, `vk-east` and `vk-west`, on
+  the shared `north-south` docker network. Each has its own cluster ID, pod
+  CIDR (`10.101/16`, `10.102/16`), DNS domain (`cluster.east`,
+  `cluster.west`) and static node IP. Cilium runs in native routing with
+  ClusterMesh and the MCS API.
+  The mesh is configured statically in the Helm values, because
+  `cilium clustermesh enable`/`connect` need a Helm release and the chart is
+  applied with `helm template`. Each clustermesh-apiserver listens on
+  NodePort 32379, each cluster lists the other, and one CA signs both
+  sides' certificates.
+  The test creates the ValkeyGlobal (home `east`) and a member Valkey in each
+  cluster. It checks:
+  * both sides know 6 nodes;
+  * all primaries are in east and west's pods are replicas;
+  * `ServiceExported` is True;
+  * a key written in east is read from a west replica.
+  It can't share `vk-validate`, so it needs its own CI job.
+  Setup gotchas:
+  * `ipv4NativeRoutingCIDR` must cover only the pod CIDRs. Otherwise pods
+    reach the peer's node unmasqueraded, and the peer can't route back.
+  * The CoreDNS MCS autoconfig Helm hook job has to be rerun after Cilium
+    is up, with `clusterDomain=cluster.<name>`.
+  * Images loaded into cri-o are `localhost/<name>`.
 
 ## Open questions
 
