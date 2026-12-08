@@ -36,8 +36,9 @@ const (
 
 // Condition types of a ValkeyGlobal.
 const (
-	// GlobalConditionReady is true when every member is reachable and the
-	// cluster is ok with the expected number of nodes.
+	// GlobalConditionReady is true when every member is reachable (as
+	// status.members reports them) and this member's nodes see a healthy
+	// cluster.
 	GlobalConditionReady = "Ready"
 	// GlobalConditionMemberMismatch is true when this cluster's Valkey
 	// disagrees with the ValkeyGlobal (nodes, tls or auth).
@@ -146,8 +147,9 @@ type ValkeyGlobalSpec struct {
 	TLS bool `json:"tls,omitempty"`
 
 	// ServicePassword points at the password Secret, which must hold the same
-	// password in every member cluster. It replaces the members'
-	// spec.servicePassword.
+	// password in every member cluster. Every member Valkey's
+	// spec.servicePassword must name the same Secret and key: a member that
+	// doesn't reports MemberMismatch and waits.
 	// +optional
 	ServicePassword *corev1.SecretKeySelector `json:"servicePassword,omitempty"`
 

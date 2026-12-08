@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -151,6 +152,15 @@ func TestForeignPeers(t *testing.T) {
 			t.Errorf("%s: member %q, %t; want an unknown member", id, m, ok)
 		}
 	}
+
+	// A local node listed without its hostname (just restarted) is still
+	// local: it is known by its ID.
+	restarted := &valkeyNode{name: "cache-1", id: "east1r"}
+	local.peers["east1r"] = &peerInfo{id: "east1r", flags: []string{"master"}, slots: []slotRange{{0, 10}}}
+	peers, members = g.foreignPeers(vk, []*valkeyNode{local, restarted})
+	if _, ok := peers["east1r"]; ok {
+		t.Errorf("a local node listed without a hostname was reported as foreign (member %q)", members["east1r"])
+	}
 }
 
 func TestCheckGlobalVersions(t *testing.T) {
@@ -201,8 +211,8 @@ func TestPlanSatellite(t *testing.T) {
 	peers["p1"].flags = []string{"master"}
 
 	owner := []*valkeyNode{{name: "cache-0", slots: []slotRange{{0, 10}}}}
-	if _, err := planSatellite(owner, peers, 3); err == nil || !strings.Contains(err.Error(), "owns slots") {
-		t.Errorf("slot-owning satellite node: err = %v", err)
+	if _, err := planSatellite(owner, peers, 3); !errors.Is(err, errClusterNotReady) || !strings.Contains(err.Error(), "owns slots") {
+		t.Errorf("slot-owning satellite node: err = %v, want a not-ready wait for the fail-back", err)
 	}
 }
 
@@ -217,12 +227,42 @@ func TestFailBackHome(t *testing.T) {
 		{name: "cache-3", index: 3, primary: "w0", synced: true, replOffset: 20},
 		{name: "cache-1", index: 1, primary: "w1", synced: false},
 	}
-	back, missing := failBackHome(nodes, peers)
+	back, missing, failing := failBackHome(nodes, peers)
 	if len(back) != 1 || back[0].name != "cache-3" {
 		t.Errorf("back = %v, want the most up-to-date replica cache-3", back)
 	}
 	if len(missing) != 1 || missing[0] != "w1.east" {
 		t.Errorf("missing = %v, want w1 (its local replica is not synced)", missing)
+	}
+	if len(failing) != 0 {
+		t.Errorf("failing = %v, want none", failing)
+	}
+
+	// A failing foreign primary is left to Valkey's election: a plain
+	// FAILOVER would be refused.
+	peers["w0"].flags = []string{"master", "fail?"}
+	back, _, failing = failBackHome(nodes, peers)
+	if len(back) != 0 {
+		t.Errorf("back = %v, want no fail-back to a failing primary", back)
+	}
+	if len(failing) != 1 || failing[0] != peers["w0"].host {
+		t.Errorf("failing = %v, want w0", failing)
+	}
+}
+
+func TestUnreachableMembers(t *testing.T) {
+	_, obj, g := testGlobal("east")
+	g.obj = obj
+	if got := g.unreachableMembers(); len(got) != 2 {
+		t.Errorf("no status: unreachable = %v, want every member", got)
+	}
+	obj.Status.Members = []hyperv1.GlobalMemberStatus{{Name: "east", Reachable: true}, {Name: "west"}}
+	if got := g.unreachableMembers(); len(got) != 1 || got[0] != "west" {
+		t.Errorf("unreachable = %v, want [west]", got)
+	}
+	obj.Status.Members[1].Reachable = true
+	if got := g.unreachableMembers(); len(got) != 0 {
+		t.Errorf("unreachable = %v, want none", got)
 	}
 }
 

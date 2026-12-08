@@ -31,6 +31,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -142,6 +143,12 @@ func globalMismatch(valkey *hyperv1.Valkey, global *hyperv1.ValkeyGlobal) string
 // loadGlobal returns the member's view of its ValkeyGlobal, nil for a
 // Valkey that is not global, or a not-ready error while the ValkeyGlobal is
 // missing or disagrees with the Valkey.
+//
+// A missing ValkeyGlobal holds the whole reconcile, on purpose, even for a
+// member that is already running: without the spec the operator can't tell
+// the other members' nodes from strangers, and acting as a single-cluster
+// Valkey would forget them and reassign their slots. The running pods keep
+// serving; only the operator waits.
 func (r *ValkeyReconciler) loadGlobal(ctx context.Context, valkey *hyperv1.Valkey) (*globalContext, error) {
 	if valkey.Spec.Global == nil {
 		return nil, nil
@@ -149,6 +156,8 @@ func (r *ValkeyReconciler) loadGlobal(ctx context.Context, valkey *hyperv1.Valke
 	global := &hyperv1.ValkeyGlobal{}
 	if err := r.Get(ctx, types.NamespacedName{Name: valkey.Name, Namespace: valkey.Namespace}, global); err != nil {
 		if apierrors.IsNotFound(err) {
+			r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "GlobalMissing", "Validate", "%s",
+				fmt.Sprintf("ValkeyGlobal %s/%s is missing: the operator holds this member until it exists", valkey.Namespace, valkey.Name))
 			return nil, notReadyf("waiting for ValkeyGlobal %s/%s", valkey.Namespace, valkey.Name)
 		}
 		return nil, err
@@ -222,6 +231,25 @@ func (g *globalContext) memberStatuses(local []*valkeyNode, foreign map[string]*
 		}
 		out = append(out, st)
 	}
+	return out
+}
+
+// unreachableMembers returns, sorted, the members that status reports
+// unreachable or doesn't report at all.
+func (g *globalContext) unreachableMembers() []string {
+	reachable := map[string]bool{}
+	if g.obj != nil {
+		for _, m := range g.obj.Status.Members {
+			reachable[m.Name] = m.Reachable
+		}
+	}
+	var out []string
+	for _, m := range g.spec.Members {
+		if !reachable[m.Name] {
+			out = append(out, m.Name)
+		}
+	}
+	sort.Strings(out)
 	return out
 }
 
@@ -309,12 +337,23 @@ func hostOf(addr string) string {
 
 // foreignPeers returns, by ID, the peers the local nodes list that are not
 // this member's: other members' nodes, and nodes whose hostname names no
-// member (member ""). Handshakes are not listed.
+// member (member ""). Handshakes are not listed. A local node's ID is never
+// foreign, whatever hostname a peer lists it under: right after a restart a
+// peer may not have its hostname yet.
 func (g *globalContext) foreignPeers(valkey *hyperv1.Valkey, nodes []*valkeyNode) (map[string]*peerInfo, map[string]string) {
+	local := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		if n.id != "" {
+			local[n.id] = true
+		}
+	}
 	peers := map[string]*peerInfo{}
 	members := map[string]string{}
 	for _, n := range nodes {
 		for id, p := range n.peers {
+			if local[id] {
+				continue
+			}
 			if _, seen := members[id]; seen {
 				continue
 			}
@@ -360,13 +399,14 @@ func shardOwner(peers map[string]*peerInfo, slot int) *peerInfo {
 // planSatellite maps each local node to the primary it must replicate: the
 // one owning the first slot of shard index % shards. It returns only the
 // nodes that must be told, or a not-ready error while a shard has no
-// primary yet. A local node that owns slots is refused: a satellite must
-// never take part in the slot space.
+// primary yet. A local node that owns slots holds the satellite back: one
+// can win an election when a home primary dies, and the home fails the shard
+// back, so the satellite waits for that rather than act on it.
 func planSatellite(nodes []*valkeyNode, peers map[string]*peerInfo, shards int) (map[*valkeyNode]*peerInfo, error) {
 	out := map[*valkeyNode]*peerInfo{}
 	for _, n := range nodes {
 		if len(n.slots) > 0 {
-			return nil, fmt.Errorf("%s owns slots, but this member is not the home", n.name)
+			return nil, notReadyf("%s owns slots; waiting for the home to fail its shard back", n.name)
 		}
 		shard := n.index % shards
 		want := shardOwner(peers, shardSlotRange(shard, shards).start)
@@ -380,16 +420,24 @@ func planSatellite(nodes []*valkeyNode, peers map[string]*peerInfo, shards int) 
 	return out, nil
 }
 
-// failBackHome picks, for each foreign primary that owns slots, the local
-// replica to fail it back to: the most up-to-date synced one. Shards whose
-// foreign primary has no local replica come back in missing.
-func failBackHome(nodes []*valkeyNode, peers map[string]*peerInfo) (back []*valkeyNode, missing []string) {
+// failBackHome picks, for each healthy foreign primary that owns slots, the
+// local replica to fail it back to: the most up-to-date synced one. Shards
+// whose foreign primary has no local replica come back in missing. A foreign
+// primary flagged fail or pfail comes back in failing: a plain FAILOVER needs
+// the primary's agreement, so its shard is left to Valkey's own election.
+func failBackHome(nodes []*valkeyNode, peers map[string]*peerInfo) (back []*valkeyNode, missing, failing []string) {
 	ids := make([]string, 0, len(peers))
 	for id, p := range peers {
-		if p.isPrimary() && len(p.slots) > 0 {
-			ids = append(ids, id)
+		if !p.isPrimary() || len(p.slots) == 0 {
+			continue
 		}
+		if p.failing() {
+			failing = append(failing, p.host)
+			continue
+		}
+		ids = append(ids, id)
 	}
+	sort.Strings(failing)
 	sort.Strings(ids)
 	for _, id := range ids {
 		var best *valkeyNode
@@ -408,13 +456,13 @@ func failBackHome(nodes []*valkeyNode, peers map[string]*peerInfo) (back []*valk
 		}
 		back = append(back, best)
 	}
-	return back, missing
+	return back, missing, failing
 }
 
 // reconcileHomeForeign fails shards owned by other members back to the home.
 // It returns nil once no foreign node owns slots.
 func (r *ValkeyReconciler) reconcileHomeForeign(ctx context.Context, valkey *hyperv1.Valkey, nodes []*valkeyNode, peers map[string]*peerInfo) error {
-	back, missing := failBackHome(nodes, peers)
+	back, missing, failing := failBackHome(nodes, peers)
 	for _, n := range back {
 		if err := n.client.Do(ctx, n.client.B().ClusterFailover().Build()).Error(); err != nil {
 			return fmt.Errorf("failing shard back to %s: %w", n.name, err)
@@ -427,6 +475,10 @@ func (r *ValkeyReconciler) reconcileHomeForeign(ctx context.Context, valkey *hyp
 	}
 	if len(missing) > 0 {
 		return notReadyf("primaries %v of another member own slots and have no synced replica here", missing)
+	}
+	// The home never plans slots that a foreign node still owns.
+	if len(failing) > 0 {
+		return notReadyf("primaries %v of another member own slots and are failing; waiting for an election", failing)
 	}
 	return nil
 }
@@ -446,7 +498,8 @@ func (r *ValkeyReconciler) reconcileSatellite(ctx context.Context, valkey *hyper
 		}
 	}
 	if !known {
-		met := 0
+		met, known := 0, 0
+		n := nodes[0]
 		for _, seed := range g.seeds(valkey) {
 			host, port, err := net.SplitHostPort(seed)
 			if err != nil {
@@ -464,7 +517,13 @@ func (r *ValkeyReconciler) reconcileSatellite(ctx context.Context, valkey *hyper
 				logger.Info("seed does not resolve", "seed", seed, "error", fmt.Sprint(err))
 				continue
 			}
-			n := nodes[0]
+			// MEET on a known address starts a new handshake (a transient
+			// extra node), so a seed already known, or mid-handshake, is left
+			// to gossip.
+			if n.knownIPs[ips[0]] {
+				known++
+				continue
+			}
 			if err := n.client.Do(ctx, n.client.B().ClusterMeet().Ip(ips[0]).Port(int64(p)).Build()).Error(); err != nil {
 				logger.Info("cluster meet with seed failed", "seed", seed, "error", err.Error())
 				continue
@@ -473,7 +532,7 @@ func (r *ValkeyReconciler) reconcileSatellite(ctx context.Context, valkey *hyper
 			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Meet", "%s",
 				fmt.Sprintf("Met seed %s of home member %s", seed, g.spec.Home))
 		}
-		return notReadyf("joining home member %s (%d seeds met)", g.spec.Home, met)
+		return notReadyf("joining home member %s (%d seeds met, %d already known)", g.spec.Home, met, known)
 	}
 
 	plan, err := planSatellite(nodes, peers, int(shardCount(valkey)))
@@ -490,28 +549,44 @@ func (r *ValkeyReconciler) reconcileSatellite(ctx context.Context, valkey *hyper
 	return nil
 }
 
+// forgetOnForeignTimeout bounds the forgets sent to one node of another
+// member, so a dead address that gossip has not flagged yet can't stall the
+// reconcile.
+const forgetOnForeignTimeout = 5 * time.Second
+
 // forgetOnForeign sends CLUSTER FORGET for this member's removed node IDs to
-// the reachable nodes of the other members. It is best effort: a node that
-// can't be reached, or a forget that fails, is logged and retried by the
-// next reconcile that still finds the ID.
-func (r *ValkeyReconciler) forgetOnForeign(ctx context.Context, valkey *hyperv1.Valkey, foreign map[string]*peerInfo, stale map[string]bool) {
+// the reachable nodes of the other members. A node whose hostname names no
+// member is left alone: it is not sent the password. It is best effort: a
+// node that can't be reached, or a forget that fails, is logged and retried
+// by the next reconcile that still finds the ID.
+func (r *ValkeyReconciler) forgetOnForeign(ctx context.Context, valkey *hyperv1.Valkey, foreign map[string]*peerInfo, members map[string]string, stale map[string]bool) {
 	logger := log.FromContext(ctx)
-	for _, p := range foreign {
-		if p.ip == "" || p.failing() {
+	ids := make([]string, 0, len(foreign))
+	for id := range foreign {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, pid := range ids {
+		p := foreign[pid]
+		if p.ip == "" || p.failing() || members[pid] == "" {
 			continue
 		}
-		vc, err := r.getClient(ctx, valkey, net.JoinHostPort(p.ip, strconv.Itoa(ValkeyPort)))
-		if err != nil {
-			logger.Info("cannot reach a node of another member to forget removed nodes", "host", p.host, "error", err.Error())
-			continue
-		}
-		for id := range stale {
-			if err := vc.Do(ctx, vc.B().ClusterForget().NodeId(id).Build()).Error(); err != nil &&
-				!strings.Contains(strings.ToLower(err.Error()), "unknown node") {
-				logger.Info("cluster forget on another member failed", "host", p.host, "forget", id, "error", err.Error())
+		func() {
+			nctx, cancel := context.WithTimeout(ctx, forgetOnForeignTimeout)
+			defer cancel()
+			vc, err := r.getClient(nctx, valkey, net.JoinHostPort(p.ip, strconv.Itoa(ValkeyPort)))
+			if err != nil {
+				logger.Info("cannot reach a node of another member to forget removed nodes", "host", p.host, "error", err.Error())
+				return
 			}
-		}
-		vc.Close()
+			defer vc.Close()
+			for id := range stale {
+				if err := vc.Do(nctx, vc.B().ClusterForget().NodeId(id).Build()).Error(); err != nil &&
+					!strings.Contains(strings.ToLower(err.Error()), "unknown node") {
+					logger.Info("cluster forget on another member failed", "host", p.host, "forget", id, "error", err.Error())
+				}
+			}
+		}()
 	}
 }
 

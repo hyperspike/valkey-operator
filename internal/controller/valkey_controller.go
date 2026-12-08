@@ -33,6 +33,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,11 +60,13 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
@@ -631,7 +634,15 @@ func (r *ValkeyReconciler) checkState(ctx context.Context, valkey *hyperv1.Valke
 		return err
 	}
 	healthy, reason := len(pods) == expected, fmt.Sprintf("%d of %d pods have an IP", len(pods), expected)
-	for ip, pod := range pods {
+	// Walk the pods in order, so the reason (which ends up in conditions) is
+	// the same from one reconcile to the next.
+	ips := make([]string, 0, len(pods))
+	for ip := range pods {
+		ips = append(ips, ip)
+	}
+	sort.Slice(ips, func(i, j int) bool { return pods[ips[i]] < pods[ips[j]] })
+	for _, ip := range ips {
+		pod := pods[ip]
 		if !healthy {
 			break
 		}
@@ -654,7 +665,7 @@ func (r *ValkeyReconciler) checkState(ctx context.Context, valkey *hyperv1.Valke
 			healthy, reason = false, fmt.Sprintf("%s: cluster info: %v", pod, err)
 			break
 		}
-		if ok, why := clusterHealthy(info, expectedKnown); !ok {
+		if ok, why := clusterHealthy(info, expectedKnown); !ok && healthy {
 			healthy, reason = false, pod+": "+why
 		}
 		known = append(known, clusterKnownNodes(info))
@@ -664,9 +675,14 @@ func (r *ValkeyReconciler) checkState(ctx context.Context, valkey *hyperv1.Valke
 	}
 	if global != nil {
 		cond := metav1.Condition{Type: hyperv1.GlobalConditionReady, Status: metav1.ConditionTrue,
-			Reason: "ClusterOK", Message: "this member's nodes see a healthy cluster"}
+			Reason: "ClusterOK", Message: "every member is reachable and this member's nodes see a healthy cluster"}
 		if !healthy {
 			cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, "NotReady", reason
+		} else if down := global.unreachableMembers(); len(down) > 0 {
+			// The member's own Valkey stays Ready: its nodes serve. Only the
+			// global view is degraded.
+			cond.Status, cond.Reason = metav1.ConditionFalse, "MemberUnreachable"
+			cond.Message = fmt.Sprintf("members %v are unreachable", down)
 		}
 		r.globalCondition(ctx, global, cond)
 	}
@@ -1013,6 +1029,7 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	// In a global Valkey the other members' nodes are not ours to forget,
 	// and neither is a node whose hostname names no member.
 	var foreign map[string]*peerInfo
+	var members map[string]string
 	if global != nil {
 		versionErr := checkGlobalVersions(allNodes)
 		cond := metav1.Condition{Type: hyperv1.GlobalConditionUnsupportedVersion, Status: metav1.ConditionFalse,
@@ -1024,7 +1041,6 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 		if versionErr != nil {
 			return versionErr
 		}
-		var members map[string]string
 		foreign, members = global.foreignPeers(valkey, allNodes)
 		statuses := global.memberStatuses(allNodes, foreign, members)
 		r.patchGlobalStatus(ctx, global, func(st *hyperv1.ValkeyGlobalStatus) { st.Members = statuses })
@@ -1083,7 +1099,7 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	// The other members' nodes know the removed IDs too and would gossip
 	// them straight back.
 	if global != nil && len(stale) > 0 {
-		r.forgetOnForeign(ctx, valkey, foreign, stale)
+		r.forgetOnForeign(ctx, valkey, foreign, members, stale)
 	}
 	if err := clusterConverged(allNodes, podIPAddrs); err != nil {
 		return err
@@ -3881,10 +3897,13 @@ func (r *ValkeyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&hyperv1.Valkey{}).
 		Owns(&appsv1.StatefulSet{}).
 		// A member Valkey shares its name with its ValkeyGlobal.
+		// Only spec changes (and creation and deletion) matter: the operator
+		// writes the status itself, and reacting to that would reconcile in a
+		// loop with no backoff.
 		Watches(&hyperv1.ValkeyGlobal{}, handler.EnqueueRequestsFromMapFunc(
 			func(_ context.Context, obj client.Object) []reconcile.Request {
 				return []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(obj)}}
-			})).
+			}), builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		// A reshard can keep one reconcile busy for a while; don't let it
 		// stall every other Valkey in the cluster.
 		WithOptions(controller.Options{MaxConcurrentReconciles: 4}).

@@ -138,8 +138,9 @@ spec:
               servicePassword:
                 description: |-
                   ServicePassword points at the password Secret, which must hold the same
-                  password in every member cluster. It replaces the members'
-                  spec.servicePassword.
+                  password in every member cluster. Every member Valkey's
+                  spec.servicePassword must name the same Secret and key: a member that
+                  doesn't reports MemberMismatch and waits.
                 properties:
                   key:
                     description: The key of the secret to select from.  Must be a
