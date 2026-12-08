@@ -132,11 +132,12 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     - name: Build and push the bundle image
       run: make bundle-build bundle-push V=1 VERSION=${{ github.ref_name }}
-    # The tarball is what gets copied into operators/valkey-operator/<version>/
-    # in k8s-operatorhub/community-operators.
+    # The tarball holds manifests/ and metadata/ at its top level: unpack it
+    # into operators/valkey-operator/<version>/ in
+    # k8s-operatorhub/community-operators.
     - name: Attach the bundle to the release
       run: |
-        tar -czf valkey-operator-${{ github.ref_name }}-bundle.tgz bundle.Dockerfile bundle
+        tar -C bundle -czf valkey-operator-${{ github.ref_name }}-bundle.tgz manifests metadata
         gh release upload ${{ github.ref_name }} valkey-operator-${{ github.ref_name }}-bundle.tgz --clobber -R "$GITHUB_REPOSITORY"
       env:
         GH_TOKEN: ${{ github.token }}

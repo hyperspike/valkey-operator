@@ -256,6 +256,11 @@ HELMIFY_VERSION ?= v0.4.20
 HELM_VERSION ?= v3.22.1
 GOSEC_VERSION ?= v2.30.0
 OPERATOR_SDK_VERSION ?= v1.42.3
+# From the release's checksums.txt; update them with OPERATOR_SDK_VERSION.
+OPERATOR_SDK_SHA256_linux_amd64 := 887a3bb0d63ccc4ca47a522d0c8ffac56d9d5246f6a2bd886b4ed23eb2e2672f
+OPERATOR_SDK_SHA256_linux_arm64 := 6db93cd821b429f0bb514cea4bbb5553827d273fc8aa211f13e14798599d31cd
+OPERATOR_SDK_SHA256_darwin_amd64 := 7cb0f24bb63b6383a117291ee4c808953c5dd789d5877da98051aa68b41f40ac
+OPERATOR_SDK_SHA256_darwin_arm64 := 098ae8b9dbe7dfd557e8e7ed0f1996736922dd4b984621df2aa033f225cae161
 
 helm-gen: manifests kustomize helmify ## Generate Helm chart from Kustomize manifests
 	$Qcd config/manager && $(KUSTOMIZE) edit set image controller=${IMG_CONTROLLER}
@@ -286,8 +291,9 @@ helm-index: helm ## Merge the packaged chart into $(HELM_INDEX_DIR)/index.yaml (
 ##@ OLM Bundle
 
 # OLM needs a semver bundle version: a release tag without its leading v, or
-# 0.0.0-<sha> for an untagged commit.
-BUNDLE_VERSION ?= $(if $(filter v%,$(VERSION)),$(patsubst v%,%,$(VERSION)),0.0.0-$(SHA))
+# 0.0.0-g<sha> for an untagged commit. The g keeps an all-digit sha with a
+# leading zero from making an invalid semver pre-release.
+BUNDLE_VERSION ?= $(if $(filter v%,$(VERSION)),$(patsubst v%,%,$(VERSION)),0.0.0-g$(SHA))
 BUNDLE_CHANNELS ?= alpha
 BUNDLE_DEFAULT_CHANNEL ?= alpha
 BUNDLE_IMG ?= $(REGISTRY)/valkey-operator-bundle:$(VERSION)
@@ -300,12 +306,39 @@ ifeq ($(USE_IMAGE_DIGESTS), true)
 endif
 
 .PHONY: bundle bundle-build bundle-push bundle-run
+# The controller image and the upgrade skipRange are set in a throwaway overlay
+# on config/manifests, so make bundle leaves the tracked kustomizations alone.
+# The skipRange lets each release replace every earlier one in the channel.
+BUNDLE_OVERLAY := .bundle-overlay
+BUNDLE_CSV := bundle/manifests/valkey-operator.clusterserviceversion.yaml
+
 bundle: manifests kustomize operator-sdk ## Generate the OLM bundle in bundle/ and validate it.
-	$Qcd config/manager && $(KUSTOMIZE) edit set image controller=$(IMG_CONTROLLER)
-	$Q$(KUSTOMIZE) build config/manifests | $(OPERATOR_SDK) generate bundle $(BUNDLE_GEN_FLAGS)
-	$Qsed -e 's@containerImage: .*@containerImage: $(IMG_CONTROLLER)@' \
-		bundle/manifests/valkey-operator.clusterserviceversion.yaml > bundle/csv.tmp \
-		&& mv bundle/csv.tmp bundle/manifests/valkey-operator.clusterserviceversion.yaml
+	$Qrm -rf $(BUNDLE_OVERLAY) && mkdir -p $(BUNDLE_OVERLAY)
+	$Qprintf '%s\n' \
+		'resources:' \
+		'- ../config/manifests' \
+		'patches:' \
+		'- target:' \
+		'    kind: ClusterServiceVersion' \
+		'  patch: |-' \
+		'    - op: add' \
+		'      path: /metadata/annotations/olm.skipRange' \
+		"      value: '<$(BUNDLE_VERSION)'" \
+		'- target:' \
+		'    kind: Deployment' \
+		'    name: controller-manager' \
+		'  patch: |-' \
+		'    - op: replace' \
+		'      path: /spec/template/spec/containers/0/image' \
+		'      value: $(IMG_CONTROLLER)' > $(BUNDLE_OVERLAY)/kustomization.yaml
+	$Q$(KUSTOMIZE) build $(BUNDLE_OVERLAY) | $(OPERATOR_SDK) generate bundle $(BUNDLE_GEN_FLAGS)
+	$Qrm -rf $(BUNDLE_OVERLAY)
+	@# containerImage mirrors the deployment's image, which is a digest
+	@# reference when USE_IMAGE_DIGESTS=true.
+	$Qimg=$$(sed -n 's/^[[:space:]-]*image: *//p' $(BUNDLE_CSV) | head -n1) ;\
+		[ -n "$$img" ] || { echo "no image in $(BUNDLE_CSV)" >&2 ; exit 1 ; } ;\
+		sed -e "s|containerImage: .*|containerImage: $$img|" $(BUNDLE_CSV) > bundle/csv.tmp \
+		&& mv bundle/csv.tmp $(BUNDLE_CSV)
 	$Q$(OPERATOR_SDK) bundle validate ./bundle --select-optional suite=operatorframework
 
 bundle-build: ## Build the bundle image (run make bundle first).
@@ -368,8 +401,20 @@ $(OPERATOR_SDK): $(LOCALBIN)
 	set -e ;\
 	echo "Downloading operator-sdk $(OPERATOR_SDK_VERSION)" ;\
 	os=$$(go env GOOS) ; arch=$$(go env GOARCH) ;\
-	curl -sSLfo $(OPERATOR_SDK) https://github.com/operator-framework/operator-sdk/releases/download/$(OPERATOR_SDK_VERSION)/operator-sdk_$${os}_$${arch} ;\
-	chmod +x $(OPERATOR_SDK) ;\
+	case "$${os}_$${arch}" in \
+		linux_amd64) sum=$(OPERATOR_SDK_SHA256_linux_amd64) ;; \
+		linux_arm64) sum=$(OPERATOR_SDK_SHA256_linux_arm64) ;; \
+		darwin_amd64) sum=$(OPERATOR_SDK_SHA256_darwin_amd64) ;; \
+		darwin_arm64) sum=$(OPERATOR_SDK_SHA256_darwin_arm64) ;; \
+		*) echo "no pinned operator-sdk checksum for $${os}_$${arch}" >&2 ; exit 1 ;; \
+	esac ;\
+	curl -sSLfo $(OPERATOR_SDK).tmp https://github.com/operator-framework/operator-sdk/releases/download/$(OPERATOR_SDK_VERSION)/operator-sdk_$${os}_$${arch} ;\
+	if command -v sha256sum >/dev/null ; then got=$$(sha256sum $(OPERATOR_SDK).tmp | cut -d' ' -f1) ;\
+	else got=$$(shasum -a 256 $(OPERATOR_SDK).tmp | cut -d' ' -f1) ; fi ;\
+	if [ "$$got" != "$$sum" ] ; then \
+		rm -f $(OPERATOR_SDK).tmp ; echo "operator-sdk checksum mismatch: got $$got, want $$sum" >&2 ; exit 1 ;\
+	fi ;\
+	chmod +x $(OPERATOR_SDK).tmp ; mv $(OPERATOR_SDK).tmp $(OPERATOR_SDK) ;\
 	}
 
 # go-install-tool will 'go install' any package with custom target and name of binary, if it doesn't exist
