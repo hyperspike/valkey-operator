@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"slices"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -125,6 +126,10 @@ var _ = Describe("ValkeyGlobal CRD", func() {
 		})).To(Succeed())
 		// Seeds are not the member list: they change freely.
 		Expect(update(g, func(g *hyperv1.ValkeyGlobal) { g.Spec.Members[0].Seeds = []string{"10.0.0.1:6379"} })).To(Succeed())
+		// Nor is their order: shards follow name order.
+		Expect(update(g, func(g *hyperv1.ValkeyGlobal) { slices.Reverse(g.Spec.Members) })).To(Succeed())
+		// Swapping one member for another is a change.
+		Expect(update(g, func(g *hyperv1.ValkeyGlobal) { g.Spec.Members[0].Name = "south2" })).NotTo(Succeed())
 
 		home := newGlobal("home-placement")
 		create(home)

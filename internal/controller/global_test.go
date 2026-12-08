@@ -374,10 +374,21 @@ func TestFencedHome(t *testing.T) {
 	if got := g.seeds(vk); len(got) != 1 || got[0] != want {
 		t.Errorf("fenced seeds = %v, want the announced home's %s", got, want)
 	}
-	// Fenced with no agreed home: the spec's seeds.
+	// Fenced with no agreed home: none, never the spec's (this member).
 	g.announcedHome = ""
-	if g.effectiveHome() != "east" {
-		t.Errorf("effectiveHome = %s, want the spec's", g.effectiveHome())
+	if g.effectiveHome() != "" {
+		t.Errorf("effectiveHome = %s, want none", g.effectiveHome())
+	}
+	r := &ValkeyReconciler{}
+	err := r.meetHome(context.Background(), vk, g, []*valkeyNode{{name: "cache-0"}})
+	if !errors.Is(err, errClusterNotReady) || !strings.Contains(err.Error(), "disagree") {
+		t.Errorf("meetHome = %v, want a wait for the members to agree", err)
+	}
+	// Fenced, and the newest epoch names this member: it meets no one.
+	g.announcedHome = "east"
+	err = r.meetHome(context.Background(), vk, g, []*valkeyNode{{name: "cache-0"}})
+	if !errors.Is(err, errClusterNotReady) || !strings.Contains(err.Error(), "stale") {
+		t.Errorf("meetHome = %v, want a wait for the spec to catch up", err)
 	}
 }
 

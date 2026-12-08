@@ -225,17 +225,22 @@ refuses:
   publish not-ready addresses: a node is only Ready once the cluster is,
   which it can't be before the other members reach it.
   `spec.loadBalancer.annotations` goes on each, for the cloud's settings
-  (internal load balancers, an address pool). Services of pods past the
-  current size are deleted.
+  (internal load balancers, an address pool); a key removed from the spec
+  is removed from the Services (the keys set are recorded in the
+  `hyperspike.io/global-lb-annotations` annotation). The Service of a pod
+  past the current size is deleted once that pod is gone: while it is
+  drained, the other members still reach it only there.
 * **Announce before MEET.** At the start of every cluster reconcile, before
   any local MEET and before anything reaches another member, each local node
   gets `cluster-announce-ip` set to its pod's LoadBalancer IP
   (`announceLoadBalancer`; a hostname ingress is resolved). Until every
-  local pod's LoadBalancer has an address, the reconcile waits. The ports
-  are the pod's own, so `cluster-announce-port`/`-bus-port` are not needed.
-  `cluster-announce-ip` is not persisted: a restarted node announces its pod
-  IP until the next reconcile sets it again, a few seconds in which the
-  other members can't reach it.
+  pod's LoadBalancer of the current size has an address, the reconcile
+  waits. The ports are the pod's own, so `cluster-announce-port`/`-bus-port`
+  are not needed. `cluster-announce-ip` is not persisted, so the operator
+  also writes each pod's address to the ConfigMap `<name>-global-lb`, which
+  the pods mount; the container starts through a shell that passes its
+  pod's address to `valkey-server` as `--cluster-announce-ip` and
+  `--replica-announce-ip`, so a restarted node never gossips its pod IP.
 * **Addresses.** Nodes are listed under their LoadBalancer IPs, so the
   pod-IP checks (`staleAddress` in the MEET loop and `clusterConverged`,
   `balanceNodes`) are skipped, as for `externalAccess` LoadBalancer. The
@@ -331,8 +336,14 @@ Where the primaries live therefore decides what a region loss does:
 * **Creating the slots.** The home alone creates them, exactly as with
   placement Home: every shard starts on the home's pods. That is the only
   planning there is: `shards` can't change with placement Spread (CEL), so
-  there is no resharding to coordinate between members.
-* **Placing the shards** (`planSpread`, `reconcileSpread`). Once slots exist,
+  there is no resharding to coordinate between members. The home keeps
+  creating until every slot is owned, so an interrupted creation is
+  finished, unless another member's primary already owns slots. A home that
+  knows of no slot at all first asks the other members' seeds (`CLUSTER
+  INFO`, `memberWithSlots`): one that lost its `nodes.conf` meets the member
+  that answers instead of creating a second cluster.
+* **Placing the shards** (`planSpread`, `reconcileSpread`). Once every slot
+  is owned, or another member's primary owns some,
   every member, the home included, runs the same loop: it meets the home's
   seeds if it knows no primary, points every local pod that owns no slots at
   the primary of shard `index % shards`, and for each shard that belongs to

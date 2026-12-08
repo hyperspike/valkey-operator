@@ -535,6 +535,9 @@ func valkeyCommandFor(valkey *hyperv1.Valkey, global *globalContext) []string {
 			"--primaryauth", "$(VALKEY_PASSWORD)",
 		}
 	}
+	if global.loadBalancer() {
+		return globalLBCommand(valkey, global)
+	}
 	if global != nil {
 		return append(cmd, "--cluster-announce-hostname", "$(POD_NAME)."+global.localDomain(valkey))
 	}
@@ -543,6 +546,24 @@ func valkeyCommandFor(valkey *hyperv1.Valkey, global *globalContext) []string {
 			fmt.Sprintf("$(POD_NAME).%s-headless.%s.svc.%s", valkey.Name, valkey.Namespace, valkey.Spec.ClusterDomain))
 	}
 	return cmd
+}
+
+// globalLBCommand is the command of a member on network LoadBalancer: a
+// shell that reads the pod's LoadBalancer IP from the ConfigMap the operator
+// writes (absent until its Service has an address) and announces it from the
+// start, so that a restarted node never gossips its pod IP, which the other
+// members can't reach. The password is expanded by the shell, quoted, never
+// spliced into the script.
+func globalLBCommand(valkey *hyperv1.Valkey, global *globalContext) []string {
+	auth := `--protected-mode no`
+	if !valkey.Spec.AnonymousAuth {
+		auth = `--requirepass "$VALKEY_PASSWORD" --primaryauth "$VALKEY_PASSWORD"`
+	}
+	script := `ip=""; f="` + globalLBMountPath + `/$POD_NAME"; if [ -r "$f" ]; then read -r ip < "$f" || true; fi; ` +
+		`set -- ` + valkeyConfPath + ` ` + auth + ` --cluster-announce-hostname "$POD_NAME.` + global.localDomain(valkey) + `"; ` +
+		`if [ -n "$ip" ]; then set -- "$@" --cluster-announce-ip "$ip" --replica-announce-ip "$ip"; fi; ` +
+		`exec valkey-server "$@"`
+	return []string{"sh", "-c", script}
 }
 
 func labels(valkey *hyperv1.Valkey) map[string]string {
@@ -1168,8 +1189,18 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	}
 
 	// With placement Spread the home only creates the slots; once they
-	// exist, every member places its own shards.
-	if global.spread() && (!global.home() || slotsAssigned(allNodes, foreign)) {
+	// exist, every member places its own shards. The home keeps creating
+	// until every slot is owned (an interrupted creation is finished), unless
+	// another member's primary already owns some: the cluster exists. A home
+	// that knows of no slot at all first asks the other members, so that one
+	// that lost its nodes.conf joins them instead of creating a second
+	// cluster.
+	if global.spread() && global.home() && len(allNodes) > 0 && !slotsAssigned(allNodes, foreign) {
+		if member := r.memberWithSlots(ctx, valkey, global); member != "" {
+			return r.meetMember(ctx, valkey, global, allNodes, member)
+		}
+	}
+	if global.spread() && (!global.home() || foreignOwnsSlots(foreign) || coversAllSlotsWithForeign(allNodes, foreign)) {
 		r.globalCondition(ctx, global, metav1.Condition{Type: hyperv1.GlobalConditionPromotion,
 			Status: metav1.ConditionFalse, Reason: "Spread",
 			Message: "primaries are spread over the members: Valkey's own election replaces a lost member's"})
@@ -3404,7 +3435,21 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 			c := &sts.Spec.Template.Spec.Containers[i]
 			if c.Name == Valkey {
 				c.Env = append(c.Env, corev1.EnvVar{Name: "VALKEY_LOCAL_HOST_SUFFIX", Value: "." + global.localDomain(valkey)})
+				if global.loadBalancer() {
+					c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: "global-lb", MountPath: globalLBMountPath, ReadOnly: true})
+				}
 			}
+		}
+		if global.loadBalancer() {
+			// Optional: the pods start before any Service has an address. Not
+			// a subPath mount, so the addresses written later show up.
+			sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, corev1.Volume{
+				Name: "global-lb",
+				VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: globalLBConfigMapName(valkey)},
+					Optional:             ptr.To(true),
+				}},
+			})
 		}
 	}
 	if valkey.Spec.EmptyDir != nil {

@@ -145,7 +145,7 @@ type GlobalMember struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.placement) || self.placement != 'Spread' || size(self.members) >= 3",message="placement Spread needs at least 3 members: with 2, losing either leaves no majority of primaries"
 // +kubebuilder:validation:XValidation:rule="!has(self.placement) || self.placement != 'Spread' || (has(self.shards) ? self.shards : 3) - ((has(self.shards) ? self.shards : 3) + size(self.members) - 1) / size(self.members) >= (has(self.shards) ? self.shards : 3) / 2 + 1",message="placement Spread: losing the member with the most shards must leave a majority of primaries; use more shards, or a shard count that divides evenly over the members"
 // +kubebuilder:validation:XValidation:rule="!has(self.placement) || self.placement != 'Spread' || (has(self.shards) ? self.shards : 3) == (has(oldSelf.shards) ? oldSelf.shards : 3)",message="shards cannot be changed with placement Spread"
-// +kubebuilder:validation:XValidation:rule="!has(self.placement) || self.placement != 'Spread' || self.members.map(m, m.name) == oldSelf.members.map(m, m.name) || self.homeEpoch > oldSelf.homeEpoch",message="changing the members of placement Spread moves shards between them and requires a higher homeEpoch"
+// +kubebuilder:validation:XValidation:rule="!has(self.placement) || self.placement != 'Spread' || (size(self.members) == size(oldSelf.members) && self.members.all(m, oldSelf.members.exists(o, o.name == m.name))) || self.homeEpoch > oldSelf.homeEpoch",message="changing the members of placement Spread moves shards between them and requires a higher homeEpoch"
 type ValkeyGlobalSpec struct {
 	// Members are the Kubernetes clusters the Valkey spans.
 	// +kubebuilder:validation:MinItems=2

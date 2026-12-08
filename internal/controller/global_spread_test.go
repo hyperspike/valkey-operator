@@ -3,10 +3,12 @@ package controller
 import (
 	"context"
 	"errors"
+	"os/exec"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -147,6 +149,41 @@ func TestSlotsAssigned(t *testing.T) {
 	}
 }
 
+func TestForeignOwnsSlots(t *testing.T) {
+	if foreignOwnsSlots(map[string]*peerInfo{"x": {id: "x", flags: []string{"master"}}}) {
+		t.Error("no foreign primary owns slots")
+	}
+	if !foreignOwnsSlots(map[string]*peerInfo{"x": primaryPeer("x", 0)}) {
+		t.Error("a foreign primary owns slots")
+	}
+}
+
+func TestClusterSlotsAssigned(t *testing.T) {
+	info := "cluster_state:fail\r\ncluster_slots_assigned:5461\r\ncluster_slots_ok:5461\r\n"
+	if n := clusterSlotsAssigned(info); n != 5461 {
+		t.Errorf("slots assigned = %d, want 5461", n)
+	}
+	if n := clusterSlotsAssigned("cluster_state:fail\r\n"); n != 0 {
+		t.Errorf("slots assigned = %d, want 0", n)
+	}
+}
+
+func TestApplyManagedAnnotations(t *testing.T) {
+	got := applyManagedAnnotations(map[string]string{"other": "x"}, map[string]string{"a": "1", "b": "2"})
+	if got["a"] != "1" || got["b"] != "2" || got["other"] != "x" || got[globalLBAnnotationsKey] != "a,b" {
+		t.Fatalf("annotations = %v", got)
+	}
+	// b leaves the spec: it leaves the Service, other's stays.
+	got = applyManagedAnnotations(got, map[string]string{"a": "1"})
+	if _, ok := got["b"]; ok || got["a"] != "1" || got["other"] != "x" || got[globalLBAnnotationsKey] != "a" {
+		t.Errorf("annotations = %v", got)
+	}
+	got = applyManagedAnnotations(got, nil)
+	if _, ok := got["a"]; ok || got["other"] != "x" || len(got) != 1 {
+		t.Errorf("annotations = %v", got)
+	}
+}
+
 func lbFixture(t *testing.T, objs ...client.Object) (*ValkeyReconciler, client.Client, *globalContext, *hyperv1.Valkey) {
 	t.Helper()
 	vk, g, gc := testGlobal("east")
@@ -207,6 +244,40 @@ func TestUpsertGlobalLBServices(t *testing.T) {
 	}
 }
 
+func TestUpsertGlobalLBServicesKeepsDrainingPods(t *testing.T) {
+	ctx := context.Background()
+	sel := componentSelector(&hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "cache"}}, globalLBComponent)
+	draining := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "cache-global-6", Namespace: "cache", Labels: sel},
+		Spec:   corev1.ServiceSpec{Selector: map[string]string{"statefulset.kubernetes.io/pod-name": "cache-6"}},
+		Status: corev1.ServiceStatus{LoadBalancer: corev1.LoadBalancerStatus{Ingress: []corev1.LoadBalancerIngress{{IP: "10.59.1.6"}}}}}
+	gone := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "cache-global-7", Namespace: "cache", Labels: sel}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "cache-6", Namespace: "cache"}}
+	r, c, g, vk := lbFixture(t, draining, gone, pod)
+	if err := r.upsertGlobalLBServices(ctx, vk, g); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(draining), &corev1.Service{}); err != nil {
+		t.Errorf("the Service of pod 6, still running, is gone: %v", err)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(gone), &corev1.Service{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the Service of pod 7, gone, is kept: %v", err)
+	}
+	cm := &corev1.ConfigMap{}
+	if err := c.Get(ctx, client.ObjectKey{Name: "cache-global-lb", Namespace: "cache"}, cm); err != nil {
+		t.Fatal(err)
+	}
+	if cm.Data["cache-6"] != "10.59.1.6" {
+		t.Errorf("addresses = %v, want cache-6's", cm.Data)
+	}
+	// Pod 6 is past the size and announces what it has; it isn't waited for.
+	if err := c.Delete(ctx, draining); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.announceLoadBalancer(ctx, vk, []*valkeyNode{{name: "cache-6", index: 6}}); err != nil {
+		t.Errorf("announce = %v, want no wait for a removed pod", err)
+	}
+}
+
 func TestAnnounceLoadBalancerWaitsForAddresses(t *testing.T) {
 	ctx := context.Background()
 	lb := func(i int, ip string) *corev1.Service {
@@ -242,5 +313,33 @@ func TestMergeServicePorts(t *testing.T) {
 		[]corev1.ServicePort{{Name: "tcp"}, {Name: "bus"}})
 	if got[0].NodePort != 30001 || got[1].NodePort != 0 {
 		t.Errorf("ports = %+v", got)
+	}
+}
+
+func TestGlobalLBCommand(t *testing.T) {
+	vk, _, g := testGlobal("east")
+	g.spec.Network = hyperv1.GlobalNetworkLoadBalancer
+	cmd := valkeyCommandFor(vk, g)
+	if len(cmd) != 3 || cmd[0] != "sh" || cmd[1] != "-c" {
+		t.Fatalf("command = %q, want a shell", cmd)
+	}
+	script := cmd[2]
+	for _, want := range []string{
+		globalLBMountPath + `/$POD_NAME`,
+		`--cluster-announce-ip "$ip" --replica-announce-ip "$ip"`,
+		`--requirepass "$VALKEY_PASSWORD"`,
+		`--cluster-announce-hostname "$POD_NAME.east.cache-headless.cache.svc.clusterset.local"`,
+		`exec valkey-server "$@"`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("script %q lacks %q", script, want)
+		}
+	}
+	// kubelet expands $(VAR) in a command: the password must not be.
+	if strings.Contains(script, "$(") {
+		t.Errorf("script %q uses $(...), which kubelet would expand", script)
+	}
+	if out, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {
+		t.Errorf("script does not parse: %v: %s", err, out)
 	}
 }

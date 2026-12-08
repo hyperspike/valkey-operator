@@ -245,8 +245,9 @@ spec:
                 ? self.shards : 3) == (has(oldSelf.shards) ? oldSelf.shards : 3)'
             - message: changing the members of placement Spread moves shards between
                 them and requires a higher homeEpoch
-              rule: '!has(self.placement) || self.placement != ''Spread'' || self.members.map(m,
-                m.name) == oldSelf.members.map(m, m.name) || self.homeEpoch > oldSelf.homeEpoch'
+              rule: '!has(self.placement) || self.placement != ''Spread'' || (size(self.members)
+                == size(oldSelf.members) && self.members.all(m, oldSelf.members.exists(o,
+                o.name == m.name))) || self.homeEpoch > oldSelf.homeEpoch'
           status:
             description: |-
               ValkeyGlobalStatus is this cluster's view of the global Valkey. Each member

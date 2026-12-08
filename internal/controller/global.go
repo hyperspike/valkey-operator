@@ -77,8 +77,8 @@ type globalContext struct {
 	// fenced is true while another member announces a newer home than this
 	// copy of the spec (SplitHome): the member then acts as a satellite.
 	fenced bool
-	// announcedHome is the home the newest announced epoch names, when it
-	// differs from the spec's and the members announcing it agree.
+	// announcedHome is, while fenced, the home the newest announced epoch
+	// names when the members announcing it agree, "" when they don't.
 	announcedHome string
 }
 
@@ -138,9 +138,11 @@ func (g *globalContext) promoting() bool {
 }
 
 // effectiveHome is the member the satellites follow: the home the newest
-// announcement names while this member is fenced, the spec's otherwise.
+// announcement names while this member is fenced, the spec's otherwise. A
+// fenced member whose newest announcements disagree on the home has none:
+// "". It never falls back to the spec's, which may name this member.
 func (g *globalContext) effectiveHome() string {
-	if g.fenced && g.announcedHome != "" {
+	if g.fenced {
 		return g.announcedHome
 	}
 	return g.spec.Home
@@ -731,10 +733,23 @@ func (r *ValkeyReconciler) reconcileSatellite(ctx context.Context, valkey *hyper
 // knows no primary yet. It always returns a not-ready error: the next
 // reconcile sees what gossip brought.
 func (r *ValkeyReconciler) meetHome(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext, nodes []*valkeyNode) error {
+	home := g.effectiveHome()
+	switch home {
+	case "":
+		return notReadyf("member %s is fenced and the newest announcements disagree on the home: not joining any", g.member)
+	case g.member:
+		return notReadyf("member %s is fenced: the newest announcements name it the home, but its copy of the ValkeyGlobal is stale", g.member)
+	}
+	return r.meetMember(ctx, valkey, g, nodes, home)
+}
+
+// meetMember meets a member's seeds from a local node. It always returns a
+// not-ready error: the next reconcile sees what gossip brought.
+func (r *ValkeyReconciler) meetMember(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext, nodes []*valkeyNode, member string) error {
 	logger := log.FromContext(ctx)
 	met, known := 0, 0
 	n := nodes[0]
-	for _, seed := range g.seeds(valkey) {
+	for _, seed := range g.memberSeeds(valkey, member) {
 		host, port, err := net.SplitHostPort(seed)
 		if err != nil {
 			logger.Info("ignoring malformed seed", "seed", seed, "error", err.Error())
@@ -764,9 +779,9 @@ func (r *ValkeyReconciler) meetHome(ctx context.Context, valkey *hyperv1.Valkey,
 		}
 		met++
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Meet", "%s",
-			fmt.Sprintf("Met seed %s of home member %s", seed, g.effectiveHome()))
+			fmt.Sprintf("Met seed %s of member %s", seed, member))
 	}
-	return notReadyf("joining home member %s (%d seeds met, %d already known)", g.effectiveHome(), met, known)
+	return notReadyf("joining member %s (%d seeds met, %d already known)", member, met, known)
 }
 
 // forgetOnForeignTimeout bounds the forgets sent to one node of another
@@ -1036,7 +1051,7 @@ func (r *ValkeyReconciler) reconcileHomeEpoch(ctx context.Context, valkey *hyper
 	v := decideHome(g, claims)
 	g.fenced = v.split
 	g.announcedHome = ""
-	if v.split && v.home != g.spec.Home {
+	if v.split {
 		g.announcedHome = v.home
 	}
 	wasSplit := g.obj != nil && meta.IsStatusConditionTrue(g.obj.Status.Conditions, hyperv1.GlobalConditionSplitHome)
@@ -1214,6 +1229,77 @@ func (r *ValkeyReconciler) reconcileSpread(ctx context.Context, valkey *hyperv1.
 	return nil
 }
 
+// foreignOwnsSlots reports whether another member's primary owns slots.
+func foreignOwnsSlots(foreign map[string]*peerInfo) bool {
+	for _, p := range foreign {
+		if p.isPrimary() && len(p.slots) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// memberWithSlots returns the first other member, in name order, one of
+// whose seeds reports assigned slots (CLUSTER INFO), or "" when none can be
+// reached or none has any. It is read only when this member knows of no
+// slot, which a home of placement Spread can't tell apart from a new
+// cluster after losing its nodes.conf.
+func (r *ValkeyReconciler) memberWithSlots(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext) string {
+	names := make([]string, 0, len(g.spec.Members))
+	for _, m := range g.spec.Members {
+		if m.Name != g.member {
+			names = append(names, m.Name)
+		}
+	}
+	sort.Strings(names)
+	for _, m := range names {
+		for _, seed := range g.memberSeeds(valkey, m) {
+			if r.seedHasSlots(ctx, valkey, seed) {
+				return m
+			}
+		}
+	}
+	return ""
+}
+
+// seedHasSlots reports whether the node at addr reports assigned slots.
+func (r *ValkeyReconciler) seedHasSlots(ctx context.Context, valkey *hyperv1.Valkey, addr string) bool {
+	logger := log.FromContext(ctx)
+	nctx, cancel := context.WithTimeout(ctx, homeClaimTimeout)
+	defer cancel()
+	opt, err := r.clientOption(nctx, valkey)
+	if err != nil {
+		return false
+	}
+	opt.InitAddress = []string{addr}
+	opt.ForceSingleClient = true
+	opt.Dialer.Timeout = homeClaimTimeout
+	opt.ConnWriteTimeout = homeClaimTimeout
+	vc, err := valkeyClient.NewClient(opt)
+	if err != nil {
+		logger.V(1).Info("cannot reach a seed of another member", "addr", addr, "error", err.Error())
+		return false
+	}
+	defer vc.Close()
+	info, err := vc.Do(nctx, vc.B().ClusterInfo().Build()).ToString()
+	if err != nil {
+		logger.V(1).Info("cannot read the cluster info of a seed of another member", "addr", addr, "error", err.Error())
+		return false
+	}
+	return clusterSlotsAssigned(info) > 0
+}
+
+// clusterSlotsAssigned parses cluster_slots_assigned out of CLUSTER INFO.
+func clusterSlotsAssigned(info string) int {
+	for _, line := range strings.Split(info, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "cluster_slots_assigned:"); ok {
+			n, _ := strconv.Atoi(v)
+			return n
+		}
+	}
+	return 0
+}
+
 // slotsAssigned reports whether any node, local or another member's, owns
 // slots: the cluster has been created.
 func slotsAssigned(nodes []*valkeyNode, foreign map[string]*peerInfo) bool {
@@ -1243,10 +1329,46 @@ func globalLBServiceName(valkey *hyperv1.Valkey, i int) string {
 	return fmt.Sprintf("%s-global-%d", valkey.Name, i)
 }
 
+// globalLBAnnotationsKey records, on a per-pod LoadBalancer Service, the
+// annotation keys spec.loadBalancer.annotations set, so that a key removed
+// from the spec is removed from the Service too, while annotations other
+// controllers add are left alone.
+const globalLBAnnotationsKey = "hyperspike.io/global-lb-annotations"
+
+// applyManagedAnnotations sets want on have, removing the keys an earlier
+// spec set (recorded under globalLBAnnotationsKey) that want no longer has.
+func applyManagedAnnotations(have, want map[string]string) map[string]string {
+	if have == nil {
+		have = map[string]string{}
+	}
+	for _, k := range strings.Split(have[globalLBAnnotationsKey], ",") {
+		if _, keep := want[k]; k != "" && !keep {
+			delete(have, k)
+		}
+	}
+	delete(have, globalLBAnnotationsKey)
+	if len(want) == 0 {
+		return have
+	}
+	maps.Copy(have, want)
+	keys := slices.Sorted(maps.Keys(want))
+	have[globalLBAnnotationsKey] = strings.Join(keys, ",")
+	return have
+}
+
+// globalLBIndex is the pod index of a per-pod LoadBalancer Service, from its
+// name.
+func globalLBIndex(valkey *hyperv1.Valkey, name string) (int, bool) {
+	i, err := strconv.Atoi(strings.TrimPrefix(name, valkey.Name+"-global-"))
+	return i, err == nil && strings.HasPrefix(name, valkey.Name+"-global-")
+}
+
 // upsertGlobalLBServices gives every pod (replicas too) its own LoadBalancer
-// Service with the client and bus ports, and deletes those of pods beyond
-// the current size. They publish not-ready pods: a node is only Ready once
-// the cluster is, which it can't be before the other members reach it.
+// Service with the client and bus ports. A Service of a pod beyond the
+// current size is kept until that pod is gone: during a scale down the pod
+// still serves (and is drained) through it, and the other members reach it
+// only there. They publish not-ready pods: a node is only Ready once the
+// cluster is, which it can't be before the other members reach it.
 func (r *ValkeyReconciler) upsertGlobalLBServices(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext) error {
 	pods := int(podCount(valkey))
 	var annotations map[string]string
@@ -1257,12 +1379,7 @@ func (r *ValkeyReconciler) upsertGlobalLBServices(ctx context.Context, valkey *h
 		svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: globalLBServiceName(valkey, i), Namespace: valkey.Namespace}}
 		op, err := controllerutil.CreateOrUpdate(ctx, r.Client, svc, func() error {
 			svc.Labels = mergeLabels(svc.Labels, mergeLabels(labels(valkey), globalLBSelector(valkey)))
-			if len(annotations) > 0 {
-				if svc.Annotations == nil {
-					svc.Annotations = map[string]string{}
-				}
-				maps.Copy(svc.Annotations, annotations)
-			}
+			svc.Annotations = applyManagedAnnotations(svc.Annotations, annotations)
 			svc.Spec.Type = corev1.ServiceTypeLoadBalancer
 			svc.Spec.PublishNotReadyAddresses = true
 			svc.Spec.Selector = map[string]string{"statefulset.kubernetes.io/pod-name": fmt.Sprintf("%s-%d", valkey.Name, i)}
@@ -1286,13 +1403,52 @@ func (r *ValkeyReconciler) upsertGlobalLBServices(ctx context.Context, valkey *h
 	}
 	for i := range list.Items {
 		svc := &list.Items[i]
-		idx, err := strconv.Atoi(strings.TrimPrefix(svc.Name, valkey.Name+"-global-"))
-		if err != nil || idx < pods {
+		idx, ok := globalLBIndex(valkey, svc.Name)
+		if !ok || idx < pods {
 			continue
+		}
+		pod := &corev1.Pod{}
+		err := r.Get(ctx, client.ObjectKey{Namespace: valkey.Namespace, Name: fmt.Sprintf("%s-%d", valkey.Name, idx)}, pod)
+		if err == nil {
+			continue // still running, or draining: keep its route
+		}
+		if !apierrors.IsNotFound(err) {
+			return err
 		}
 		if err := r.Delete(ctx, svc); err != nil && !apierrors.IsNotFound(err) {
 			return err
 		}
+	}
+	return r.upsertGlobalLBAddresses(ctx, valkey)
+}
+
+// globalLBConfigMapName is the ConfigMap that lists each pod's LoadBalancer
+// IP, mounted into the pods at globalLBMountPath.
+func globalLBConfigMapName(valkey *hyperv1.Valkey) string {
+	return valkey.Name + "-global-lb"
+}
+
+// globalLBMountPath is where a pod finds its LoadBalancer IP, in the file
+// named after the pod.
+const globalLBMountPath = "/valkey/global-lb"
+
+// upsertGlobalLBAddresses writes each pod's LoadBalancer IP to the ConfigMap
+// the pods mount, so that a node that restarts announces its LoadBalancer IP
+// from the start, instead of its pod IP until the next reconcile sets
+// cluster-announce-ip again.
+func (r *ValkeyReconciler) upsertGlobalLBAddresses(ctx context.Context, valkey *hyperv1.Valkey) error {
+	ips, err := r.loadBalancerIPs(ctx, valkey)
+	if err != nil {
+		return err
+	}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: globalLBConfigMapName(valkey), Namespace: valkey.Namespace}}
+	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, cm, func() error {
+		cm.Labels = mergeLabels(cm.Labels, mergeLabels(labels(valkey), globalLBSelector(valkey)))
+		cm.Data = ips
+		return controllerutil.SetControllerReference(valkey, cm, r.Scheme)
+	})
+	if err != nil {
+		return fmt.Errorf("upserting ConfigMap %s: %w", cm.Name, err)
 	}
 	return nil
 }
@@ -1342,16 +1498,19 @@ func (r *ValkeyReconciler) loadBalancerIPs(ctx context.Context, valkey *hyperv1.
 // announceLoadBalancer makes every local node announce its pod's
 // LoadBalancer IP, before it meets another member: the other members can't
 // reach its pod IP, and the address a node announces is the one gossip
-// spreads. cluster-announce-ip is not persisted, so a restarted node
-// announces its pod IP until the next reconcile sets it again.
+// spreads. A node that restarts reads it from the ConfigMap
+// upsertGlobalLBAddresses writes; this covers a node that started before its
+// Service had an address. Only the pods of the current size must have one:
+// a pod being removed whose Service is already gone is drained as it is.
 func (r *ValkeyReconciler) announceLoadBalancer(ctx context.Context, valkey *hyperv1.Valkey, nodes []*valkeyNode) error {
 	ips, err := r.loadBalancerIPs(ctx, valkey)
 	if err != nil {
 		return err
 	}
+	pods := int(podCount(valkey))
 	var missing []string
 	for _, n := range nodes {
-		if ips[n.name] == "" {
+		if ips[n.name] == "" && n.index < pods {
 			missing = append(missing, n.name)
 		}
 	}
@@ -1361,6 +1520,9 @@ func (r *ValkeyReconciler) announceLoadBalancer(ctx context.Context, valkey *hyp
 	}
 	for _, n := range nodes {
 		ip := ips[n.name]
+		if ip == "" {
+			continue
+		}
 		cur, err := n.client.Do(ctx, n.client.B().ConfigGet().Parameter("*-announce-ip").Build()).AsStrMap()
 		if err == nil && cur["cluster-announce-ip"] == ip && cur["replica-announce-ip"] == ip {
 			continue
