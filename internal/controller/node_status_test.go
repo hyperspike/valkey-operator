@@ -2,10 +2,13 @@ package controller
 
 import (
 	"testing"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	globalcfg "hyperspike.io/valkey-operator/cfg"
 )
 
 func TestFormatSlots(t *testing.T) {
@@ -69,5 +72,39 @@ func TestNodeStatusesStandalone(t *testing.T) {
 	}
 	if nodeStatuses(nil, true) != nil {
 		t.Error("no pods must give no nodes")
+	}
+}
+
+func TestNodeProbeTracker(t *testing.T) {
+	var tr nodeProbeTracker
+	a := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "a"}}
+	b := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "b"}}
+	now := time.Now()
+	if !tr.due(a, now) {
+		t.Fatal("first probe of a should be due")
+	}
+	if tr.due(a, now.Add(nodeProbeInterval/2)) {
+		t.Error("probe of a within the interval should not be due")
+	}
+	if !tr.due(b, now.Add(time.Second)) {
+		t.Error("b is throttled separately from a")
+	}
+	if !tr.due(a, now.Add(nodeProbeInterval)) {
+		t.Error("probe of a after the interval should be due")
+	}
+	tr.probed(a, now.Add(2*nodeProbeInterval))
+	if tr.due(a, now.Add(2*nodeProbeInterval+time.Second)) {
+		t.Error("an unthrottled probe should restart the interval")
+	}
+}
+
+func TestNodeStatusRefreshConfig(t *testing.T) {
+	r := &ValkeyReconciler{}
+	if got := r.nodeStatusRefresh(); got != globalcfg.DefaultNodeStatusRefresh {
+		t.Errorf("no config: got %v, want %v", got, globalcfg.DefaultNodeStatusRefresh)
+	}
+	r.GlobalConfig = &globalcfg.Config{NodeStatusRefresh: 0}
+	if got := r.nodeStatusRefresh(); got != 0 {
+		t.Errorf("disabled: got %v, want 0", got)
 	}
 }

@@ -324,10 +324,15 @@ zone it runs on.
 kubectl get valkey my-valkey -o jsonpath='{range .status.nodes[*]}{.name}{"\t"}{.role}{"\t"}{.slots}{.primary}{"\n"}{end}'
 ```
 
-It is refreshed on each health check, including while the cluster isn't
-ready. A node the operator can't query is listed with `reachable: false`. It
-leaves out values that change on every read, such as replication offsets, so
-the status is only rewritten when the cluster's layout changes.
+It is refreshed on each health check of a healthy cluster, and at most every
+30 seconds while the cluster isn't ready or a surge rollout runs. A healthy
+cluster is also checked again every 5 minutes, so a failover that raises no
+Kubernetes event still shows up; set `nodeStatusRefresh` in the operator's
+config ConfigMap to a Go duration to change that, or to `0` to turn it off.
+A node the operator can't query is listed with `reachable: false`, and the
+list is cleared as soon as the Valkey starts to hibernate. It leaves out values
+that change on every read, such as replication offsets, so the status is only
+rewritten when the cluster's layout changes.
 
 ## Project Distribution
 

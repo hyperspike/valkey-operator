@@ -129,6 +129,8 @@ type ValkeyReconciler struct {
 	zones zoneCache
 	// failovers times the planned failovers of rollouts (see handOffPrimary).
 	failovers failoverTracker
+	// nodeProbes throttles the status.nodes probes (see refreshNodeStatus).
+	nodeProbes nodeProbeTracker
 }
 
 // zoneTTL is how long a node's zone label is trusted before it is read again.
@@ -285,7 +287,14 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			if err := r.reconcileStatefulSet(ctx, valkey, true); err != nil {
 				return ctrl.Result{}, err
 			}
-			return r.reconcileSurge(ctx, valkey)
+			res, err := r.reconcileSurge(ctx, valkey)
+			// Primaries move to the surge pods and back during the rollout.
+			if r.refreshNodeStatus(ctx, valkey, true) {
+				if uerr := r.Client.Status().Update(ctx, valkey); uerr != nil {
+					log.FromContext(ctx).Error(uerr, "failed to update status.nodes")
+				}
+			}
+			return res, err
 		}
 	}
 	// When the cluster shrinks, move every slot (and its keys) off the pods
@@ -322,9 +331,11 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err = r.checkState(ctx, valkey); err != nil {
 		return r.requeueIfNotReady(ctx, valkey, err)
 	}
-	if setNodeStatus(valkey, r.observeNodes(ctx, valkey)) {
-		if err = r.Client.Status().Update(ctx, valkey); err != nil {
-			return ctrl.Result{}, err
+	// status.nodes is only a report: failing to write it must not hold up
+	// the rollout and persistence steps below.
+	if r.refreshNodeStatus(ctx, valkey, false) {
+		if uerr := r.Client.Status().Update(ctx, valkey); uerr != nil {
+			log.FromContext(ctx).Error(uerr, "failed to update status.nodes")
 		}
 	}
 	if !valkey.Status.Ready {
@@ -356,7 +367,7 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 	// A failover where every pod stays ready raises no event, so a healthy
 	// cluster is checked again periodically to keep status.nodes current.
-	return ctrl.Result{RequeueAfter: nodeStatusRefresh}, nil
+	return ctrl.Result{RequeueAfter: r.nodeStatusRefresh()}, nil
 }
 
 // requeueIfNotReady turns transient cluster states into a quiet requeue (and
@@ -369,8 +380,9 @@ func (r *ValkeyReconciler) requeueIfNotReady(ctx context.Context, valkey *hyperv
 	logger := log.FromContext(ctx)
 	logger.Info("cluster not ready, requeueing", "reason", err.Error())
 	// A cluster that isn't ready is when status.nodes is most useful, so it
-	// is refreshed here as well as on the healthy path.
-	nodesChanged := setNodeStatus(valkey, r.observeNodes(ctx, valkey))
+	// is refreshed here as well as on the healthy path, but throttled: this
+	// path requeues every 5s and the probe dials every pod.
+	nodesChanged := r.refreshNodeStatus(ctx, valkey, true)
 	if valkey.Status.Ready || nodesChanged {
 		valkey.Status.Ready = false
 		if uerr := r.Client.Status().Update(ctx, valkey); uerr != nil {

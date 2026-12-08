@@ -1,10 +1,15 @@
 package cfg
 
+import "time"
+
 var (
 	// Default Settings
 	DefaultSidecarImage string
 	DefaultValkeyImage  string
 	DefaultNodes        int32 = 3
+	// DefaultNodeStatusRefresh is how often a healthy Valkey is reconciled
+	// again to refresh status.nodes.
+	DefaultNodeStatusRefresh = 5 * time.Minute
 )
 
 type Config struct {
@@ -14,6 +19,9 @@ type Config struct {
 	ValkeyImage string `json:"valkeyImage"`
 	// The default number of nodes to use
 	Nodes int32 `json:"nodes"`
+	// How often a healthy Valkey is reconciled again so status.nodes picks
+	// up changes that raise no Kubernetes event; 0 turns it off.
+	NodeStatusRefresh time.Duration `json:"nodeStatusRefresh"`
 }
 
 func Defaults() *Config {
@@ -21,5 +29,7 @@ func Defaults() *Config {
 		SidecarImage: DefaultSidecarImage,
 		ValkeyImage:  DefaultValkeyImage,
 		Nodes:        DefaultNodes,
+
+		NodeStatusRefresh: DefaultNodeStatusRefresh,
 	}
 }

@@ -6,14 +6,17 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	globalcfg "hyperspike.io/valkey-operator/cfg"
 )
 
 const (
@@ -23,10 +26,71 @@ const (
 	// infoRoleReplica is how INFO replication names a replica.
 	infoRoleReplica = "slave"
 
-	// nodeStatusRefresh is how often a healthy Valkey is reconciled again so
-	// status.nodes picks up changes that raise no Kubernetes event.
-	nodeStatusRefresh = time.Minute
+	// nodeProbeInterval is the least time between two node probes of the
+	// same Valkey on the not-ready and surge paths. Those requeue every few
+	// seconds, and a probe dials every pod, waiting out the dial timeout for
+	// each one that is down.
+	nodeProbeInterval = 30 * time.Second
 )
+
+// nodeProbeTracker remembers when each Valkey's nodes were last probed for
+// status.nodes, so the fast requeue paths don't probe on every pass.
+type nodeProbeTracker struct {
+	mu   sync.Mutex
+	last map[types.NamespacedName]time.Time
+}
+
+// due reports whether the Valkey's nodes may be probed now, and if so
+// records that they are being probed.
+func (t *nodeProbeTracker) due(valkey *hyperv1.Valkey, now time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	key := client.ObjectKeyFromObject(valkey)
+	if last, ok := t.last[key]; ok && now.Sub(last) < nodeProbeInterval {
+		return false
+	}
+	if t.last == nil {
+		t.last = map[types.NamespacedName]time.Time{}
+	}
+	t.last[key] = now
+	return true
+}
+
+// probed records that the Valkey's nodes were just probed.
+func (t *nodeProbeTracker) probed(valkey *hyperv1.Valkey, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.last == nil {
+		t.last = map[types.NamespacedName]time.Time{}
+	}
+	t.last[client.ObjectKeyFromObject(valkey)] = now
+}
+
+// refreshNodeStatus probes the nodes into valkey.Status.Nodes and reports
+// whether they changed. With throttle set it skips the probe if one ran less
+// than nodeProbeInterval ago; the caller is a path that requeues quickly.
+func (r *ValkeyReconciler) refreshNodeStatus(ctx context.Context, valkey *hyperv1.Valkey, throttle bool) bool {
+	now := time.Now()
+	if throttle {
+		if !r.nodeProbes.due(valkey, now) {
+			return false
+		}
+	} else {
+		// The throttled paths count from this probe too.
+		r.nodeProbes.probed(valkey, now)
+	}
+	return setNodeStatus(valkey, r.observeNodes(ctx, valkey))
+}
+
+// nodeStatusRefresh is how often a healthy Valkey is reconciled again so
+// status.nodes picks up changes that raise no Kubernetes event, such as a
+// failover where every pod stays ready. 0 turns it off.
+func (r *ValkeyReconciler) nodeStatusRefresh() time.Duration {
+	if r.GlobalConfig == nil {
+		return globalcfg.DefaultNodeStatusRefresh
+	}
+	return r.GlobalConfig.NodeStatusRefresh
+}
 
 // observeNodes asks every pod about itself for status.nodes. It only reports:
 // a pod that can't be read is listed as unreachable, and if the pods can't be

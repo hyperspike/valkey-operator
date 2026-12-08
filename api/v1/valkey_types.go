@@ -498,8 +498,8 @@ type ValkeyStatus struct {
 
 	// Nodes is what each Valkey server last reported about itself, one
 	// entry per pod, ordered by pod ordinal. It is refreshed while the
-	// operator checks the cluster's health, and cleared while the Valkey
-	// hibernates.
+	// operator checks the cluster's health, and cleared once the Valkey
+	// starts to hibernate.
 	// +optional
 	// +listType=map
 	// +listMapKey=name

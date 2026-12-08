@@ -160,8 +160,9 @@ func (r *ValkeyReconciler) setHibernated(ctx context.Context, valkey *hyperv1.Va
 		valkey.Status.Ready = false
 		changed = true
 	}
-	// Once every pod is stopped there are no nodes to report.
-	if status == metav1.ConditionTrue && valkey.Status.Nodes != nil {
+	// Stopping pods no longer serve, and no probe runs while the Valkey
+	// hibernates, so the last report would only go stale.
+	if valkey.Status.Nodes != nil {
 		valkey.Status.Nodes = nil
 		changed = true
 	}
