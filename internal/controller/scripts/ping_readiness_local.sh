@@ -55,17 +55,27 @@ fi
 VALKEY_SYNC_FILE=/tmp/.valkey_sync_check
 if [ "$nodes" != "1" ]; then
   rc=0
-  info=$(timeout -s 15 $1 valkey-cli -h localhost -p $VALKEY_PORT_NUMBER INFO server replication | tr -d '\r') || rc=$?
+  # No pipe here: POSIX sh has no pipefail, so a pipe would hide valkey-cli's
+  # exit status behind tr's.
+  info=$(timeout -s 15 $1 valkey-cli -h localhost -p $VALKEY_PORT_NUMBER INFO server replication) || rc=$?
+  # GNU timeout exits 124; BusyBox timeout exits 128+signal (143 for SIGTERM)
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 143 ]; then
+    echo "Timed out"
+    exit 1
+  fi
   if [ "$rc" -ne 0 ]; then
     echo "info: $rc"
     exit 1
   fi
+  info=$(echo "$info" | tr -d '\r')
   run_id=$(echo "$info" | sed -n 's/^run_id://p')
   if [ ! -f "$VALKEY_SYNC_FILE" ] || [ "$(cat "$VALKEY_SYNC_FILE")" != "$run_id" ]; then
     case "$(echo "$info" | sed -n 's/^role://p')" in
       master)
-        # CLUSTER NODES fields 9 and on are the slots a node owns.
-        slots=$(timeout -s 15 $1 valkey-cli -h localhost -p $VALKEY_PORT_NUMBER CLUSTER NODES | tr -d '\r' | awk '/myself/ { print NF - 8 }') || true
+        # CLUSTER NODES fields 9 and on are the slots a node owns, plus
+        # [slot->-node] / [slot-<-node] entries for slots in migration, which
+        # are not counted: an empty primary importing slots holds no data yet.
+        slots=$(timeout -s 15 $1 valkey-cli -h localhost -p $VALKEY_PORT_NUMBER CLUSTER NODES | tr -d '\r' | awk '/myself/ { n = 0; for (i = 9; i <= NF; i++) if ($i !~ /^\[/) n++; print n }') || true
         if [ "${slots:-0}" -le 0 ]; then
           echo "primary owns no slots"
           exit 1

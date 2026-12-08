@@ -637,7 +637,14 @@ func planReplicaSurge(main, surge []*valkeyNode, updated map[string]bool, partit
 			}
 		}
 	}
-	for _, v := range all {
+	// Once every main pod is rolled, the surge pods are about to go: only
+	// the main replicas must hold a full copy, so a surge replica stuck
+	// re-syncing (or with its link down) does not hold up surgeDelete.
+	syncing := all
+	if allUpdated {
+		syncing = main
+	}
+	for _, v := range syncing {
 		if !v.isPrimary() && !v.synced {
 			return waitFor("%s is still syncing", v.name)
 		}

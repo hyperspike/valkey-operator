@@ -3073,11 +3073,14 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 									},
 								},
 							},
+							// TimeoutSeconds covers the slowest probe, the first
+							// of a server process: PING, CLUSTER INFO, INFO and
+							// CLUSTER NODES at up to 1s each.
 							ReadinessProbe: &corev1.Probe{
 								InitialDelaySeconds: 5,
 								PeriodSeconds:       5,
 								FailureThreshold:    5,
-								TimeoutSeconds:      2,
+								TimeoutSeconds:      5,
 								SuccessThreshold:    1,
 								ProbeHandler: corev1.ProbeHandler{
 									Exec: &corev1.ExecAction{

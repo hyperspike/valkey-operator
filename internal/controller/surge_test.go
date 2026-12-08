@@ -272,6 +272,10 @@ func TestPlanReplicaSurgeWalksThroughARollout(t *testing.T) {
 	expectStep(t, plan(main, 0), surgeWait, nil)
 	p2.synced = true
 	expectStep(t, plan(main, 0), surgeDelete, nil)
+	// Once every main pod is rolled and synced, a surge replica that is
+	// re-syncing or has lost its link does not hold up its own deletion.
+	s.synced = false
+	expectStep(t, plan(main, 0), surgeDelete, nil)
 }
 
 func TestPlanReplicaSurgeFailsBackAPromotedSurgePod(t *testing.T) {
