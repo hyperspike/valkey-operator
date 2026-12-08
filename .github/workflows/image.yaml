@@ -85,7 +85,7 @@ jobs:
         make V=1 GOOS=${platform%/*} GOARCH=${platform#*/}
     - name: Build and push Docker image
       id: docker_build_controller
-      uses: docker/build-push-action@ca877d9245402d1537745e0e356eab47c3520991
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
       with:
         file: Dockerfile.controller
         context: .
@@ -94,7 +94,7 @@ jobs:
         annotations: ${{ steps.meta_controller.outputs.annotations }}
         outputs: type=image,"name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}",push-by-digest=true,name-canonical=true,push=true
     - name: Build and push Sidecar image
-      uses: docker/build-push-action@ca877d9245402d1537745e0e356eab47c3520991
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
       id: docker_build_sidecar
       with:
         file: Dockerfile.sidecar
@@ -104,7 +104,7 @@ jobs:
         annotations: ${{ steps.meta_sidecar.outputs.annotations }}
         outputs: type=image,"name=${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey-sidecar",push-by-digest=true,name-canonical=true,push=true
     - name: Build and push Valkey image
-      uses: docker/build-push-action@ca877d9245402d1537745e0e356eab47c3520991
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
       id: docker_build_valkey
       with:
         file: Dockerfile.valkey

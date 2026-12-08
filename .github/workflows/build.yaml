@@ -51,7 +51,7 @@ jobs:
           type=ref,event=pr
           type=sha,format=long
     - name: Build Operator image
-      uses: docker/build-push-action@ca877d9245402d1537745e0e356eab47c3520991
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
       id: docker_build_operator
       with:
         file: Dockerfile.controller
