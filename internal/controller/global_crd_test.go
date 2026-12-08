@@ -63,7 +63,25 @@ var _ = Describe("ValkeyGlobal CRD", func() {
 			"bad-name":  func(g *hyperv1.ValkeyGlobal) { g.Spec.Members[1].Name = "West_1" },
 			"no-auth":   func(g *hyperv1.ValkeyGlobal) { g.Spec.ServicePassword = nil },
 			"both-auth": func(g *hyperv1.ValkeyGlobal) { g.Spec.AnonymousAuth = true },
-			"network":   func(g *hyperv1.ValkeyGlobal) { g.Spec.Network = "LoadBalancer" },
+			"network":   func(g *hyperv1.ValkeyGlobal) { g.Spec.Network = "Overlay" },
+			"lb-no-seeds": func(g *hyperv1.ValkeyGlobal) {
+				g.Spec.Network = hyperv1.GlobalNetworkLoadBalancer
+				g.Spec.Members[0].Seeds = []string{"10.0.0.1:6379"}
+			},
+			"lb-settings-on-mesh": func(g *hyperv1.ValkeyGlobal) {
+				g.Spec.LoadBalancer = &hyperv1.GlobalLoadBalancer{}
+			},
+			"placement": func(g *hyperv1.ValkeyGlobal) { g.Spec.Placement = "Anywhere" },
+			"spread-two-members": func(g *hyperv1.ValkeyGlobal) {
+				g.Spec.Placement = hyperv1.GlobalPlacementSpread
+			},
+			// 4 shards over 3 members: the member with 2 takes half the
+			// primaries with it.
+			"spread-no-quorum": func(g *hyperv1.ValkeyGlobal) {
+				g.Spec.Members = append(g.Spec.Members, hyperv1.GlobalMember{Name: "north"})
+				g.Spec.Placement = hyperv1.GlobalPlacementSpread
+				g.Spec.Shards = 4
+			},
 		} {
 			g := newGlobal(name)
 			mutate(g)
@@ -74,6 +92,43 @@ var _ = Describe("ValkeyGlobal CRD", func() {
 		g.Spec.ServicePassword = nil
 		g.Spec.AnonymousAuth = true
 		create(g)
+	})
+
+	It("takes network LoadBalancer with seeds on every member", func() {
+		g := newGlobal("lb")
+		g.Spec.Network = hyperv1.GlobalNetworkLoadBalancer
+		g.Spec.LoadBalancer = &hyperv1.GlobalLoadBalancer{Annotations: map[string]string{"a": "b"}}
+		g.Spec.Members[0].Seeds = []string{"10.0.0.1:6379"}
+		g.Spec.Members[1].Seeds = []string{"10.0.1.1:6379"}
+		create(g)
+		got := &hyperv1.ValkeyGlobal{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(g), got)).To(Succeed())
+		Expect(got.Spec.Placement).To(Equal(hyperv1.GlobalPlacementHome))
+	})
+
+	It("fixes a Spread placement's shards, and its members without a higher epoch", func() {
+		g := newGlobal("spread")
+		g.Spec.Members = append(g.Spec.Members, hyperv1.GlobalMember{Name: "north"})
+		g.Spec.Placement = hyperv1.GlobalPlacementSpread
+		create(g)
+
+		Expect(update(g, func(g *hyperv1.ValkeyGlobal) { g.Spec.Placement = hyperv1.GlobalPlacementHome })).NotTo(Succeed())
+		Expect(update(g, func(g *hyperv1.ValkeyGlobal) { g.Spec.Shards = 6 })).NotTo(Succeed())
+		addSouth := func(g *hyperv1.ValkeyGlobal) {
+			g.Spec.Members = append(g.Spec.Members, hyperv1.GlobalMember{Name: "south"})
+			g.Spec.Shards = 3
+		}
+		Expect(update(g, addSouth)).NotTo(Succeed())
+		Expect(update(g, func(g *hyperv1.ValkeyGlobal) {
+			addSouth(g)
+			g.Spec.HomeEpoch = 2
+		})).To(Succeed())
+		// Seeds are not the member list: they change freely.
+		Expect(update(g, func(g *hyperv1.ValkeyGlobal) { g.Spec.Members[0].Seeds = []string{"10.0.0.1:6379"} })).To(Succeed())
+
+		home := newGlobal("home-placement")
+		create(home)
+		Expect(update(home, func(g *hyperv1.ValkeyGlobal) { g.Spec.Placement = hyperv1.GlobalPlacementSpread })).NotTo(Succeed())
 	})
 
 	It("moves the home only with a higher epoch", func() {

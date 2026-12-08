@@ -231,6 +231,11 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			return ctrl.Result{}, err
 		}
 	}
+	if global.loadBalancer() {
+		if err = r.upsertGlobalLBServices(ctx, valkey, global); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	if valkey.Spec.ServiceMonitor {
 		if err = r.upsertServiceMonitor(ctx, valkey); err != nil {
 			return ctrl.Result{}, err
@@ -339,7 +344,9 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 	// balanceNodes meets new pods and forgets removed ones, so it runs before
 	// checkState, which requires the cluster to know exactly the desired nodes.
-	if !standalone && externalType != LoadBalancer {
+	// It matches the addresses nodes list against pod IPs, which nodes that
+	// announce a LoadBalancer IP are never listed under.
+	if !standalone && externalType != LoadBalancer && !global.loadBalancer() {
 		if err := r.balanceNodes(ctx, valkey); err != nil {
 			return r.requeueIfNotReady(ctx, valkey, err)
 		}
@@ -967,8 +974,15 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 
 	// With LoadBalancer external access the nodes announce the LoadBalancer
 	// IPs, so the address a peer is listed under is not its pod IP.
-	podIPAddrs := valkey.Spec.ExternalAccess == nil || !valkey.Spec.ExternalAccess.Enabled ||
-		valkey.Spec.ExternalAccess.Type != LoadBalancer
+	podIPAddrs := (valkey.Spec.ExternalAccess == nil || !valkey.Spec.ExternalAccess.Enabled ||
+		valkey.Spec.ExternalAccess.Type != LoadBalancer) && !global.loadBalancer()
+	// A global Valkey on network LoadBalancer: every node announces its
+	// LoadBalancer IP before anything meets another member.
+	if global.loadBalancer() {
+		if err := r.announceLoadBalancer(ctx, valkey, connectedNodes); err != nil {
+			return err
+		}
+	}
 
 	// ensure that all nodes in the cluster are connected to each other
 	for _, node := range connectedNodes {
@@ -1093,13 +1107,14 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	}
 	// A primary whose pod came back with a new ID still has its data on its
 	// replicas: promote one before the old ID is forgotten.
-	// Only the home promotes: a fenced member's primaries belong to the home
-	// that replaced it. Outside the home, a vanished primary that still owns
-	// slots is not forgotten either: its shard is left to Valkey's election
-	// (or the new home's promotion), and forgetting it would leave the slots
-	// unowned with the data on an orphaned replica.
+	// Only the home of placement Home promotes: a fenced member's primaries
+	// belong to the home that replaced it, and with placement Spread
+	// Valkey's election always has a majority. Otherwise a vanished primary
+	// that still owns slots is not forgotten either: its shard is left to
+	// Valkey's election (or the new home's promotion), and forgetting it
+	// would leave the slots unowned with the data on an orphaned replica.
 	promote := replicasToPromote(allNodes, stale)
-	if len(promote) > 0 && global != nil && !global.home() {
+	if len(promote) > 0 && global != nil && !global.promotes() {
 		for _, node := range promote {
 			if ownsSlotsInView(allNodes, node.primary) {
 				delete(stale, node.primary)
@@ -1152,6 +1167,14 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 		return err
 	}
 
+	// With placement Spread the home only creates the slots; once they
+	// exist, every member places its own shards.
+	if global.spread() && (!global.home() || slotsAssigned(allNodes, foreign)) {
+		r.globalCondition(ctx, global, metav1.Condition{Type: hyperv1.GlobalConditionPromotion,
+			Status: metav1.ConditionFalse, Reason: "Spread",
+			Message: "primaries are spread over the members: Valkey's own election replaces a lost member's"})
+		return r.reconcileSpread(ctx, valkey, global, allNodes, foreign, claims)
+	}
 	if global != nil && !global.home() {
 		cond := metav1.Condition{Type: hyperv1.GlobalConditionPromotion, Status: metav1.ConditionFalse,
 			Reason: "NotHome", Message: fmt.Sprintf("member %s is a satellite of home %s", global.member, global.effectiveHome())}
@@ -1161,7 +1184,7 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 		r.globalCondition(ctx, global, cond)
 		return r.reconcileSatellite(ctx, valkey, global, allNodes, foreign)
 	}
-	if global != nil {
+	if global != nil && !global.spread() {
 		if err := r.reconcileHomeForeign(ctx, valkey, global, allNodes, foreign, claims); err != nil {
 			return err
 		}

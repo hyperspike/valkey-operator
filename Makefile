@@ -80,7 +80,7 @@ generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and
 	$Q$(CONTROLLER_GEN) object:headerFile="hack/boilerplate.go.txt" paths="./..."
 
 .PHONY: e2e-global
-e2e-global: ## Run the two-cluster global Valkey e2e on minikube profiles vk-east and vk-west (Cilium ClusterMesh). KEEP=1 keeps the clusters.
+e2e-global: ## Run the global Valkey e2e on minikube profiles vk-east and vk-west (Cilium ClusterMesh); NORTH=vk-north adds a third cluster and the Spread test. KEEP=1 keeps the clusters.
 	$QK8S_VERSION=$(K8S_VERSION) CILIUM_VERSION=$(CILIUM_VERSION) hack/global-e2e.sh all
 
 .PHONY: docs-diagrams

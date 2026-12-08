@@ -1,7 +1,7 @@
 # Design: multi-cluster (global) Valkey
 
 Issue: [#102](https://github.com/hyperspike/valkey-operator/issues/102)
-Status: draft. Phases 0 (the `ValkeyGlobal` CRD), 1 (member reconcile), 2 (status, `ServiceExport`, two-cluster e2e) and 3 (promotion and fencing) are implemented. `make e2e-global` passes on two minikube clusters joined by Cilium ClusterMesh, including killing the home cluster.
+Status: draft. Phases 0 (the `ValkeyGlobal` CRD), 1 (member reconcile), 2 (status, `ServiceExport`, two-cluster e2e), 3 (promotion and fencing), 4 (`network: LoadBalancer`) and 5 (`placement: Spread`) are implemented. `make e2e-global` passes on minikube clusters joined by Cilium ClusterMesh: killing the home cluster, network LoadBalancer, and (with a third cluster) losing a member of a spread placement.
 
 ## Goal
 
@@ -11,8 +11,8 @@ one Kubernetes cluster, so that:
 1. reads can be served from a nearby region (replicas in every region),
 2. losing a whole region (Kubernetes cluster) loses no acknowledged-and-replicated
    data and can be recovered from with one declarative change, and
-3. later, with primaries spread over three or more regions, Valkey's own
-   failover handles a region loss without anyone stepping in.
+3. with primaries spread over three or more regions (`placement: Spread`),
+   Valkey's own failover handles a region loss without anyone stepping in.
 
 ## Out of scope
 
@@ -213,21 +213,44 @@ Cilium is the first-class target. Any flat-network CNI (Submariner with
 Globalnet off, GKE multi-cluster networking, Calico with routed BGP) works the
 same way, because this mode only assumes routable pod IPs.
 
-### `network: loadBalancer`
+### `network: LoadBalancer`
 
-For clusters without a shared pod network. Each pod gets its own LoadBalancer
-Service, and the node announces the LB IP (`cluster-announce-ip`) and ports
-(`cluster-announce-port`, `cluster-announce-bus-port`). The pieces exist, but:
+For clusters without a shared pod network (phase 4). It is separate from the
+single-cluster `externalAccess` LoadBalancer code, which a global Valkey
+refuses:
 
-* `upsertExternalAccessLBSvc` creates a Service only for ordinals
-  `< nodes`, so replicas get none. It must cover every pod.
-* `setClusterAnnounceIp` runs after the cluster is Ready. A global cluster
-  can't form until the announce is set, so it must run before MEET.
-* `balanceNodes` is skipped for LoadBalancer today, and `clusterConverged` and
-  `staleAddress` don't check addresses for it (`podIPAddrs`). Both have to
-  learn the "announced address" of a local pod (its LB IP) instead.
-* That is one LoadBalancer per pod per member, which is expensive. This mode
-  is v2.
+* **Every pod** (replicas too) gets its own LoadBalancer Service,
+  `<name>-global-<i>`, selecting it by `statefulset.kubernetes.io/pod-name`
+  with the client and bus ports (`upsertGlobalLBServices`). The Services
+  publish not-ready addresses: a node is only Ready once the cluster is,
+  which it can't be before the other members reach it.
+  `spec.loadBalancer.annotations` goes on each, for the cloud's settings
+  (internal load balancers, an address pool). Services of pods past the
+  current size are deleted.
+* **Announce before MEET.** At the start of every cluster reconcile, before
+  any local MEET and before anything reaches another member, each local node
+  gets `cluster-announce-ip` set to its pod's LoadBalancer IP
+  (`announceLoadBalancer`; a hostname ingress is resolved). Until every
+  local pod's LoadBalancer has an address, the reconcile waits. The ports
+  are the pod's own, so `cluster-announce-port`/`-bus-port` are not needed.
+  `cluster-announce-ip` is not persisted: a restarted node announces its pod
+  IP until the next reconcile sets it again, a few seconds in which the
+  other members can't reach it.
+* **Addresses.** Nodes are listed under their LoadBalancer IPs, so the
+  pod-IP checks (`staleAddress` in the MEET loop and `clusterConverged`,
+  `balanceNodes`) are skipped, as for `externalAccess` LoadBalancer. The
+  operator reaches other members' nodes (claims, FORGET) at the address
+  they are listed under, which is their LoadBalancer IP.
+* **Seeds** are required on every member (a CEL rule): the clusterset names
+  don't resolve. Any address in front of the member's pods will do, such as
+  a LoadBalancer with a fixed IP; the MEET handshake learns the real node's
+  ID and announced address.
+* The nodes still announce their clusterset hostnames. They only name the
+  member (`memberOfHost`) and need not resolve. With TLS, the hostnames are
+  also what clients are redirected to, so clients outside the member's own
+  cluster need those names resolved (open question 4).
+
+That is one LoadBalancer per pod per member, which costs money on a cloud.
 
 ### `network: mcs`
 
@@ -283,16 +306,56 @@ This also means global clusters always announce hostnames, TLS or not.
 Valkey promotes a replica only with votes from a majority of **primaries**.
 Where the primaries live therefore decides what a region loss does:
 
-* **v1, `placement: home`** (the only placement). Every primary is in the
+* **`placement: Home`** (the default). Every primary is in the
   home. Losing a satellite costs only its replicas. Losing the home loses the
   majority, so **no automatic failover** happens. That is deliberate: a
   network partition can't produce two primaries for the same slot.
   Recovery is a promotion (below).
-* **v2, `placement: spread`**, across ≥3 members. Primaries are spread evenly
-  and each shard's replicas sit in other members. Valkey's own failover covers
-  a region loss. The cost is that some writes cross the WAN for every client,
-  and the home-only rule for resharding has to become "the member holding the
-  lowest slot range plans", or a lease.
+* **`placement: Spread`**, across ≥3 members (phase 5, below). Primaries are
+  spread evenly and each shard's replicas sit in other members. Valkey's own
+  failover covers a region loss. The cost is that some writes cross the WAN
+  for every client.
+
+### Spread placement
+
+* **Where shards live.** Shard `i` (slots `shardSlotRange(i, shards)`)
+  belongs on pod `i` of member `shardMember(i)`: the `i`-th member in name
+  order, modulo the member count. Name order, so every copy of the spec
+  agrees however it lists the members. Every member runs the same pods
+  (`spec.nodes` equals `shards` everywhere), so pod `i` of every other member
+  replicates shard `i`: each shard has a replica in every other member.
+* **Quorum.** Losing the member with the most shards must leave a majority
+  of primaries to vote: `shards - ceil(shards/members) >= shards/2 + 1`,
+  checked by CEL with the ≥3 members rule. 3 shards over 3 members passes; 4
+  over 3 doesn't (the member with 2 takes half the primaries with it).
+* **Creating the slots.** The home alone creates them, exactly as with
+  placement Home: every shard starts on the home's pods. That is the only
+  planning there is: `shards` can't change with placement Spread (CEL), so
+  there is no resharding to coordinate between members.
+* **Placing the shards** (`planSpread`, `reconcileSpread`). Once slots exist,
+  every member, the home included, runs the same loop: it meets the home's
+  seeds if it knows no primary, points every local pod that owns no slots at
+  the primary of shard `index % shards`, and for each shard that belongs to
+  it, once the pod it belongs on is a synced replica of the shard's primary,
+  sends that pod a plain `CLUSTER FAILOVER`. The old primary agrees to it,
+  so no write is lost. So after creation each member pulls its shards over
+  from the home, and after an outage it pulls them back.
+* **Failover is Valkey's.** No member sends TAKEOVER (`promotes()` is false
+  for every member), and a vanished primary that owns slots isn't forgotten:
+  with a majority of primaries alive, Valkey elects one of the shard's
+  replicas in another member. A failing primary is left to that election.
+  Promotion (`promotedEpoch`, `Promotion` condition) doesn't apply; the
+  condition reads `Spread`.
+* **Fencing.** Changing the member list moves shards between members, so it
+  takes a higher `homeEpoch` (CEL). A member whose copy is older is fenced
+  by the existing claims (`SplitHome`) and moves no shard while fenced: two
+  members that both think a shard is theirs would bounce it between
+  regions. A member also never moves a shard off a primary of another member
+  whose claim it can't read.
+* **Not covered.** Changing `shards` (it would need cross-member
+  resharding); a two-member spread (no majority survives either loss);
+  placing a shard's replicas apart from its primary's member beyond "one pod
+  per member".
 
 ### Region failover (promotion)
 
@@ -461,8 +524,15 @@ members' primaries still own every slot between them.
      (`Promotion` condition).
    - The e2e kills the home cluster, promotes west, and brings east back with a
      stale copy.
-4. **`network: loadBalancer`**: per-pod LBs and announce before MEET.
-5. **`placement: spread`**.
+4. **`network: LoadBalancer`**, done: a LoadBalancer Service per pod,
+   `cluster-announce-ip` set to it before any MEET, seeds required, and the
+   pod-IP checks skipped. The e2e runs it on the mesh clusters with Cilium LB
+   IPAM and L2 announcements (`hack/global-e2e.sh lb`).
+5. **`placement: Spread`**, done: shard `i` on pod `i` of the `i`-th member,
+   ≥3 members with a quorum-preserving shard count, shards fixed, member
+   changes behind a higher `homeEpoch`, placement by plain FAILOVER, and
+   Valkey's own election on a member loss. The e2e runs it on three
+   clusters (`NORTH=vk-north hack/global-e2e.sh spread`).
 
 ## Testing
 
@@ -504,6 +574,29 @@ members' primaries still own every slot between them.
     later west still owns every shard.
   * It updates east's copy, and checks that `SplitHome` clears, east goes
     Ready, and a key written in west reaches an east replica.
+
+  `hack/global-e2e.sh lb` runs network LoadBalancer on the same two
+  clusters. Each gets a Cilium LoadBalancer IP pool on the docker network
+  (`10.59.201.0/24`, `10.59.202.0/24`) whose addresses are announced with ARP
+  (L2 announcements), and a seed LoadBalancer with a fixed address in front
+  of its pods. It checks that both members go Ready, that every node either
+  side lists is at a LoadBalancer IP (none at a pod IP), that each member has
+  a LoadBalancer Service per pod, and that a key written in east reaches a
+  west replica. The pod network is routable in this mesh too, so the test
+  proves nothing uses it, not that the mode works without it.
+
+  With `NORTH=vk-north`, `hack/minikube.sh mesh` starts a third cluster
+  (pod CIDR `10.103/16`, node IP `10.59.0.30`) and meshes all three, and
+  `hack/global-e2e.sh spread` runs placement Spread over east, north and
+  west:
+  * every member goes Ready, and shard 0 is on east's pod 0, shard 1 on
+    north's pod 1, shard 2 on west's pod 2;
+  * it writes 30 keys, pauses north, and waits for Valkey to elect a
+    replica of north's shard in another member, with no spec change;
+  * every key still reads, and writes to every slot succeed;
+  * it unpauses north and checks that its shard moves back to north's pod 1,
+    that north serves the keys written while it was down, and that every
+    member is Ready again.
 
   A Docker test (`TestHomeEpochDocker`, `VALKEY_DOCKER_TEST=1`) runs the
   announce/read/fence cycle against two real Valkey nodes.

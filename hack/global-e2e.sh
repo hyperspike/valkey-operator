@@ -7,8 +7,14 @@
 #   hack/global-e2e.sh deploy   # build the images, load and deploy the operator
 #   hack/global-e2e.sh test     # create the global Valkey and check it
 #   hack/global-e2e.sh promote  # kill the home, promote west, bring east back
+#   hack/global-e2e.sh lb       # network LoadBalancer: nodes announce per-pod LB IPs
+#   hack/global-e2e.sh spread   # placement Spread over three members (needs NORTH)
 #   hack/global-e2e.sh down     # delete the clusters
-#   hack/global-e2e.sh all      # up, deploy, test, promote, then down unless KEEP=1
+#   hack/global-e2e.sh all      # up, deploy, test, promote, lb, spread (with
+#                               # NORTH), then down unless KEEP=1
+#
+# With NORTH set (a third profile, vk-north say) the mesh has three clusters
+# and the spread test runs.
 #
 # The clusters come from `hack/minikube.sh mesh`: kube-proxy-less Cilium in
 # native routing on the north-south docker network, ClusterMesh and the MCS
@@ -19,6 +25,9 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 EAST=${EAST:-vk-east}
 WEST=${WEST:-vk-west}
+NORTH=${NORTH:-}
+PROFILES=("$EAST" "$WEST")
+[ -z "$NORTH" ] || PROFILES+=("$NORTH")
 MEMORY=${MEMORY:-2500m}
 K8S_VERSION=${K8S_VERSION:-$(sed -n 's/^K8S_VERSION ?= //p' "$ROOT/Makefile")}
 CILIUM_VERSION=${CILIUM_VERSION:-$(sed -n 's/^CILIUM_VERSION ?= //p' "$ROOT/Makefile")}
@@ -39,13 +48,13 @@ k() { local ctx=$1; shift; kubectl --context "$ctx" "$@"; }
 
 # member <profile> prints the ClusterMesh cluster name, which is also the
 # ValkeyGlobal member name: the MCS per-pod DNS name carries it.
-member() { case $1 in "$EAST") echo east ;; "$WEST") echo west ;; esac; }
+member() { case $1 in "$EAST") echo east ;; "$WEST") echo west ;; "$NORTH") echo north ;; esac; }
 
 up() {
-	log "starting $EAST and $WEST and joining them with ClusterMesh"
-	EAST="$EAST" WEST="$WEST" MEMORY="$MEMORY" K8S_VERSION="$K8S_VERSION" CILIUM_VERSION="$CILIUM_VERSION" \
+	log "starting ${PROFILES[*]} and joining them with ClusterMesh"
+	EAST="$EAST" WEST="$WEST" NORTH="$NORTH" MEMORY="$MEMORY" K8S_VERSION="$K8S_VERSION" CILIUM_VERSION="$CILIUM_VERSION" \
 		sh "$ROOT/hack/minikube.sh" mesh
-	for p in "$EAST" "$WEST"; do
+	for p in "${PROFILES[@]}"; do
 		k "$p" wait --for condition=established --timeout=180s \
 			crd/serviceexports.multicluster.x-k8s.io crd/serviceimports.multicluster.x-k8s.io
 	done
@@ -69,7 +78,7 @@ deploy() {
 			s#valkeyImage: ghcr.io/hyperspike/valkey:.*#valkeyImage: $ENV{VK}#;
 			s#exporterImage: ghcr.io/hyperspike/valkey-sidecar:.*#exporterImage: $ENV{SC}#;')
 	grep -q "$OPERATOR_IMAGE" <<<"$rendered" || { echo "operator image not substituted" >&2; exit 1; }
-	for p in "$EAST" "$WEST"; do
+	for p in "${PROFILES[@]}"; do
 		log "loading images and deploying the operator in $p"
 		for img in "$OPERATOR_IMAGE" "$SIDECAR_IMAGE" "$VALKEY_IMAGE"; do
 			minikube -p "$p" image load "$img"
@@ -149,10 +158,12 @@ fail() {
 	echo "FAIL: $*" >&2
 	# The promotion test pauses east; its API server can't answer until it
 	# runs again.
-	docker unpause "$EAST" >/dev/null 2>&1 || true
-	for p in "$EAST" "$WEST"; do
+	for p in "${PROFILES[@]}"; do
+		docker unpause "$p" >/dev/null 2>&1 || true
+	done
+	for p in "${PROFILES[@]}"; do
 		echo "--- $p" >&2
-		k "$p" -n "$NS" get valkey,valkeyglobal,pods,serviceexport -o wide >&2 || true
+		k "$p" -n "$NS" get valkey,valkeyglobal,pods,svc,serviceexport -o wide >&2 || true
 		k "$p" -n "$NS" get valkeyglobal "$NAME" -o yaml >&2 || true
 		k "$p" -n "$OPERATOR_NS" logs deploy/valkey-operator-controller-manager --tail=60 >&2 || true
 	done
@@ -160,6 +171,7 @@ fail() {
 }
 
 test_global() {
+	reset "$EAST" "$WEST"
 	local password
 	password=$(head -c 24 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9')
 	for p in "$EAST" "$WEST"; do
@@ -317,8 +329,259 @@ test_promotion() {
 	log "PASS (promotion)"
 }
 
-down() {
+# reset deletes the test namespace in the given profiles, so that the next
+# test starts from nothing. minikube's hostpath provisioner keeps a deleted
+# claim's data at /tmp/hostpath-provisioner/<namespace>/<claim> and hands
+# the same directory to the next claim of that name: without wiping it, the
+# new pods load the last test's nodes.conf and rejoin its cluster.
+reset() {
+	local p pv
+	for p in "$@"; do
+		k "$p" delete namespace "$NS" --ignore-not-found --wait=true --timeout=300s
+		for pv in $(k "$p" get pv -o jsonpath="{range .items[?(@.spec.claimRef.namespace==\"$NS\")]}{.metadata.name}{' '}{end}"); do
+			k "$p" delete pv "$pv" --ignore-not-found --wait=false
+		done
+		minikube -p "$p" ssh -- sudo rm -rf "/tmp/hostpath-provisioner/$NS"
+	done
+}
+
+# create_secret <profile> <password> creates the namespace and the shared
+# password Secret.
+create_secret() {
+	k "$1" create namespace "$NS" --dry-run=client -o yaml | k "$1" apply -f -
+	k "$1" -n "$NS" create secret generic "$NAME-auth" --from-literal=password="$2" \
+		--dry-run=client -o yaml | k "$1" apply -f -
+}
+
+# lb_octet <profile> is the third octet of the profile's LoadBalancer pool on
+# the north-south docker network (10.59.0.0/16), well above the addresses
+# docker hands out to the node containers.
+lb_octet() { case $1 in "$EAST") echo 201 ;; "$WEST") echo 202 ;; "$NORTH") echo 203 ;; esac; }
+
+# lb_pool <profile> gives the cluster a Cilium LoadBalancer IP pool and
+# announces its addresses on the docker network with ARP (L2
+# announcements), so the other clusters reach them.
+lb_pool() {
+	local o
+	o=$(lb_octet "$1")
+	k "$1" apply -f - <<EOF
+apiVersion: cilium.io/v2
+kind: CiliumLoadBalancerIPPool
+metadata:
+  name: global-e2e
+spec:
+  blocks:
+  - start: 10.59.$o.1
+    stop: 10.59.$o.250
+---
+apiVersion: cilium.io/v2alpha1
+kind: CiliumL2AnnouncementPolicy
+metadata:
+  name: global-e2e
+spec:
+  loadBalancerIPs: true
+  interfaces:
+  - ^eth0$
+EOF
+}
+
+# seed_service <profile> is the address the other members meet first: a
+# LoadBalancer with a fixed IP in front of every pod of the member. Any node
+# will do as a seed.
+seed_service() {
+	k "$1" apply -f - <<EOF
+apiVersion: v1
+kind: Service
+metadata:
+  name: $NAME-seed
+  namespace: $NS
+  annotations:
+    lbipam.cilium.io/ips: 10.59.$(lb_octet "$1").250
+spec:
+  type: LoadBalancer
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: valkey
+    app.kubernetes.io/instance: $NAME
+    app.kubernetes.io/component: valkey
+  ports:
+  - {name: tcp-valkey, port: 6379, targetPort: 6379}
+  - {name: tcp-bus, port: 16379, targetPort: 16379}
+EOF
+}
+
+# announces_lb_ips <profile> <nodes> holds when the member's first pod knows
+# that many nodes, every one of them under a LoadBalancer address rather
+# than a pod IP.
+announces_lb_ips() {
+	local nodes
+	nodes=$(cli "$1" "$NAME-0" CLUSTER NODES | tr -d '\r') || return 1
+	[ "$(grep -c . <<<"$nodes")" -eq "$2" ] || return 1
+	local addrs
+	addrs=$(awk '{print $2}' <<<"$nodes")
+	! grep -qv '^10\.59\.20[1-3]\.' <<<"$addrs"
+}
+
+# test_lb runs a two-member global Valkey on network LoadBalancer: every pod
+# gets a LoadBalancer Service, each node announces its LoadBalancer IP, and
+# the members meet through seed LoadBalancers with fixed addresses. The pod
+# network is routable too in this mesh; the check is that nothing uses it:
+# every node is listed under its LoadBalancer IP.
+test_lb() {
+	log "network LoadBalancer: resetting $EAST and $WEST"
+	reset "$EAST" "$WEST"
+	local password p
+	password=$(head -c 24 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9')
 	for p in "$EAST" "$WEST"; do
+		lb_pool "$p"
+		create_secret "$p" "$password"
+		seed_service "$p"
+		k "$p" apply -f - <<EOF
+apiVersion: hyperspike.io/v1
+kind: ValkeyGlobal
+metadata:
+  name: $NAME
+  namespace: $NS
+spec:
+  members:
+  - name: east
+    seeds: ["10.59.$(lb_octet "$EAST").250:6379"]
+  - name: west
+    seeds: ["10.59.$(lb_octet "$WEST").250:6379"]
+  home: east
+  shards: 3
+  network: LoadBalancer
+  servicePassword: {name: $NAME-auth, key: password}
+EOF
+		valkey_manifest "$(member "$p")" | k "$p" apply -f -
+	done
+
+	wait_for 420 "east Ready" ready "$EAST" || fail "east never became Ready on network LoadBalancer"
+	wait_for 420 "west Ready" ready "$WEST" || fail "west never became Ready on network LoadBalancer"
+	wait_for 180 "east lists 6 nodes, all at LoadBalancer IPs" announces_lb_ips "$EAST" 6 ||
+		fail "east lists a node at a pod IP"
+	wait_for 180 "west lists 6 nodes, all at LoadBalancer IPs" announces_lb_ips "$WEST" 6 ||
+		fail "west lists a node at a pod IP"
+	cli "$WEST" "$NAME-0" CLUSTER NODES | tr -d '\r'
+	[ "$(k "$WEST" -n "$NS" get svc -l app.kubernetes.io/component=valkey-global-lb -o name | grep -c .)" -eq 3 ] ||
+		fail "west does not have a LoadBalancer Service per pod"
+
+	cli "$EAST" "$NAME-0" -c SET over-lb hello >/dev/null
+	wait_for 120 "west replica serves the key" replica_has "$WEST" over-lb hello || fail "the key never reached west"
+	log "PASS (network LoadBalancer)"
+}
+
+# shard_on <profile> <pod> holds when the pod is a primary owning slots.
+shard_on() {
+	local mine
+	mine=$(cli "$1" "$2" CLUSTER NODES | tr -d '\r' | grep myself) || return 1
+	[ "$(awk '{print $3}' <<<"$mine")" = myself,master ] && [ "$(awk '{print NF}' <<<"$mine")" -ge 9 ]
+}
+
+# spread_placed holds when every shard is on the pod it belongs on: shard i
+# on pod i of the i-th member in name order (east, north, west).
+spread_placed() {
+	shard_on "$EAST" "$NAME-0" && shard_on "$NORTH" "$NAME-1" && shard_on "$WEST" "$NAME-2"
+}
+
+# cluster_ok <profile> holds when the member's first pod sees every slot
+# served.
+cluster_ok() {
+	local info
+	info=$(cli "$1" "$NAME-0" CLUSTER INFO | tr -d '\r') || return 1
+	grep -q '^cluster_state:ok$' <<<"$info"
+}
+
+# shard1_off_north holds when, in east's view, a healthy primary outside
+# north owns shard 1 (slots 5461-10921), north's.
+shard1_off_north() {
+	local nodes owners
+	nodes=$(cli "$EAST" "$NAME-0" CLUSTER NODES | tr -d '\r') || return 1
+	owners=$(grep ' 5461-10921' <<<"$nodes" | grep master | grep -v fail) || return 1
+	grep -qv "\.north\.$NAME-headless" <<<"$owners"
+}
+
+# write_keys / keys_readable <profile> <prefix> write, and read back through
+# the cluster from the member's first pod, the 30 keys <prefix>-0..29.
+write_keys() {
+	local i
+	for i in $(seq 0 29); do
+		cli "$1" "$NAME-0" -c SET "$2-$i" "v$i" >/dev/null || return 1
+	done
+}
+keys_readable() {
+	local i got
+	for i in $(seq 0 29); do
+		got=$(cli "$1" "$NAME-0" -c GET "$2-$i" | tr -d '\r') || return 1
+		[ "$got" = "v$i" ] || return 1
+	done
+}
+
+# test_spread runs placement Spread over east, north and west: one shard's
+# primary in each. Killing north must need no spec change: Valkey's own
+# election promotes a replica of its shard in another member, since two of
+# the three primaries survive to vote. When north comes back, its shard
+# moves back to it.
+test_spread() {
+	[ -n "$NORTH" ] || {
+		echo "spread needs a third cluster: set NORTH" >&2
+		exit 2
+	}
+	log "placement Spread: resetting ${PROFILES[*]}"
+	reset "${PROFILES[@]}"
+	local password p
+	password=$(head -c 24 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9')
+	for p in "${PROFILES[@]}"; do
+		create_secret "$p" "$password"
+		k "$p" apply -f - <<EOF
+apiVersion: hyperspike.io/v1
+kind: ValkeyGlobal
+metadata:
+  name: $NAME
+  namespace: $NS
+spec:
+  members:
+  - name: east
+  - name: west
+  - name: north
+  home: east
+  shards: 3
+  placement: Spread
+  servicePassword: {name: $NAME-auth, key: password}
+EOF
+		valkey_manifest "$(member "$p")" | k "$p" apply -f -
+	done
+
+	for p in "${PROFILES[@]}"; do
+		wait_for 480 "$(member "$p") Ready" ready "$p" || fail "$(member "$p") never became Ready"
+	done
+	wait_for 300 "one shard on each member" spread_placed || fail "the shards were not spread"
+	cli "$EAST" "$NAME-0" CLUSTER NODES | tr -d '\r'
+	write_keys "$EAST" spread || fail "writing keys"
+	keys_readable "$WEST" spread || fail "reading keys from west"
+
+	log "killing $NORTH: pausing it"
+	docker pause "$NORTH" >/dev/null
+	wait_for 300 "Valkey elects a replica of north's shard in another member" shard1_off_north ||
+		fail "no replica took over north's shard"
+	wait_for 120 "cluster ok from east" cluster_ok "$EAST" || fail "the cluster did not recover from losing north"
+	wait_for 60 "every key readable from east" keys_readable "$EAST" spread || fail "keys lost with north"
+	write_keys "$EAST" during-outage || fail "writing during the outage"
+	echo "ok: the cluster takes writes for every slot without north, and no spec changed"
+
+	log "bringing $NORTH back"
+	docker unpause "$NORTH" >/dev/null
+	wait_for 420 "north's shard moves back to it" spread_placed || fail "north did not get its shard back"
+	wait_for 120 "keys written during the outage readable from north" keys_readable "$NORTH" during-outage ||
+		fail "north does not serve the keys written while it was down"
+	for p in "${PROFILES[@]}"; do
+		wait_for 300 "$(member "$p") Ready" ready "$p" || fail "$(member "$p") not Ready after north returned"
+	done
+	log "PASS (placement Spread)"
+}
+
+down() {
+	for p in "${PROFILES[@]}"; do
 		log "deleting minikube profile $p"
 		minikube delete -p "$p" || true
 	done
@@ -329,16 +592,20 @@ up) up ;;
 deploy) deploy ;;
 test) test_global ;;
 promote) test_promotion ;;
+lb) test_lb ;;
+spread) test_spread ;;
 down) down ;;
 all)
 	up
 	deploy
 	test_global
 	test_promotion
+	test_lb
+	[ -z "$NORTH" ] || test_spread
 	[ -n "${KEEP:-}" ] || down
 	;;
 *)
-	echo "usage: $0 up|deploy|test|promote|down|all" >&2
+	echo "usage: $0 up|deploy|test|promote|lb|spread|down|all" >&2
 	exit 2
 	;;
 esac

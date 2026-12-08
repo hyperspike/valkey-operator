@@ -82,7 +82,8 @@ spec:
                   space (creating shards, resharding, scaling). The others only add
                   replicas. Losing the home stops automatic failover, by design: moving
                   the home to a surviving member (with a higher homeEpoch) promotes its
-                  replicas.
+                  replicas. With placement Spread the home only creates the slots and
+                  is the member the others meet first.
                 minLength: 1
                 type: string
               homeEpoch:
@@ -94,6 +95,18 @@ spec:
                 format: int64
                 minimum: 1
                 type: integer
+              loadBalancer:
+                description: LoadBalancer configures the per-pod Services of network
+                  LoadBalancer.
+                properties:
+                  annotations:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      Annotations are set on every per-pod LoadBalancer Service, for the
+                      cloud's load balancer settings (internal, a fixed address pool).
+                    type: object
+                type: object
               members:
                 description: Members are the Kubernetes clusters the Valkey spans.
                 items:
@@ -134,6 +147,16 @@ spec:
                   other.
                 enum:
                 - ClusterMesh
+                - LoadBalancer
+                type: string
+              placement:
+                default: Home
+                description: |-
+                  Placement is where the primaries live: all in the home (Home), or
+                  spread over the members (Spread), which needs at least 3 members.
+                enum:
+                - Home
+                - Spread
                 type: string
               servicePassword:
                 description: |-
@@ -196,6 +219,34 @@ spec:
             - message: 'clusterSetDomain cannot be changed: it is part of every node''s
                 hostname'
               rule: '!has(oldSelf.clusterSetDomain) || self.clusterSetDomain == oldSelf.clusterSetDomain'
+            - message: 'network LoadBalancer needs seeds on every member: the clusterset
+                names don''t resolve across clusters'
+              rule: '!has(self.network) || self.network != ''LoadBalancer'' || self.members.all(m,
+                has(m.seeds) && size(m.seeds) > 0)'
+            - message: loadBalancer applies only to network LoadBalancer
+              rule: '!has(self.loadBalancer) || (has(self.network) && self.network
+                == ''LoadBalancer'')'
+            - message: placement cannot be changed
+              rule: '(has(self.placement) ? self.placement : ''Home'') == (has(oldSelf.placement)
+                ? oldSelf.placement : ''Home'')'
+            - message: 'placement Spread needs at least 3 members: with 2, losing
+                either leaves no majority of primaries'
+              rule: '!has(self.placement) || self.placement != ''Spread'' || size(self.members)
+                >= 3'
+            - message: 'placement Spread: losing the member with the most shards must
+                leave a majority of primaries; use more shards, or a shard count that
+                divides evenly over the members'
+              rule: '!has(self.placement) || self.placement != ''Spread'' || (has(self.shards)
+                ? self.shards : 3) - ((has(self.shards) ? self.shards : 3) + size(self.members)
+                - 1) / size(self.members) >= (has(self.shards) ? self.shards : 3)
+                / 2 + 1'
+            - message: shards cannot be changed with placement Spread
+              rule: '!has(self.placement) || self.placement != ''Spread'' || (has(self.shards)
+                ? self.shards : 3) == (has(oldSelf.shards) ? oldSelf.shards : 3)'
+            - message: changing the members of placement Spread moves shards between
+                them and requires a higher homeEpoch
+              rule: '!has(self.placement) || self.placement != ''Spread'' || self.members.map(m,
+                m.name) == oldSelf.members.map(m, m.name) || self.homeEpoch > oldSelf.homeEpoch'
           status:
             description: |-
               ValkeyGlobalStatus is this cluster's view of the global Valkey. Each member

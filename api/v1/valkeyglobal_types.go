@@ -23,7 +23,7 @@ import (
 
 // GlobalNetwork says how the nodes of different Kubernetes clusters reach
 // each other.
-// +kubebuilder:validation:Enum=ClusterMesh
+// +kubebuilder:validation:Enum=ClusterMesh;LoadBalancer
 type GlobalNetwork string
 
 const (
@@ -32,7 +32,45 @@ const (
 	// (<pod>.<member>.<name>-headless.<namespace>.svc.<clusterSetDomain>) for
 	// the seeds and the TLS hostnames.
 	GlobalNetworkClusterMesh GlobalNetwork = "ClusterMesh"
+	// GlobalNetworkLoadBalancer is for clusters without a shared pod
+	// network. Every pod gets its own LoadBalancer Service, and its node
+	// announces the LoadBalancer IP (cluster-announce-ip) before it meets
+	// another member, so the other members reach it there. The nodes still
+	// announce their clusterset hostnames, which only name the member and
+	// need not resolve. Every member must list seeds: addresses the other
+	// members can reach, such as a LoadBalancer in front of the member's
+	// pods.
+	GlobalNetworkLoadBalancer GlobalNetwork = "LoadBalancer"
 )
+
+// GlobalPlacement says where the primaries live.
+// +kubebuilder:validation:Enum=Home;Spread
+type GlobalPlacement string
+
+const (
+	// GlobalPlacementHome keeps every primary in the home. Losing the home
+	// stops automatic failover (no majority of primaries is left), so a
+	// partition can't produce two primaries for one slot; recovery is a
+	// promotion (a higher homeEpoch).
+	GlobalPlacementHome GlobalPlacement = "Home"
+	// GlobalPlacementSpread spreads the primaries over the members: shard i
+	// belongs to the i-th member, in name order, modulo the member count.
+	// Every member runs a pod for every shard, so each shard has replicas
+	// in the other members, and Valkey's own failover survives the loss of
+	// any one member without a spec change. The home only creates the
+	// slots and is the member the others meet first. Shards can't change,
+	// and changing the members takes a higher homeEpoch.
+	GlobalPlacementSpread GlobalPlacement = "Spread"
+)
+
+// GlobalLoadBalancer configures the per-pod Services of network
+// LoadBalancer.
+type GlobalLoadBalancer struct {
+	// Annotations are set on every per-pod LoadBalancer Service, for the
+	// cloud's load balancer settings (internal, a fixed address pool).
+	// +optional
+	Annotations map[string]string `json:"annotations,omitempty"`
+}
 
 // Condition types of a ValkeyGlobal.
 const (
@@ -101,6 +139,13 @@ type GlobalMember struct {
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.home) || self.home == oldSelf.home || self.homeEpoch > oldSelf.homeEpoch",message="moving the home requires a higher homeEpoch"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.network) || self.network == oldSelf.network",message="network cannot be changed"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.clusterSetDomain) || self.clusterSetDomain == oldSelf.clusterSetDomain",message="clusterSetDomain cannot be changed: it is part of every node's hostname"
+// +kubebuilder:validation:XValidation:rule="!has(self.network) || self.network != 'LoadBalancer' || self.members.all(m, has(m.seeds) && size(m.seeds) > 0)",message="network LoadBalancer needs seeds on every member: the clusterset names don't resolve across clusters"
+// +kubebuilder:validation:XValidation:rule="!has(self.loadBalancer) || (has(self.network) && self.network == 'LoadBalancer')",message="loadBalancer applies only to network LoadBalancer"
+// +kubebuilder:validation:XValidation:rule="(has(self.placement) ? self.placement : 'Home') == (has(oldSelf.placement) ? oldSelf.placement : 'Home')",message="placement cannot be changed"
+// +kubebuilder:validation:XValidation:rule="!has(self.placement) || self.placement != 'Spread' || size(self.members) >= 3",message="placement Spread needs at least 3 members: with 2, losing either leaves no majority of primaries"
+// +kubebuilder:validation:XValidation:rule="!has(self.placement) || self.placement != 'Spread' || (has(self.shards) ? self.shards : 3) - ((has(self.shards) ? self.shards : 3) + size(self.members) - 1) / size(self.members) >= (has(self.shards) ? self.shards : 3) / 2 + 1",message="placement Spread: losing the member with the most shards must leave a majority of primaries; use more shards, or a shard count that divides evenly over the members"
+// +kubebuilder:validation:XValidation:rule="!has(self.placement) || self.placement != 'Spread' || (has(self.shards) ? self.shards : 3) == (has(oldSelf.shards) ? oldSelf.shards : 3)",message="shards cannot be changed with placement Spread"
+// +kubebuilder:validation:XValidation:rule="!has(self.placement) || self.placement != 'Spread' || self.members.map(m, m.name) == oldSelf.members.map(m, m.name) || self.homeEpoch > oldSelf.homeEpoch",message="changing the members of placement Spread moves shards between them and requires a higher homeEpoch"
 type ValkeyGlobalSpec struct {
 	// Members are the Kubernetes clusters the Valkey spans.
 	// +kubebuilder:validation:MinItems=2
@@ -113,7 +158,8 @@ type ValkeyGlobalSpec struct {
 	// space (creating shards, resharding, scaling). The others only add
 	// replicas. Losing the home stops automatic failover, by design: moving
 	// the home to a surviving member (with a higher homeEpoch) promotes its
-	// replicas.
+	// replicas. With placement Spread the home only creates the slots and
+	// is the member the others meet first.
 	// +kubebuilder:validation:MinLength=1
 	Home string `json:"home"`
 
@@ -136,6 +182,16 @@ type ValkeyGlobalSpec struct {
 	// +kubebuilder:default:=ClusterMesh
 	// +optional
 	Network GlobalNetwork `json:"network,omitempty"`
+
+	// LoadBalancer configures the per-pod Services of network LoadBalancer.
+	// +optional
+	LoadBalancer *GlobalLoadBalancer `json:"loadBalancer,omitempty"`
+
+	// Placement is where the primaries live: all in the home (Home), or
+	// spread over the members (Spread), which needs at least 3 members.
+	// +kubebuilder:default:=Home
+	// +optional
+	Placement GlobalPlacement `json:"placement,omitempty"`
 
 	// ClusterSetDomain is the DNS domain that resolves the members' pods
 	// across clusters (MCS clusterset DNS).
