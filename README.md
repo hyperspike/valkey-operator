@@ -361,21 +361,21 @@ curl -sL https://github.com/hyperspike/valkey-operator/releases/download/$LATEST
 The chart is published as an OCI artifact:
 
 ```sh
-LATEST=$(curl -s https://api.github.com/repos/hyperspike/valkey-operator/releases/latest | jq -cr .tag_name)
-helm install valkey-operator --namespace valkey-operator-system --create-namespace oci://ghcr.io/hyperspike/valkey-operator --version ${LATEST}-chart
+helm install valkey-operator --namespace valkey-operator-system --create-namespace oci://ghcr.io/hyperspike/charts/valkey-operator
 ```
 
 and in a classic Helm repository, for tools that don't support OCI:
 
 ```sh
-LATEST=$(curl -s https://api.github.com/repos/hyperspike/valkey-operator/releases/latest | jq -cr .tag_name)
 helm repo add valkey-operator https://hyperspike.github.io/valkey-operator
 helm repo update
-helm install valkey-operator valkey-operator/valkey-operator --namespace valkey-operator-system --create-namespace --version ${LATEST}-chart
+helm install valkey-operator valkey-operator/valkey-operator --namespace valkey-operator-system --create-namespace
 ```
 
-Chart versions carry a `-chart` suffix, which Helm treats as a pre-release:
-pass `--version` (or `--devel`) or Helm won't find one.
+A chart's version is the release tag without its `v`: release `v0.4.0` is
+chart `0.4.0`. Releases up to v0.3.0 published the chart as
+`oci://ghcr.io/hyperspike/valkey-operator` with versions like `v0.3.0-chart`;
+those stay where they are, and need `--version v0.3.0-chart`.
 
 Charts are signed: pass `--verify --keyring <keyring>` to check one against
 [`KEYS`](KEYS). Images, the chart, the OLM bundle and the release files are

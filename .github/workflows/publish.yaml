@@ -70,6 +70,9 @@ jobs:
       uses: actions/checkout@v7
       with:
         persist-credentials: false
+    # The chart's version is the tag without its "v" (make's CHART_VERSION).
+    - name: Name the chart package
+      run: echo "CHART_PACKAGE=valkey-operator-${GITHUB_REF_NAME#v}.tgz" >> "$GITHUB_ENV"
     - name: Install Go
       uses: actions/setup-go@v7
       with:
@@ -99,8 +102,8 @@ jobs:
       with:
         name: helm-chart
         path: |
-          valkey-operator-${{ github.ref_name }}-chart.tgz
-          valkey-operator-${{ github.ref_name }}-chart.tgz.prov
+          ${{ env.CHART_PACKAGE }}
+          ${{ env.CHART_PACKAGE }}.prov
         if-no-files-found: error
         retention-days: 1
   publish-helm:
@@ -119,6 +122,9 @@ jobs:
     steps:
     - name: Checkout
       uses: actions/checkout@v7
+    # The chart's version is the tag without its "v" (make's CHART_VERSION).
+    - name: Name the chart package
+      run: echo "CHART_PACKAGE=valkey-operator-${GITHUB_REF_NAME#v}.tgz" >> "$GITHUB_ENV"
     - name: Install Go
       uses: actions/setup-go@v7
       with:
@@ -145,27 +151,42 @@ jobs:
         digest=$(awk '$1 == "Digest:" { print $2 }' helm-push.log)
         [ -n "$digest" ] || { echo "::error::no digest in helm push output"; exit 1; }
         echo "digest=$digest" >> "$GITHUB_OUTPUT"
+    # GHCR makes a new package private, and GITHUB_TOKEN can't change that,
+    # so the first push to charts/valkey-operator leaves the README's helm
+    # install failing for anyone not logged in. Check it as an anonymous user
+    # would.
+    - name: Check the Helm chart can be pulled anonymously
+      run: |
+        repo="${{ github.repository_owner }}/charts/valkey-operator"
+        tag="${GITHUB_REF_NAME#v}"
+        if ! token=$(curl -fsS "https://ghcr.io/token?scope=repository:${repo}:pull" | jq -er .token) ||
+           ! curl -fsS -o /dev/null -H "Authorization: Bearer ${token}" \
+             -H "Accept: application/vnd.oci.image.manifest.v1+json" \
+             "https://ghcr.io/v2/${repo}/manifests/${tag}"; then
+          echo "::error::ghcr.io/${repo} is not public: set its visibility to public in the package settings, then re-run this job."
+          exit 1
+        fi
     # The .prov is what Helm and Argo CD verify; the cosign signature and the
     # build attestation let the same tools that check the images check the chart.
     - name: Set up Cosign
       uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
     - name: Sign the OCI chart with GitHub OIDC Token
-      run: cosign sign --yes ghcr.io/${{ github.repository_owner }}/valkey-operator@${{ steps.push.outputs.digest }}
+      run: cosign sign --yes ghcr.io/${{ github.repository_owner }}/charts/valkey-operator@${{ steps.push.outputs.digest }}
     - name: Attest the OCI chart
       uses: actions/attest-build-provenance@v4
       with:
-        subject-name: ghcr.io/${{ github.repository_owner }}/valkey-operator
+        subject-name: ghcr.io/${{ github.repository_owner }}/charts/valkey-operator
         subject-digest: ${{ steps.push.outputs.digest }}
         push-to-registry: true
     - name: Attest the chart archive
       uses: actions/attest-build-provenance@v4
       with:
-        subject-path: valkey-operator-${{ github.ref_name }}-chart.tgz
+        subject-path: ${{ env.CHART_PACKAGE }}
     - name: Attach the chart and its provenance to the release
       run: |
         gh release upload ${{ github.ref_name }} \
-          valkey-operator-${{ github.ref_name }}-chart.tgz \
-          valkey-operator-${{ github.ref_name }}-chart.tgz.prov \
+          "$CHART_PACKAGE" \
+          "$CHART_PACKAGE.prov" \
           --clobber -R "$GITHUB_REPOSITORY"
       env:
         GH_TOKEN: ${{ github.token }}

@@ -295,9 +295,17 @@ HELM_KEYRING ?=
 HELM_PASSPHRASE_FILE ?=
 HELM_SIGN_FLAGS = $(if $(HELM_SIGN_KEY),--sign --key '$(HELM_SIGN_KEY)' --keyring '$(HELM_KEYRING)' $(if $(HELM_PASSPHRASE_FILE),--passphrase-file '$(HELM_PASSPHRASE_FILE)'))
 
+# CHART_VERSION is the chart's semver version, the same as the OLM bundle's:
+# a release tag without its leading v. The chart's appVersion is the tag, the
+# image it runs. CHART_REPO is the OCI repository it's pushed to, kept apart
+# from the images so a chart tag can't collide with an image tag.
+CHART_VERSION ?= $(BUNDLE_VERSION)
+CHART_PACKAGE = valkey-operator-$(CHART_VERSION).tgz
+CHART_REPO ?= oci://$(REGISTRY)/charts
+
 helm-package: helm-gen helm ## Package Helm chart (signed when HELM_SIGN_KEY is set)
-	$Qrm -f valkey-operator-$(VERSION)-chart.tgz valkey-operator-$(VERSION)-chart.tgz.prov
-	$Q$(HELM) package valkey-operator --app-version $(VERSION) --version $(VERSION)-chart $(HELM_SIGN_FLAGS)
+	$Qrm -f $(CHART_PACKAGE) $(CHART_PACKAGE).prov
+	$Q$(HELM) package valkey-operator --app-version $(VERSION) --version $(CHART_VERSION) $(HELM_SIGN_FLAGS)
 
 # The push runs from the recipe, not as a prerequisite, so make -j can't start
 # it before the chart is packaged.
@@ -307,12 +315,12 @@ helm-publish: helm-package ## Package and publish Helm chart
 HELM_VERIFY_KEYS ?= KEYS
 
 helm-push: helm ## Push the packaged chart, with its .prov when there is one (run helm-package first)
-	$Qtest -f valkey-operator-$(VERSION)-chart.tgz || { echo "valkey-operator-$(VERSION)-chart.tgz not found: run make helm-package"; exit 1; }
-	$Q$(HELM) push valkey-operator-$(VERSION)-chart.tgz oci://$(REGISTRY)
+	$Qtest -f $(CHART_PACKAGE) || { echo "$(CHART_PACKAGE) not found: run make helm-package"; exit 1; }
+	$Q$(HELM) push $(CHART_PACKAGE) $(CHART_REPO)
 
 helm-verify: helm ## Verify the packaged chart's .prov against the armored public key(s) in HELM_VERIFY_KEYS
 	$Qk=$$(mktemp) && trap 'rm -f "$$k"' EXIT && gpg --dearmor < $(HELM_VERIFY_KEYS) > "$$k" && \
-		$(HELM) verify valkey-operator-$(VERSION)-chart.tgz --keyring "$$k"
+		$(HELM) verify $(CHART_PACKAGE) --keyring "$$k"
 
 # The classic (non-OCI) Helm repository: index.yaml is served from GitHub
 # Pages (the gh-pages branch) and points at the chart attached to the release.
@@ -320,9 +328,9 @@ HELM_REPO_URL ?= https://github.com/hyperspike/valkey-operator/releases/download
 HELM_INDEX_DIR ?= gh-pages
 
 helm-index: helm ## Merge the packaged chart into $(HELM_INDEX_DIR)/index.yaml (run helm-package first)
-	$Qtest -f valkey-operator-$(VERSION)-chart.tgz || { echo "valkey-operator-$(VERSION)-chart.tgz not found: run make helm-package"; exit 1; }
+	$Qtest -f $(CHART_PACKAGE) || { echo "$(CHART_PACKAGE) not found: run make helm-package"; exit 1; }
 	$Qrm -rf .helm-index && mkdir -p .helm-index $(HELM_INDEX_DIR)
-	$Qcp valkey-operator-$(VERSION)-chart.tgz .helm-index/
+	$Qcp $(CHART_PACKAGE) .helm-index/
 	$Q$(HELM) repo index .helm-index --url $(HELM_REPO_URL) --merge $(HELM_INDEX_DIR)/index.yaml
 	$Qcp .helm-index/index.yaml $(HELM_INDEX_DIR)/index.yaml
 	$Qrm -rf .helm-index
