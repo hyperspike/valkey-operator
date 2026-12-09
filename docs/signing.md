@@ -6,8 +6,13 @@ Every release artifact is signed or attested by the release workflows:
 |---|---|---|---|
 | `ghcr.io/hyperspike/valkey-operator`, `valkey-sidecar`, `valkey` images (the multi-platform tag and each platform's image) | yes | yes | |
 | `ghcr.io/hyperspike/valkey-operator-bundle` (OLM bundle image) | yes | yes | |
-| OCI Helm chart (`ghcr.io/hyperspike/valkey-operator:<tag>-chart`) | yes | yes | yes |
-| Release files: `install.yaml`, `valkey-operator-<tag>-chart.tgz`, `valkey-operator-<tag>-bundle.tgz` | | yes | chart only |
+| OCI Helm chart (`ghcr.io/hyperspike/charts/valkey-operator:<version>`) | yes | yes | yes |
+| Release files: `install.yaml`, `valkey-operator-<version>.tgz`, `valkey-operator-<tag>-bundle.tgz` | | yes | chart only |
+
+`<version>` is the chart's version, the release tag without its `v`: release
+`v0.4.0` is chart `0.4.0`. Up to v0.3.0 the chart was
+`ghcr.io/hyperspike/valkey-operator:<tag>-chart` and the release file
+`valkey-operator-<tag>-chart.tgz`.
 
 The cosign signatures are keyless: they are made with the release workflow's
 GitHub OIDC identity and logged in Rekor, so there is no public key to fetch.
@@ -25,7 +30,7 @@ gh attestation verify oci://ghcr.io/hyperspike/valkey-operator:$LATEST -R hypers
 ```
 
 The same works for `valkey-sidecar:$LATEST`, `valkey-operator-bundle:$LATEST`
-and the chart, `valkey-operator:${LATEST}-chart`. The `valkey` image is tagged
+and the chart, `charts/valkey-operator:${LATEST#v}`. The `valkey` image is tagged
 with the Valkey version, not the release. Images from v0.2.1 and
 earlier are signed per platform only, so verify those by a platform's digest.
 
@@ -41,9 +46,9 @@ The same works for the chart and bundle `.tgz` files.
 ## Helm chart provenance
 
 Each release's chart is also signed with a GPG key, and its provenance file
-(`valkey-operator-<tag>-chart.tgz.prov`) ships everywhere the chart does:
+(`valkey-operator-<version>.tgz.prov`) ships everywhere the chart does:
 
-- in the OCI chart on `ghcr.io/hyperspike/valkey-operator`, as an
+- in the OCI chart on `ghcr.io/hyperspike/charts/valkey-operator`, as an
   `application/vnd.cncf.helm.chart.provenance.v1.prov` layer;
 - on the GitHub release, next to the `.tgz`, which is where the classic Helm
   repository on GitHub Pages points.
@@ -65,11 +70,11 @@ Then pass `--verify` when you pull or install:
 LATEST=$(curl -s https://api.github.com/repos/hyperspike/valkey-operator/releases/latest | jq -cr .tag_name)
 
 # OCI
-helm pull oci://ghcr.io/hyperspike/valkey-operator --version ${LATEST}-chart --verify --keyring valkey-operator.gpg
+helm pull oci://ghcr.io/hyperspike/charts/valkey-operator --version ${LATEST#v} --verify --keyring valkey-operator.gpg
 
 # classic repository
 helm repo add valkey-operator https://hyperspike.github.io/valkey-operator
-helm install valkey-operator valkey-operator/valkey-operator --version ${LATEST}-chart \
+helm install valkey-operator valkey-operator/valkey-operator --version ${LATEST#v} \
   --namespace valkey-operator-system --create-namespace --verify --keyring valkey-operator.gpg
 ```
 
