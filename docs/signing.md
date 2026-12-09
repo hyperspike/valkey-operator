@@ -100,7 +100,7 @@ A release fails if the secrets are missing or the signature doesn't match
 export GNUPGHOME=$(mktemp -d /tmp/gnupg.XXXXXX)
 PASS=$(openssl rand -base64 32)
 gpg --batch --pinentry-mode loopback --passphrase "$PASS" \
-  --quick-gen-key 'valkey-operator Helm chart signing <dan@hyperspike.io>' rsa4096 sign 3y
+  --quick-gen-key 'valkey-operator Helm chart signing <dan@hyperspike.io>' rsa4096 sign never
 gpg --armor --export > KEYS
 gpg --batch --pinentry-mode loopback --passphrase "$PASS" --armor --export-secret-keys \
   | gh secret set HELM_SIGNING_KEY -R hyperspike/valkey-operator
@@ -109,6 +109,13 @@ gpg --fingerprint
 ```
 
 Keep an offline backup of the secret key, commit `KEYS`, update the
-fingerprint above, and remove `$GNUPGHOME`. When rotating, append the new
-public key to `KEYS` instead of replacing the old one, so older releases still
-verify.
+fingerprint above, and remove `$GNUPGHOME`.
+
+The key must not expire. Helm checks a key's expiry when it verifies a
+chart, not as of the time the chart was signed. So once a key expires,
+`--verify` fails for every chart it ever signed. If a key in `KEYS` does have
+an expiry date, extend it (`gpg --quick-set-expire <fingerprint> never`),
+then republish `KEYS` and the `HELM_SIGNING_KEY` secret before that date.
+
+When rotating, append the new public key to `KEYS` instead of replacing the
+old one, so older releases still verify.
