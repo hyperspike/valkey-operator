@@ -96,27 +96,40 @@ A release fails if the secrets are missing or the signature doesn't match
 
 ### Setting up or rotating the key
 
+forge-operator and valkey-operator sign their charts with the same key, and
+both commit the same `KEYS`. Its secret half and passphrase are the
+hyperspike organization secrets `HELM_SIGNING_KEY` and
+`HELM_SIGNING_PASSPHRASE`, which only those two repositories can use.
+
+`hack/chart-signing-key.sh`, the same script in both repositories, creates
+an RSA 4096 key in a temporary GnuPG home, sets the organization secrets with
+`gh`, and appends the public key to `KEYS`. It also deletes any repository
+secrets with those names, since they would override the organization's.
+Setting organization secrets needs the `admin:org` scope:
+
 ```sh
-export GNUPGHOME=$(mktemp -d /tmp/gnupg.XXXXXX)
-PASS=$(openssl rand -base64 32)
-gpg --batch --pinentry-mode loopback --passphrase "$PASS" \
-  --quick-gen-key 'valkey-operator Helm chart signing <dan@hyperspike.io>' rsa4096 sign never
-gpg --armor --export > KEYS
-gpg --batch --pinentry-mode loopback --passphrase "$PASS" --armor --export-secret-keys \
-  | gh secret set HELM_SIGNING_KEY -R hyperspike/valkey-operator
-printf '%s' "$PASS" | gh secret set HELM_SIGNING_PASSPHRASE -R hyperspike/valkey-operator
-gpg --fingerprint
+gh auth refresh -h github.com -s admin:org
+BACKUP=~/hyperspike-helm-signing-key.asc hack/chart-signing-key.sh
 ```
 
-Keep an offline backup of the secret key, commit `KEYS`, update the
-fingerprint above, and remove `$GNUPGHOME`.
+`BACKUP` writes the secret key and its passphrase to a file to keep offline;
+without it, the only copy is the organization secret, which can't be read
+back. `KEY_UID='name <email>'`, `ORG` and `REPOS` override the defaults.
+Then copy `KEYS` to the other repository, commit it in both, and update the
+fingerprint above in both.
 
-The key must not expire. Helm checks a key's expiry when it verifies a
-chart, not as of the time the chart was signed. So once a key expires,
-`--verify` fails for every chart it ever signed. If a key in `KEYS` does have
-an expiry date, extend it (`gpg --quick-set-expire <fingerprint> never`),
-then republish `KEYS` and the `HELM_SIGNING_KEY` secret before that date.
+The key doesn't expire. Helm checks a key's expiry when it verifies, not
+when the chart was signed, so once a key expires `--verify` fails for every
+chart it signed. To rotate, run the script again: it appends the new public
+key to `KEYS` instead of replacing the old one, so older releases still
+verify.
 
-When rotating, append the new public key to `KEYS` (`gpg --armor --export >>
-KEYS` instead of `>`) rather than replacing the old one, so older releases
-still verify.
+To store a key you already have instead:
+
+```sh
+gpg --armor --export-secret-keys <fingerprint> | gh secret set HELM_SIGNING_KEY \
+  -o hyperspike --visibility selected --repos forge-operator,valkey-operator
+gh secret set HELM_SIGNING_PASSPHRASE \
+  -o hyperspike --visibility selected --repos forge-operator,valkey-operator   # prompts for it
+gpg --armor --export <fingerprint> >> KEYS
+```
