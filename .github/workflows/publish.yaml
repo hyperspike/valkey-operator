@@ -141,7 +141,7 @@ jobs:
       id: push
       run: |
         set -euo pipefail
-        make helm-push V=1 2>&1 | tee helm-push.log
+        make helm-push V=1 REGISTRY=ghcr.io/${{ github.repository_owner }} 2>&1 | tee helm-push.log
         digest=$(awk '$1 == "Digest:" { print $2 }' helm-push.log)
         [ -n "$digest" ] || { echo "::error::no digest in helm push output"; exit 1; }
         echo "digest=$digest" >> "$GITHUB_OUTPUT"
@@ -216,10 +216,12 @@ jobs:
       id: push
       run: |
         set -euo pipefail
-        make bundle-build bundle-push V=1 VERSION=${{ github.ref_name }}
-        # docker fills in RepoDigests on push.
-        ref=$(docker image inspect --format '{{index .RepoDigests 0}}' ghcr.io/${{ github.repository_owner }}/valkey-operator-bundle:${{ github.ref_name }})
-        echo "digest=${ref#*@}" >> "$GITHUB_OUTPUT"
+        make bundle-build bundle-push V=1 VERSION=${{ github.ref_name }} REGISTRY=ghcr.io/${{ github.repository_owner }}
+        # Ask the registry for the pushed manifest's digest: RepoDigests can be
+        # empty or differ from it under the containerd image store.
+        digest=$(docker buildx imagetools inspect ghcr.io/${{ github.repository_owner }}/valkey-operator-bundle:${{ github.ref_name }} --format '{{json .Manifest}}' | jq -r .digest)
+        case "$digest" in sha256:*) ;; *) echo "::error::no digest for the pushed bundle image"; exit 1 ;; esac
+        echo "digest=$digest" >> "$GITHUB_OUTPUT"
     - name: Set up Cosign
       uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
     - name: Sign the bundle image with GitHub OIDC Token

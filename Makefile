@@ -299,13 +299,16 @@ helm-package: helm-gen helm ## Package Helm chart (signed when HELM_SIGN_KEY is 
 	$Qrm -f valkey-operator-$(VERSION)-chart.tgz valkey-operator-$(VERSION)-chart.tgz.prov
 	$Q$(HELM) package valkey-operator --app-version $(VERSION) --version $(VERSION)-chart $(HELM_SIGN_FLAGS)
 
-helm-publish: helm-package helm-push ## Package and publish Helm chart
+# The push runs from the recipe, not as a prerequisite, so make -j can't start
+# it before the chart is packaged.
+helm-publish: helm-package ## Package and publish Helm chart
+	$Q$(MAKE) helm-push
 
 HELM_VERIFY_KEYS ?= KEYS
 
 helm-push: helm ## Push the packaged chart, with its .prov when there is one (run helm-package first)
 	$Qtest -f valkey-operator-$(VERSION)-chart.tgz || { echo "valkey-operator-$(VERSION)-chart.tgz not found: run make helm-package"; exit 1; }
-	$Q$(HELM) push valkey-operator-$(VERSION)-chart.tgz oci://ghcr.io/hyperspike
+	$Q$(HELM) push valkey-operator-$(VERSION)-chart.tgz oci://$(REGISTRY)
 
 helm-verify: helm ## Verify the packaged chart's .prov against the armored public key(s) in HELM_VERIFY_KEYS
 	$Qk=$$(mktemp) && trap 'rm -f "$$k"' EXIT && gpg --dearmor < $(HELM_VERIFY_KEYS) > "$$k" && \

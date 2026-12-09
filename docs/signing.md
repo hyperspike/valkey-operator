@@ -117,5 +117,6 @@ chart, not as of the time the chart was signed. So once a key expires,
 an expiry date, extend it (`gpg --quick-set-expire <fingerprint> never`),
 then republish `KEYS` and the `HELM_SIGNING_KEY` secret before that date.
 
-When rotating, append the new public key to `KEYS` instead of replacing the
-old one, so older releases still verify.
+When rotating, append the new public key to `KEYS` (`gpg --armor --export >>
+KEYS` instead of `>`) rather than replacing the old one, so older releases
+still verify.
