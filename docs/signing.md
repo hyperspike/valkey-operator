@@ -77,7 +77,7 @@ Helm refuses the chart if the signature or the chart's digest doesn't match.
 Charts released before signing started have no `.prov`, and `--verify` fails
 for them.
 
-Chart signing key fingerprint: `A621940587D578AD652531888448DB928F8DC1BF`
+Chart signing key fingerprint: `55BFF4B5AB35D4F36BE2AB6A5B950B7F0061721A`
 
 ### How the chart is signed
 
