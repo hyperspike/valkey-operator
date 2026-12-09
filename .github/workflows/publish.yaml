@@ -57,9 +57,56 @@ jobs:
         asset_name: install.yaml
         tag: ${{ github.ref }}
         overwrite: true
-  publish-helm:
+  # Signing and publishing are separate jobs, as in argoproj/argo-helm: the job
+  # that holds the signing key can only read the repository, and the job that
+  # can write packages and releases never sees the key.
+  package-helm:
     runs-on: ubuntu-26.04
     needs: publish
+    name: Package and Sign Helm Chart
+    permissions:
+      contents: read
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+    - name: Install Go
+      uses: actions/setup-go@v7
+      with:
+        go-version-file: go.mod
+        check-latest: true
+    - name: Package and sign the Helm chart
+      env:
+        HELM_SIGNING_KEY: ${{ secrets.HELM_SIGNING_KEY }}
+        HELM_SIGNING_PASSPHRASE: ${{ secrets.HELM_SIGNING_PASSPHRASE }}
+      run: |
+        if [ -z "$HELM_SIGNING_KEY" ] || [ -z "$HELM_SIGNING_PASSPHRASE" ]; then
+          echo "::error::HELM_SIGNING_KEY and HELM_SIGNING_PASSPHRASE must be set to sign the chart (see docs/helm-signing.md)"
+          exit 1
+        fi
+        keydir=$(mktemp -d)
+        trap 'rm -rf "$keydir"' EXIT
+        # helm --keyring takes a legacy binary keyring, not an armored export.
+        printf '%s\n' "$HELM_SIGNING_KEY" | gpg --dearmor > "$keydir/secring.gpg"
+        printf '%s' "$HELM_SIGNING_PASSPHRASE" > "$keydir/passphrase"
+        uid=$(gpg --show-keys --with-colons "$keydir/secring.gpg" | awk -F: '$1 == "uid" { print $10; exit }')
+        make helm-package V=1 IMG=ghcr.io/${{ github.repository_owner }}/valkey-operator:${{ github.ref_name }} \
+          HELM_SIGN_KEY="$uid" HELM_KEYRING="$keydir/secring.gpg" HELM_PASSPHRASE_FILE="$keydir/passphrase"
+    - name: Verify the signature against KEYS
+      run: make helm-verify V=1
+    - name: Upload the signed chart
+      uses: actions/upload-artifact@v7
+      with:
+        name: helm-chart
+        path: |
+          valkey-operator-${{ github.ref_name }}-chart.tgz
+          valkey-operator-${{ github.ref_name }}-chart.tgz.prov
+        if-no-files-found: error
+        retention-days: 1
+  publish-helm:
+    runs-on: ubuntu-26.04
+    needs: package-helm
     name: Publish Helm Chart
     # Releases append to the same gh-pages index one at a time.
     concurrency:
@@ -68,7 +115,6 @@ jobs:
     permissions:
       contents: write
       packages: write
-      id-token: write
     steps:
     - name: Checkout
       uses: actions/checkout@v6
@@ -77,16 +123,27 @@ jobs:
       with:
         go-version-file: go.mod
         check-latest: true
+    - name: Download the signed chart
+      uses: actions/download-artifact@v8
+      with:
+        name: helm-chart
+    - name: Verify the signature against KEYS
+      run: make helm-verify V=1
     - name: Log in to the Container registry
       uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
       with:
         registry: ghcr.io
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    - name: Package and Upload Helm Chart
-      run: make helm-publish V=1 IMG=ghcr.io/${{ github.repository_owner }}/valkey-operator:${{ github.ref_name }}
-    - name: Attach the chart to the release
-      run: gh release upload ${{ github.ref_name }} valkey-operator-${{ github.ref_name }}-chart.tgz --clobber -R $GITHUB_REPOSITORY
+    # helm push uploads the .prov next to the chart as a provenance layer.
+    - name: Push the Helm chart
+      run: make helm-push V=1
+    - name: Attach the chart and its provenance to the release
+      run: |
+        gh release upload ${{ github.ref_name }} \
+          valkey-operator-${{ github.ref_name }}-chart.tgz \
+          valkey-operator-${{ github.ref_name }}-chart.tgz.prov \
+          --clobber -R "$GITHUB_REPOSITORY"
       env:
         GH_TOKEN: ${{ github.token }}
     - name: Check out gh-pages

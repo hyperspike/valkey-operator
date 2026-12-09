@@ -377,6 +377,9 @@ helm install valkey-operator valkey-operator/valkey-operator --namespace valkey-
 Chart versions carry a `-chart` suffix, which Helm treats as a pre-release:
 pass `--version` (or `--devel`) or Helm won't find one.
 
+Charts are signed: pass `--verify --keyring <keyring>` to check one against
+[`KEYS`](KEYS). See [docs/helm-signing.md](docs/helm-signing.md).
+
 ### OLM
 
 Each release publishes an [OLM](https://olm.operatorframework.io) bundle

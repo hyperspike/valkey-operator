@@ -286,11 +286,30 @@ helm-gen: manifests kustomize helmify ## Generate Helm chart from Kustomize mani
 	$Qif grep -n "''" valkey-operator/templates/deployment.yaml; then echo "helm-gen: doubled quotes in deployment.yaml"; exit 1; fi
 	$Qawk '/serviceAccountName:/{print "      {{- with .Values.controllerManager.imagePullSecrets }}";print "      imagePullSecrets:";print "        {{- toYaml . | nindent 8 }}";print "      {{- end }}"}{print}' valkey-operator/templates/deployment.yaml > valkey-operator/templates/deployment.yaml.tmp && mv valkey-operator/templates/deployment.yaml.tmp valkey-operator/templates/deployment.yaml
 
-helm-package: helm-gen helm ## Package Helm chart
-	$Q$(HELM) package valkey-operator --app-version $(VERSION) --version $(VERSION)-chart
+# Set HELM_SIGN_KEY (the key's name, email or ID), HELM_KEYRING (a binary
+# secret keyring: `gpg --dearmor` an armored secret key export) and
+# HELM_PASSPHRASE_FILE to sign the chart: helm package then writes the .prov
+# next to the .tgz.
+HELM_SIGN_KEY ?=
+HELM_KEYRING ?=
+HELM_PASSPHRASE_FILE ?=
+HELM_SIGN_FLAGS = $(if $(HELM_SIGN_KEY),--sign --key '$(HELM_SIGN_KEY)' --keyring '$(HELM_KEYRING)' $(if $(HELM_PASSPHRASE_FILE),--passphrase-file '$(HELM_PASSPHRASE_FILE)'))
 
-helm-publish: helm-package ## Publish Helm chart
+helm-package: helm-gen helm ## Package Helm chart (signed when HELM_SIGN_KEY is set)
+	$Qrm -f valkey-operator-$(VERSION)-chart.tgz valkey-operator-$(VERSION)-chart.tgz.prov
+	$Q$(HELM) package valkey-operator --app-version $(VERSION) --version $(VERSION)-chart $(HELM_SIGN_FLAGS)
+
+helm-publish: helm-package helm-push ## Package and publish Helm chart
+
+HELM_VERIFY_KEYS ?= KEYS
+
+helm-push: helm ## Push the packaged chart, with its .prov when there is one (run helm-package first)
+	$Qtest -f valkey-operator-$(VERSION)-chart.tgz || { echo "valkey-operator-$(VERSION)-chart.tgz not found: run make helm-package"; exit 1; }
 	$Q$(HELM) push valkey-operator-$(VERSION)-chart.tgz oci://ghcr.io/hyperspike
+
+helm-verify: helm ## Verify the packaged chart's .prov against the armored public key(s) in HELM_VERIFY_KEYS
+	$Qk=$$(mktemp) && trap 'rm -f "$$k"' EXIT && gpg --dearmor < $(HELM_VERIFY_KEYS) > "$$k" && \
+		$(HELM) verify valkey-operator-$(VERSION)-chart.tgz --keyring "$$k"
 
 # The classic (non-OCI) Helm repository: index.yaml is served from GitHub
 # Pages (the gh-pages branch) and points at the chart attached to the release.
