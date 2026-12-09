@@ -175,6 +175,7 @@ jobs:
       packages: write
       id-token: write
       security-events: write
+      attestations: write
     steps:
       - name: Download digests
         uses: actions/download-artifact@v8
@@ -272,6 +273,53 @@ jobs:
           check ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.RELEASE_VERSION }} ${{ env.RELEASE_VERSION }}
           check ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey-sidecar:${{ env.RELEASE_VERSION }} ${{ env.RELEASE_VERSION }}
           check ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey:${{ env.VALKEY_VERSION }} ${{ env.VALKEY_VERSION }}
+
+      # The per-platform images are signed and attested in build-and-push-image;
+      # the tags point at the multi-platform index, which has its own digest,
+      # so sign and attest that too, or `cosign verify <image>:<tag>` finds nothing.
+      - name: Resolve the index digests
+        id: index
+        run: |
+          set -euo pipefail
+          digest() {
+            docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' | jq -er .digest
+          }
+          controller=$(digest ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.RELEASE_VERSION }})
+          sidecar=$(digest ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey-sidecar:${{ env.RELEASE_VERSION }})
+          valkey=$(digest ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey:${{ env.VALKEY_VERSION }})
+          {
+            echo "controller=$controller"
+            echo "sidecar=$sidecar"
+            echo "valkey=$valkey"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Cosign
+        uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
+
+      - name: Sign the multi-platform images with GitHub OIDC Token
+        run: |
+          cosign sign --yes ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.index.outputs.controller }}
+          cosign sign --yes ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey-sidecar@${{ steps.index.outputs.sidecar }}
+          cosign sign --yes ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey@${{ steps.index.outputs.valkey }}
+
+      - name: Attest the multi-platform Controller image
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.index.outputs.controller }}
+          push-to-registry: true
+      - name: Attest the multi-platform Sidecar image
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey-sidecar
+          subject-digest: ${{ steps.index.outputs.sidecar }}
+          push-to-registry: true
+      - name: Attest the multi-platform Valkey image
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey
+          subject-digest: ${{ steps.index.outputs.valkey }}
+          push-to-registry: true
 
       - name: Run Trivy vulnerability scanner
         uses: aquasecurity/trivy-action@master

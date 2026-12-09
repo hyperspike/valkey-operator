@@ -13,7 +13,6 @@ on:
 permissions:
   contents: write
   packages: write
-  # id-token: write # Uncomment this line if you want to do cosign signing
 
 jobs:
   publish:
@@ -82,7 +81,7 @@ jobs:
         HELM_SIGNING_PASSPHRASE: ${{ secrets.HELM_SIGNING_PASSPHRASE }}
       run: |
         if [ -z "$HELM_SIGNING_KEY" ] || [ -z "$HELM_SIGNING_PASSPHRASE" ]; then
-          echo "::error::HELM_SIGNING_KEY and HELM_SIGNING_PASSPHRASE must be set to sign the chart (see docs/helm-signing.md)"
+          echo "::error::HELM_SIGNING_KEY and HELM_SIGNING_PASSPHRASE must be set to sign the chart (see docs/signing.md)"
           exit 1
         fi
         keydir=$(mktemp -d)
@@ -115,6 +114,8 @@ jobs:
     permissions:
       contents: write
       packages: write
+      id-token: write
+      attestations: write
     steps:
     - name: Checkout
       uses: actions/checkout@v6
@@ -137,7 +138,29 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     # helm push uploads the .prov next to the chart as a provenance layer.
     - name: Push the Helm chart
-      run: make helm-push V=1
+      id: push
+      run: |
+        set -euo pipefail
+        make helm-push V=1 2>&1 | tee helm-push.log
+        digest=$(awk '$1 == "Digest:" { print $2 }' helm-push.log)
+        [ -n "$digest" ] || { echo "::error::no digest in helm push output"; exit 1; }
+        echo "digest=$digest" >> "$GITHUB_OUTPUT"
+    # The .prov is what Helm and Argo CD verify; the cosign signature and the
+    # build attestation let the same tools that check the images check the chart.
+    - name: Set up Cosign
+      uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
+    - name: Sign the OCI chart with GitHub OIDC Token
+      run: cosign sign --yes ghcr.io/${{ github.repository_owner }}/valkey-operator@${{ steps.push.outputs.digest }}
+    - name: Attest the OCI chart
+      uses: actions/attest-build-provenance@v4
+      with:
+        subject-name: ghcr.io/${{ github.repository_owner }}/valkey-operator
+        subject-digest: ${{ steps.push.outputs.digest }}
+        push-to-registry: true
+    - name: Attest the chart archive
+      uses: actions/attest-build-provenance@v4
+      with:
+        subject-path: valkey-operator-${{ github.ref_name }}-chart.tgz
     - name: Attach the chart and its provenance to the release
       run: |
         gh release upload ${{ github.ref_name }} \
@@ -171,6 +194,8 @@ jobs:
     permissions:
       contents: write
       packages: write
+      id-token: write
+      attestations: write
     steps:
     - name: Checkout
       uses: actions/checkout@v6
@@ -188,13 +213,33 @@ jobs:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
     - name: Build and push the bundle image
-      run: make bundle-build bundle-push V=1 VERSION=${{ github.ref_name }}
+      id: push
+      run: |
+        set -euo pipefail
+        make bundle-build bundle-push V=1 VERSION=${{ github.ref_name }}
+        # docker fills in RepoDigests on push.
+        ref=$(docker image inspect --format '{{index .RepoDigests 0}}' ghcr.io/${{ github.repository_owner }}/valkey-operator-bundle:${{ github.ref_name }})
+        echo "digest=${ref#*@}" >> "$GITHUB_OUTPUT"
+    - name: Set up Cosign
+      uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
+    - name: Sign the bundle image with GitHub OIDC Token
+      run: cosign sign --yes ghcr.io/${{ github.repository_owner }}/valkey-operator-bundle@${{ steps.push.outputs.digest }}
+    - name: Attest the bundle image
+      uses: actions/attest-build-provenance@v4
+      with:
+        subject-name: ghcr.io/${{ github.repository_owner }}/valkey-operator-bundle
+        subject-digest: ${{ steps.push.outputs.digest }}
+        push-to-registry: true
     # The tarball holds manifests/ and metadata/ at its top level: unpack it
     # into operators/valkey-operator/<version>/ in
     # k8s-operatorhub/community-operators.
+    - name: Package the bundle manifests
+      run: tar -C bundle -czf valkey-operator-${{ github.ref_name }}-bundle.tgz manifests metadata
+    - name: Attest the bundle archive
+      uses: actions/attest-build-provenance@v4
+      with:
+        subject-path: valkey-operator-${{ github.ref_name }}-bundle.tgz
     - name: Attach the bundle to the release
-      run: |
-        tar -C bundle -czf valkey-operator-${{ github.ref_name }}-bundle.tgz manifests metadata
-        gh release upload ${{ github.ref_name }} valkey-operator-${{ github.ref_name }}-bundle.tgz --clobber -R "$GITHUB_REPOSITORY"
+      run: gh release upload ${{ github.ref_name }} valkey-operator-${{ github.ref_name }}-bundle.tgz --clobber -R "$GITHUB_REPOSITORY"
       env:
         GH_TOKEN: ${{ github.token }}

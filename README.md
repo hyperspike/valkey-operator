@@ -378,7 +378,9 @@ Chart versions carry a `-chart` suffix, which Helm treats as a pre-release:
 pass `--version` (or `--devel`) or Helm won't find one.
 
 Charts are signed: pass `--verify --keyring <keyring>` to check one against
-[`KEYS`](KEYS). See [docs/helm-signing.md](docs/helm-signing.md).
+[`KEYS`](KEYS). Images, the chart, the OLM bundle and the release files are
+also signed with cosign or carry GitHub build attestations; see
+[docs/signing.md](docs/signing.md).
 
 ### OLM
 
