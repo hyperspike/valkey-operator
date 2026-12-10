@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -85,4 +86,29 @@ func authConfVolume(valkey *hyperv1.Valkey) corev1.Volume {
 			SecretName: authConfSecretName(valkey),
 		}},
 	}
+}
+
+// legacyAuthCommand is cmd as operators before auth.conf wrote it, with the
+// password on the command line.
+func legacyAuthCommand(cmd []string) []string {
+	var out []string
+	for i := 0; i < len(cmd); i++ {
+		if cmd[i] == "--include" && i+1 < len(cmd) && cmd[i+1] == authConfPath {
+			out = append(out, "--requirepass", "$(VALKEY_PASSWORD)", "--primaryauth", "$(VALKEY_PASSWORD)")
+			i++
+			continue
+		}
+		out = append(out, strings.ReplaceAll(cmd[i], "--include "+authConfPath,
+			`--requirepass "$VALKEY_PASSWORD" --primaryauth "$VALKEY_PASSWORD"`))
+	}
+	return out
+}
+
+// commandChanged reports whether the live command differs from the desired
+// one. A live command that differs only by taking the password on the
+// command line does not count: switching to auth.conf alone would restart
+// every pod of every password-protected Valkey on the operator's upgrade.
+// It moves to auth.conf with the next rollout that has another reason.
+func commandChanged(live, desired []string) bool {
+	return !slices.Equal(live, desired) && !slices.Equal(live, legacyAuthCommand(desired))
 }
