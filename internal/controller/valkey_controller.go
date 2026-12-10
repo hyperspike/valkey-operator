@@ -4022,6 +4022,10 @@ func (r *ValkeyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	for _, obj := range ownedKinds() {
 		b = b.Owns(obj, builder.OnlyMetadata)
 	}
+	b, err := watchServicePasswords(b, mgr)
+	if err != nil {
+		return err
+	}
 	return ownNetworkPolicies(b, mgr.GetRESTMapper()).
 		// A member Valkey shares its name with its ValkeyGlobal.
 		// Only spec changes (and creation and deletion) matter: the operator
