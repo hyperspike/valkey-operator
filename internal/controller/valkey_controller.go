@@ -190,6 +190,7 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	ctx, tracker := withStatusTracker(ctx, valkey)
+	ctx = withCredentialCache(ctx)
 	if err := r.validateValkeySpec(valkey); err != nil {
 		// Retrying cannot fix a spec: wait for the next edit.
 		tracker.invalid = err.Error()
@@ -1475,7 +1476,7 @@ func (r *ValkeyReconciler) hostZones(ctx context.Context, nodes map[string]*valk
 func (r *ValkeyReconciler) getClient(ctx context.Context, valkey *hyperv1.Valkey, address string) (valkeyClient.Client, error) {
 	logger := log.FromContext(ctx)
 
-	opt, err := r.clientOption(ctx, valkey)
+	opt, err := r.cachedClientOption(ctx, valkey)
 	if err != nil {
 		return nil, err
 	}

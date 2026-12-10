@@ -1082,7 +1082,7 @@ func (r *ValkeyReconciler) readHomeClaim(ctx context.Context, valkey *hyperv1.Va
 	logger := log.FromContext(ctx)
 	nctx, cancel := context.WithTimeout(ctx, homeClaimTimeout)
 	defer cancel()
-	opt, err := r.clientOption(nctx, valkey)
+	opt, err := r.cachedClientOption(nctx, valkey)
 	if err != nil {
 		logger.V(1).Info("cannot read the home epoch of a node of another member", "addr", addr, "error", err.Error())
 		return "", false
@@ -1267,7 +1267,7 @@ func (r *ValkeyReconciler) seedHasSlots(ctx context.Context, valkey *hyperv1.Val
 	logger := log.FromContext(ctx)
 	nctx, cancel := context.WithTimeout(ctx, homeClaimTimeout)
 	defer cancel()
-	opt, err := r.clientOption(nctx, valkey)
+	opt, err := r.cachedClientOption(nctx, valkey)
 	if err != nil {
 		return false
 	}
