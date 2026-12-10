@@ -2894,11 +2894,40 @@ func (r *ValkeyReconciler) upsertPodDisruptionBudget(ctx context.Context, valkey
 	} else if err != nil {
 		logger.Error(err, "failed to fetch pod disruption budget")
 		return err
-	} else if !equality.Semantic.DeepEqual(pdb.Spec, desired) {
-		// The whole spec, not one field: a budget that carries minAvailable
-		// instead has no MaxUnavailable to read, and a nil dereference here
-		// takes the operator down with the reconcile.
-		pdb.Spec = desired
+	} else {
+		// The Get replaced the object built above with the stored one, owner
+		// reference and labels included, so put back what the operator owns
+		// before deciding whether anything needs writing. A budget adopted by a
+		// takeover would otherwise carry the operator's spec and no owner:
+		// deleting the Valkey leaves it behind, and Owns() never sees its later
+		// edits.
+		changed := false
+		if !metav1.IsControlledBy(pdb, valkey) {
+			if err := controllerutil.SetControllerReference(valkey, pdb, r.Scheme); err != nil {
+				logger.Error(err, "failed to set the pod disruption budget's owner reference")
+				return err
+			}
+			changed = true
+		}
+		if merged := mergeLabels(pdb.Labels, labels(valkey)); !maps.Equal(merged, pdb.Labels) {
+			pdb.Labels = merged
+			changed = true
+		}
+		// Only the fields the operator owns. Comparing the whole spec reverts
+		// what a person sets on the budget, such as an unhealthy pod eviction
+		// policy; reading maxUnavailable alone dereferences a nil field on a
+		// budget that carries minAvailable, which is the crash this fixes.
+		if !equality.Semantic.DeepEqual(pdb.Spec.MaxUnavailable, desired.MaxUnavailable) ||
+			!equality.Semantic.DeepEqual(pdb.Spec.Selector, desired.Selector) ||
+			pdb.Spec.MinAvailable != nil {
+			pdb.Spec.MaxUnavailable = desired.MaxUnavailable
+			pdb.Spec.Selector = desired.Selector
+			pdb.Spec.MinAvailable = nil
+			changed = true
+		}
+		if !changed {
+			return nil
+		}
 		if err := r.Update(ctx, pdb); err != nil {
 			logger.Error(err, "failed to update pod disruption budget")
 			return err
