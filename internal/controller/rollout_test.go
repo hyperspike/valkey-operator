@@ -191,3 +191,45 @@ func TestInfoFields(t *testing.T) {
 		t.Fatalf("got %v", f)
 	}
 }
+
+func TestStatefulSetRolling(t *testing.T) {
+	settled := func(replicas int32) *appsv1.StatefulSet {
+		sts := stsWithPartition(replicas, nil)
+		sts.Generation = 3
+		sts.Status = appsv1.StatefulSetStatus{
+			ObservedGeneration: 3, Replicas: replicas, UpdatedReplicas: replicas, ReadyReplicas: replicas,
+			CurrentRevision: "r1", UpdateRevision: "r1",
+		}
+		return sts
+	}
+	cases := []struct {
+		name   string
+		mutate func(*appsv1.StatefulSet)
+		want   bool
+	}{
+		{"settled", func(*appsv1.StatefulSet) {}, false},
+		{"spec not observed yet", func(s *appsv1.StatefulSet) { s.Generation = 4 }, true},
+		{"pods on the old revision", func(s *appsv1.StatefulSet) {
+			s.Status.UpdateRevision, s.Status.UpdatedReplicas = "r2", 0
+		}, true},
+		{"last pod replaced but not ready (revisions not swapped)", func(s *appsv1.StatefulSet) {
+			s.Status.UpdateRevision, s.Status.ReadyReplicas = "r2", 2
+		}, true},
+		{"scale-up pods not created yet", func(s *appsv1.StatefulSet) {
+			n := int32(5)
+			s.Spec.Replicas = &n
+		}, true},
+		{"no status at all (never observed)", func(s *appsv1.StatefulSet) {
+			s.Status = appsv1.StatefulSetStatus{}
+		}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sts := settled(3)
+			tc.mutate(sts)
+			if got := statefulSetRolling(sts); got != tc.want {
+				t.Errorf("statefulSetRolling() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

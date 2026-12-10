@@ -74,23 +74,39 @@ func holdRollout(valkey *hyperv1.Valkey, existing, desired *appsv1.StatefulSet, 
 	}
 }
 
+// statefulSetRolling reports whether the StatefulSet still has pods to move
+// to its latest template, whoever paces the rollout: the StatefulSet
+// controller (a standalone server on a PVC) or the partition, once
+// advanceRollout has stepped it down to 0 and the last pod is still being
+// replaced.
+func statefulSetRolling(sts *appsv1.StatefulSet) bool {
+	if sts.Status.ObservedGeneration < sts.Generation {
+		return true
+	}
+	if sts.Status.UpdateRevision != "" && sts.Status.UpdateRevision != sts.Status.CurrentRevision {
+		return true
+	}
+	replicas := int32(1)
+	if sts.Spec.Replicas != nil {
+		replicas = *sts.Spec.Replicas
+	}
+	return sts.Status.UpdateRevision != "" && sts.Status.UpdatedReplicas < replicas
+}
+
 // advanceRollout lowers the partition of a held rollout by one pod once
 // every pod already rolled is updated and Ready, the cluster has the expected
 // primaries, every replica is in sync, and the next pod is not a primary
 // (handOffPrimary fails it over first). It reports whether a rollout is still
-// in progress.
+// in progress, including one the StatefulSet controller paces itself.
 func (r *ValkeyReconciler) advanceRollout(ctx context.Context, valkey *hyperv1.Valkey) (bool, error) {
-	if !gatedRollout(valkey) {
-		return false, nil
-	}
 	logger := log.FromContext(ctx)
 	sts := &appsv1.StatefulSet{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: valkey.Name}, sts); err != nil {
 		return false, client.IgnoreNotFound(err)
 	}
 	ru := sts.Spec.UpdateStrategy.RollingUpdate
-	if ru == nil || ru.Partition == nil || *ru.Partition == 0 {
-		return false, nil
+	if !gatedRollout(valkey) || ru == nil || ru.Partition == nil || *ru.Partition == 0 {
+		return statefulSetRolling(sts), nil
 	}
 	if sts.Status.ObservedGeneration < sts.Generation {
 		return true, nil
