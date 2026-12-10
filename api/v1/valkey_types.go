@@ -37,9 +37,6 @@ import (
 // +kubebuilder:validation:XValidation:rule="has(self.global) == has(oldSelf.global)",message="global cannot be added or removed after creation"
 // +kubebuilder:validation:XValidation:rule="!has(self.global) || !has(self.standalone) || !self.standalone",message="global does not apply to a standalone server"
 type ValkeySpec struct {
-	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-
 	// Image to use
 	Image string `json:"image,omitempty"`
 
@@ -561,11 +558,49 @@ type LoadBalancerSettings struct {
 	Annotations map[string]string `json:"annotations,omitempty"`
 }
 
+// The standard conditions of a Valkey.
+const (
+	// ValkeyConditionReady summarises the others: True while the cluster
+	// serves the current spec, that is, while it is Available and not
+	// Progressing. False while it is unhealthy, hibernates, is still rolling
+	// out a change, could not apply the spec, or its spec is invalid.
+	ValkeyConditionReady = "Ready"
+	// ValkeyConditionAvailable is True while every node is reachable and the
+	// cluster owns every slot.
+	ValkeyConditionAvailable = "Available"
+	// ValkeyConditionProgressing is True while the operator is changing the
+	// cluster: creating it, scaling, resharding, rolling the pods, or
+	// switching persistence.
+	ValkeyConditionProgressing = "Progressing"
+	// ValkeyConditionDegraded is True when the last reconcile failed, or the
+	// spec cannot be acted on.
+	ValkeyConditionDegraded = "Degraded"
+)
+
 // ValkeyStatus defines the observed state of Valkey
 type ValkeyStatus struct {
-	// Important: Run "make" to regenerate code after modifying this file
+	// ObservedGeneration is the metadata.generation of the spec the operator
+	// last acted on. A reconcile that fails before acting on a new spec
+	// leaves it behind. Until it equals metadata.generation, the rest of the
+	// status describes an older spec.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// Conditions are the Valkey's standard conditions (Ready, Available,
+	// Progressing, Degraded) and the feature conditions (PersistenceApplied,
+	// Hibernated, StorageSynced, PVCRetentionPolicyApplied).
+	// +optional
+	// +listType=map
+	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type" protobuf:"bytes,1,rep,name=conditions"`
-	Ready      bool               `json:"ready"`
+
+	// Ready is the result of the last health check, as the Available
+	// condition is. It is not the Ready condition: it stays true while a
+	// change rolls out. Clients should read the Ready condition, which also
+	// says why; this field is kept for compatibility and will be removed in
+	// a future API version.
+	// +optional
+	Ready bool `json:"ready"`
 
 	// Persistence is the persistence configuration every node has switched
 	// to. valkey.conf is rendered from it, not from spec.persistence, so a
@@ -672,11 +707,12 @@ type PersistenceSnapshotStatus struct {
 // +kubebuilder:resource:shortName=vk
 
 // Valkey is the Schema for the valkeys API
-// +kubebuilder:printcolumn:name="Ready",type="boolean",JSONPath=`.status.ready`
+// +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+// +kubebuilder:printcolumn:name="Reason",type="string",priority=1,JSONPath=`.status.conditions[?(@.type=="Ready")].reason`
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 // +kubebuilder:printcolumn:name="Nodes",type="integer",JSONPath=".spec.nodes"
 // +kubebuilder:printcolumn:name="Replicas",type="integer",JSONPath=".spec.replicas"
-// +kubebuilder:printcolumn:name="Volumme Permissions",type="boolean",priority=1,JSONPath=".spec.volumePermissions"
+// +kubebuilder:printcolumn:name="Volume Permissions",type="boolean",priority=1,JSONPath=".spec.volumePermissions"
 // +kubebuilder:printcolumn:name="Image",type="string",priority=1,JSONPath=".spec.image"
 type Valkey struct {
 	metav1.TypeMeta   `json:",inline"`

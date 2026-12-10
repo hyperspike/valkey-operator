@@ -1,0 +1,47 @@
+name: E2E
+
+# The pull-request tier (Ginkgo label "pr") creates, scales and rolls
+# clusters, restarts the operator mid-rollout, and checks the status and
+# watches; the nightly run is the whole suite.
+on:
+  pull_request:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Create the kind cluster
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: kind
+          config: hack/kind-e2e.yaml
+      - name: Run the e2e suite
+        env:
+          E2E_CLUSTER_TYPE: kind
+          KIND_CLUSTER: kind
+          E2E_GOARCH: amd64
+          E2E_LABEL_FILTER: ${{ github.event_name == 'pull_request' && 'pr' || '' }}
+        run: make test-e2e E2E_LABEL_FILTER="$E2E_LABEL_FILTER"
+      - name: Dump the cluster state
+        if: failure()
+        run: |
+          kubectl get valkey,sts,pods,svc,pdb -A -o wide || true
+          kubectl get valkey -A -o yaml || true
+          kubectl -n valkey-operator-system logs deploy/valkey-operator-controller-manager --tail=-1 || true
+          kubectl get events -A --sort-by=.lastTimestamp | tail -200 || true

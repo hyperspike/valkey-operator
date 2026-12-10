@@ -107,9 +107,11 @@ test: manifests generate fmt vet envtest ## Run tests.
 # picks how images reach the cluster (KIND_CLUSTER / MINIKUBE_PROFILE name it),
 # E2E_GOARCH sets the image architecture, E2E_SKIP_BUILD reuses existing images
 # (E2E_OPERATOR_IMAGE / E2E_SIDECAR_IMAGE / E2E_VALKEY_IMAGE), E2E_KEEP skips cleanup.
+# E2E_LABEL_FILTER runs a subset: "pr" is the tier CI runs on every pull request.
+E2E_LABEL_FILTER ?=
 .PHONY: test-e2e
 test-e2e: ## Run the e2e scaling suite against the current kube context.
-	go test ./test/e2e/ -v -ginkgo.v -timeout 60m
+	go test ./test/e2e/ -v -ginkgo.v -timeout 80m $(if $(E2E_LABEL_FILTER),-ginkgo.label-filter='$(E2E_LABEL_FILTER)')
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter

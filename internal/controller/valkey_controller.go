@@ -37,6 +37,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"text/template"
 	"time"
 
@@ -55,13 +56,16 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	k8svalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -87,6 +91,8 @@ const (
 
 // Names and paths shared between the resources built by the reconciler.
 const (
+	// labelName is the app.kubernetes.io/name label every child carries.
+	labelName          = "app.kubernetes.io/name"
 	valkeyPortName     = "tcp-valkey"
 	valkeyBusPortName  = "tcp-valkey-bus"
 	metricsPortName    = "valkey-metrics"
@@ -129,6 +135,10 @@ type ValkeyReconciler struct {
 	Recorder     events.EventRecorder
 	Scheme       *runtime.Scheme
 	GlobalConfig *globalcfg.Config
+	// APIReader reads straight from the API server, where the cache could
+	// still hold an object the reconcile has already moved past. Unset (in
+	// tests), the Client is used.
+	APIReader client.Reader
 
 	// zones caches each Kubernetes node's zone label (see hostZones).
 	zones zoneCache
@@ -158,7 +168,7 @@ type zoneEntry struct {
 //go:embed scripts/*
 var scripts embed.FS
 
-// +kubebuilder:rbac:groups=hyperspike.io,resources=valkeys,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=hyperspike.io,resources=valkeys,verbs=get;list;watch
 // +kubebuilder:rbac:groups=hyperspike.io,resources=valkeys/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=hyperspike.io,resources=valkeys/finalizers,verbs=update
 // +kubebuilder:rbac:groups=cert-manager.io,resources=clusterissuers;issuers,verbs=get;list;watch
@@ -180,18 +190,28 @@ var scripts embed.FS
 // Reconcile drives the Valkey cluster described by the CR towards its desired
 // state: it upserts the supporting Kubernetes resources, then bootstraps and
 // balances the Valkey cluster itself.
-func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) { // nolint:gocyclo
-	var err error
-	_ = log.FromContext(ctx)
-
+//
+// The status is written once, when the reconcile ends (see status.go).
+func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	valkey := &hyperv1.Valkey{}
-	if err = r.Get(ctx, req.NamespacedName, valkey); err != nil {
+	if err := r.Get(ctx, req.NamespacedName, valkey); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	err = r.validateValkeySpec(valkey)
-	if err != nil {
-		return ctrl.Result{}, err
+	ctx, tracker := withStatusTracker(ctx, valkey)
+	ctx = withCredentialCache(ctx)
+	if err := r.validateValkeySpec(valkey); err != nil {
+		// Retrying cannot fix a spec: wait for the next edit.
+		tracker.invalid = err.Error()
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "InvalidSpec", "Reconcile", "%s", err.Error())
+		return r.finishStatus(ctx, valkey, ctrl.Result{}, reconcile.TerminalError(err))
 	}
+	res, err := r.reconcileValkey(ctx, valkey)
+	return r.finishStatus(ctx, valkey, res, err)
+}
+
+// reconcileValkey is the body of Reconcile, for a Valkey with a valid spec.
+func (r *ValkeyReconciler) reconcileValkey(ctx context.Context, valkey *hyperv1.Valkey) (ctrl.Result, error) { // nolint:gocyclo
+	var err error
 	// A hibernating Valkey keeps its objects and volumes but runs no pods,
 	// so nothing below (which reads from or starts the nodes) may run.
 	hibernating, err := r.reconcileHibernation(ctx, valkey)
@@ -206,11 +226,27 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return r.requeueIfNotReady(ctx, valkey, err)
 	}
 
+	// The password, before anything dials the pods or the proxy config,
+	// which embeds it, is written: a new CR whose Secret came after the
+	// proxy never got past it. A rotation the pods can't all take yet waits
+	// (see passwordrotation.go) while the rest of the reconcile goes on.
+	rotating := false
+	if !valkey.Spec.AnonymousAuth {
+		password, err := r.upsertSecret(ctx, valkey, true)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if rotating, err = r.reconcileAuth(ctx, valkey, password); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
 	// status.persistence must hold the mode the nodes' files are in before
 	// valkey.conf is rendered from it or the pods are rolled.
 	if err = r.initPersistenceStatus(ctx, valkey); err != nil {
 		if errors.Is(err, errClusterNotReady) {
 			log.FromContext(ctx).Info("waiting to read the nodes' persistence settings, requeueing", "reason", err.Error())
+			markProgressing(ctx, "ReadingPersistence", err.Error())
 			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 		}
 		return ctrl.Result{}, err
@@ -251,15 +287,6 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 	if valkey.Spec.TLS {
 		if err = r.upsertCertificate(ctx, valkey); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-
-	// Before external access: the proxy config embeds the password, so a
-	// new CR whose Secret came after it never got past the proxy.
-	if !valkey.Spec.AnonymousAuth {
-		_, err = r.upsertSecret(ctx, valkey, true)
-		if err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -314,11 +341,8 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			}
 			res, err := r.reconcileSurge(ctx, valkey)
 			// Primaries move to the surge pods and back during the rollout.
-			if r.refreshNodeStatus(ctx, valkey, true) {
-				if uerr := r.Client.Status().Update(ctx, valkey); uerr != nil {
-					log.FromContext(ctx).Error(uerr, "failed to update status.nodes")
-				}
-			}
+			r.refreshNodeStatus(ctx, valkey, true)
+			markProgressing(ctx, "RollingOut", "replacing the pods through temporary surge pods")
 			return res, err
 		}
 	}
@@ -358,14 +382,9 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err = r.checkState(ctx, valkey); err != nil {
 		return r.requeueIfNotReady(ctx, valkey, err)
 	}
-	// status.nodes is only a report: failing to write it must not hold up
-	// the rollout and persistence steps below.
-	if r.refreshNodeStatus(ctx, valkey, false) {
-		if uerr := r.Client.Status().Update(ctx, valkey); uerr != nil {
-			log.FromContext(ctx).Error(uerr, "failed to update status.nodes")
-		}
-	}
+	r.refreshNodeStatus(ctx, valkey, false)
 	if !valkey.Status.Ready {
+		markProgressing(ctx, "WaitingForHealthy", "waiting for the cluster to become healthy")
 		return ctrl.Result{RequeueAfter: time.Second * 5}, nil
 	}
 	// A held rollout moves one pod further while the cluster is healthy;
@@ -375,8 +394,16 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 	if !standalone && externalAccess && externalType == LoadBalancer {
+		// The cluster already serves on its pod addresses, so waiting for
+		// the LoadBalancer IPs, or for a pod to announce them on, requeues
+		// as Progressing: Available, but not Ready.
 		if err := r.setClusterAnnounceIp(ctx, valkey); err != nil {
-			return ctrl.Result{RequeueAfter: time.Second * 5}, nil
+			if errors.Is(err, errClusterNotReady) {
+				log.FromContext(ctx).Info("LoadBalancer IPs not announced yet, requeueing", "reason", err.Error())
+				markProgressing(ctx, "AnnouncingLoadBalancerIPs", err.Error())
+				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+			}
+			return ctrl.Result{}, err
 		}
 	}
 	// A persistence switch runs on a healthy cluster and does not clear
@@ -384,11 +411,16 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err = r.reconcilePersistence(ctx, valkey); err != nil {
 		if errors.Is(err, errClusterNotReady) {
 			log.FromContext(ctx).Info("persistence switch in progress, requeueing", "reason", err.Error())
+			markProgressing(ctx, "SwitchingPersistence", err.Error())
 			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 		}
 		return ctrl.Result{}, err
 	}
 	if rolling {
+		markProgressing(ctx, "RollingOut", "replacing the pods one at a time")
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	}
+	if rotating {
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 
@@ -404,18 +436,13 @@ func (r *ValkeyReconciler) requeueIfNotReady(ctx context.Context, valkey *hyperv
 	if !errors.Is(err, errClusterNotReady) {
 		return ctrl.Result{}, err
 	}
-	logger := log.FromContext(ctx)
-	logger.Info("cluster not ready, requeueing", "reason", err.Error())
+	log.FromContext(ctx).Info("cluster not ready, requeueing", "reason", err.Error())
 	// A cluster that isn't ready is when status.nodes is most useful, so it
 	// is refreshed here as well as on the healthy path, but throttled: this
 	// path requeues every 5s and the probe dials every pod.
-	nodesChanged := r.refreshNodeStatus(ctx, valkey, true)
-	if valkey.Status.Ready || nodesChanged {
-		valkey.Status.Ready = false
-		if uerr := r.Client.Status().Update(ctx, valkey); uerr != nil {
-			logger.Error(uerr, "Valkey status update failed.")
-		}
-	}
+	r.refreshNodeStatus(ctx, valkey, true)
+	valkey.Status.Ready = false
+	markProgressing(ctx, "ClusterChanging", strings.TrimPrefix(err.Error(), errClusterNotReady.Error()+": "))
 	return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 }
 
@@ -430,9 +457,7 @@ func (r *ValkeyReconciler) isShrinking(ctx context.Context, valkey *hyperv1.Valk
 }
 
 // shardCount is the number of primaries the Valkey runs. A standalone server
-// always has exactly one, whatever spec.nodes says: nodes defaults to 3, and
-// pinning it on the in-memory spec doesn't hold, because every
-// Status().Update decodes the stored spec back into the object.
+// always has exactly one, whatever spec.nodes says (which defaults to 3).
 func shardCount(valkey *hyperv1.Valkey) int32 {
 	if valkey.Spec.Standalone {
 		return 1
@@ -454,6 +479,16 @@ func podCount(valkey *hyperv1.Valkey) int32 {
 }
 
 func (r *ValkeyReconciler) validateValkeySpec(valkey *hyperv1.Valkey) error {
+	// The Valkey's Service and pods carry its name, so it must be a DNS-1123
+	// label: no dots, at most 63 characters. Checked first, before anything
+	// is created: the names of the children rely on it, as
+	// authConfSecretName does. A leading digit is allowed: a Service can
+	// have one where RelaxedServiceNameValidation is on, and elsewhere the
+	// Service create reports it, as an error that clears if the gate is
+	// turned on.
+	if errs := k8svalidation.IsDNS1123Label(valkey.Name); len(errs) > 0 {
+		return fmt.Errorf("the name %q cannot name a Service: %s", valkey.Name, strings.Join(errs, "; "))
+	}
 	if valkey.Spec.Shards < 1 {
 		valkey.Spec.Shards = r.GlobalConfig.Nodes
 		if valkey.Spec.Shards < 1 {
@@ -483,7 +518,7 @@ func (r *ValkeyReconciler) validateValkeySpec(valkey *hyperv1.Valkey) error {
 // are immutable, so a label added to the CR would otherwise block every update.
 func selectorLabels(valkey *hyperv1.Valkey) map[string]string {
 	return map[string]string{
-		"app.kubernetes.io/name":      Valkey,
+		labelName:                     Valkey,
 		"app.kubernetes.io/instance":  valkey.Name,
 		"app.kubernetes.io/component": Valkey,
 	}
@@ -513,9 +548,8 @@ func resolveEndpointType(valkey *hyperv1.Valkey) string {
 // DNS name, which kubelet expands from POD_NAME; without it valkey reports
 // "?" as the endpoint and clients can't reach the node.
 //
-// The auth and anonymous command lines are kept exactly as they were before
-// the announce flag was added, so clusters on ip endpoints don't restart on
-// upgrade.
+// With a password, valkey-server includes it from auth.conf (see authconf.go)
+// rather than taking it on its command line.
 func valkeyCommand(valkey *hyperv1.Valkey) []string {
 	return valkeyCommandFor(valkey, nil)
 }
@@ -535,8 +569,7 @@ func valkeyCommandFor(valkey *hyperv1.Valkey, global *globalContext) []string {
 		cmd = []string{
 			"valkey-server",
 			valkeyConfPath,
-			"--requirepass", "$(VALKEY_PASSWORD)",
-			"--primaryauth", "$(VALKEY_PASSWORD)",
+			"--include", authConfPath,
 		}
 	}
 	if global.loadBalancer() {
@@ -547,7 +580,7 @@ func valkeyCommandFor(valkey *hyperv1.Valkey, global *globalContext) []string {
 	}
 	if !valkey.Spec.Standalone && resolveEndpointType(valkey) == "hostname" {
 		cmd = append(cmd, "--cluster-announce-hostname",
-			fmt.Sprintf("$(POD_NAME).%s-headless.%s.svc.%s", valkey.Name, valkey.Namespace, valkey.Spec.ClusterDomain))
+			fmt.Sprintf("$(POD_NAME).%s-headless.%s.svc.%s", valkey.Name, valkey.Namespace, clusterDomain(valkey)))
 	}
 	return cmd
 }
@@ -556,12 +589,12 @@ func valkeyCommandFor(valkey *hyperv1.Valkey, global *globalContext) []string {
 // shell that reads the pod's LoadBalancer IP from the ConfigMap the operator
 // writes (absent until its Service has an address) and announces it from the
 // start, so that a restarted node never gossips its pod IP, which the other
-// members can't reach. The password is expanded by the shell, quoted, never
-// spliced into the script.
+// members can't reach. The password comes from auth.conf, as for every other
+// Valkey.
 func globalLBCommand(valkey *hyperv1.Valkey, global *globalContext) []string {
 	auth := `--protected-mode no`
 	if !valkey.Spec.AnonymousAuth {
-		auth = `--requirepass "$VALKEY_PASSWORD" --primaryauth "$VALKEY_PASSWORD"`
+		auth = `--include ` + authConfPath
 	}
 	script := `ip=""; f="` + globalLBMountPath + `/$POD_NAME"; if [ -r "$f" ]; then read -r ip < "$f" || true; fi; ` +
 		`set -- ` + valkeyConfPath + ` ` + auth + ` --cluster-announce-hostname "$POD_NAME.` + global.localDomain(valkey) + `"; ` +
@@ -582,7 +615,7 @@ func labels(valkey *hyperv1.Valkey) map[string]string {
 		}
 		l[k] = v
 	}
-	l["app.kubernetes.io/name"] = Valkey
+	l[labelName] = Valkey
 	l["app.kubernetes.io/instance"] = valkey.Name
 	l["app.kubernetes.io/component"] = Valkey
 	return l
@@ -667,8 +700,6 @@ func (r *ValkeyReconciler) getCACertificate(ctx context.Context, valkey *hyperv1
 }
 
 func (r *ValkeyReconciler) checkState(ctx context.Context, valkey *hyperv1.Valkey) error {
-	logger := log.FromContext(ctx)
-
 	// Every node must agree: right after a scale-down a removed node can
 	// linger in some nodes' views while others have already forgotten it.
 	expected := int(podCount(valkey))
@@ -740,13 +771,7 @@ func (r *ValkeyReconciler) checkState(ctx context.Context, valkey *hyperv1.Valke
 		}
 		r.globalCondition(ctx, global, cond)
 	}
-	if valkey.Status.Ready != healthy {
-		valkey.Status.Ready = healthy
-		if err := r.Client.Status().Update(ctx, valkey); err != nil {
-			logger.Error(err, "Valkey status update failed.")
-			return err
-		}
-	}
+	valkey.Status.Ready = healthy
 	if !healthy {
 		return notReadyf("%s", reason)
 	}
@@ -817,15 +842,11 @@ func (r *ValkeyReconciler) upsertService(ctx context.Context, valkey *hyperv1.Va
 	if err := controllerutil.SetControllerReference(valkey, svc, r.Scheme); err != nil {
 		return err
 	}
-	if err := r.Create(ctx, svc); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			if err := r.Update(ctx, svc); err != nil {
-				return err
-			}
-		} else {
-			return err
-		}
-	} else {
+	created, err := r.applyOwned(ctx, svc)
+	if err != nil {
+		return err
+	}
+	if created {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("Service %s/%s is created", valkey.Namespace, valkey.Name))
 	}
@@ -909,17 +930,12 @@ func (r *ValkeyReconciler) upsertConfigMap(ctx context.Context, valkey *hyperv1.
 	if err := controllerutil.SetControllerReference(valkey, cm, r.Scheme); err != nil {
 		return err
 	}
-	if err := r.Create(ctx, cm); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			if err := r.Update(ctx, cm); err != nil {
-				logger.Error(err, "failed to update ConfigMap")
-				return err
-			}
-		} else {
-			logger.Error(err, "failed to create ConfigMap")
-			return err
-		}
-	} else {
+	created, err := r.applyOwned(ctx, cm)
+	if err != nil {
+		logger.Error(err, "failed to apply ConfigMap")
+		return err
+	}
+	if created {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("ConfigMap %s/%s is created", valkey.Namespace, valkey.Name))
 	}
@@ -942,27 +958,24 @@ func (r *ValkeyReconciler) GetPassword(ctx context.Context, valkey *hyperv1.Valk
 }
 
 func (r *ValkeyReconciler) buildCluster(ctx context.Context, valkey *hyperv1.Valkey) (*valkeyCluster, func(), error) {
-
 	nodes, closeNodes, err := r.getClusterNodes(ctx, valkey, selectorLabels(valkey))
-	shards := make([]*valkeyShard, shardCount(valkey))
-	for i := 0; i < int(shardCount(valkey)); i++ {
+	if err != nil {
+		return nil, closeNodes, err
+	}
+	n := int(shardCount(valkey))
+	shards := make([]*valkeyShard, n)
+	for i := 0; i < n; i++ {
 		shards[i] = &valkeyShard{
 			id:      i,
-			slotMin: i * 16384 / int(shardCount(valkey)),
-			slotMax: (i+1)*16384/int(shardCount(valkey)) - 1,
+			slotMin: i * clusterSlots / n,
+			slotMax: (i+1)*clusterSlots/n - 1,
 			nodes:   make([]*valkeyNode, 0),
 		}
 	}
 	for _, node := range nodes {
 		shards[node.shard].nodes = append(shards[node.shard].nodes, node)
-
 	}
-
-	cluster := &valkeyCluster{
-		shards: shards,
-	}
-
-	return cluster, closeNodes, err
+	return &valkeyCluster{shards: shards}, closeNodes, nil
 }
 
 func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valkey) error { // nolint:gocyclo
@@ -980,10 +993,6 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	if err != nil {
 		logger.Error(err, "failed to build cluster")
 		return err
-	}
-	if cluster == nil {
-		logger.Info("cluster is nil")
-		return nil
 	}
 
 	// get all connected nodes
@@ -1148,6 +1157,10 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 		}
 		promote = nil
 	}
+	// TAKEOVER needs no agreement, so it must never reach a shard whose
+	// primary may still be alive. By now every desired pod has answered, and
+	// the old primary's ID is one no pod has: its process is gone. See
+	// docs/design/takeover-and-forget.md before changing any of this.
 	if len(promote) > 0 {
 		names := make([]string, 0, len(promote))
 		for _, node := range promote {
@@ -1484,7 +1497,7 @@ func (r *ValkeyReconciler) hostZones(ctx context.Context, nodes map[string]*valk
 func (r *ValkeyReconciler) getClient(ctx context.Context, valkey *hyperv1.Valkey, address string) (valkeyClient.Client, error) {
 	logger := log.FromContext(ctx)
 
-	opt, err := r.clientOption(ctx, valkey)
+	opt, err := r.cachedClientOption(ctx, valkey)
 	if err != nil {
 		return nil, err
 	}
@@ -1498,15 +1511,31 @@ func (r *ValkeyReconciler) getClient(ctx context.Context, valkey *hyperv1.Valkey
 	return vc, nil
 }
 
+// valkeyDialTimeout bounds connecting to a node.
+const valkeyDialTimeout = 5 * time.Second
+
+// valkeyCommandTimeout bounds how long a connection waits on a write, or on a
+// node that answers neither a command nor the keep-alive PING, before the
+// command fails. It is valkey-go's default today, pinned so an upgrade can't
+// change it, and matches migrateTimeoutMs, the longest a MIGRATE batch may
+// stall the source node.
+const valkeyCommandTimeout = 10 * time.Second
+
 // clientOption returns the credentials and TLS settings for connecting to
 // valkey; the caller fills in the addresses.
 func (r *ValkeyReconciler) clientOption(ctx context.Context, valkey *hyperv1.Valkey) (valkeyClient.ClientOption, error) {
 	logger := log.FromContext(ctx)
 
-	opt := valkeyClient.ClientOption{}
+	opt := valkeyClient.ClientOption{
+		// Spelled out rather than left to the library's defaults: a node
+		// that stops answering must fail the command, not hang the reconcile
+		// (whose context has no deadline) and every Valkey queued behind it.
+		Dialer:           net.Dialer{Timeout: valkeyDialTimeout},
+		ConnWriteTimeout: valkeyCommandTimeout,
+	}
 	if !valkey.Spec.AnonymousAuth {
 		var err error
-		opt.Password, err = r.GetPassword(ctx, valkey)
+		opt.Password, err = r.clusterPassword(ctx, valkey)
 		if err != nil {
 			logger.Error(err, "failed to get password")
 			return opt, err
@@ -1537,95 +1566,144 @@ func (r *ValkeyReconciler) clientOption(ctx context.Context, valkey *hyperv1.Val
 	return opt, nil
 }
 
+// setClusterAnnounceIp makes every node announce its LoadBalancer IP. A node
+// that already does is left alone, so a settled cluster costs one CONFIG GET
+// per node and raises no events. Services still waiting for an address are a
+// transient state (errClusterNotReady); anything else is a real error.
 func (r *ValkeyReconciler) setClusterAnnounceIp(ctx context.Context, valkey *hyperv1.Valkey) error {
 	logger := log.FromContext(ctx)
 
-	logger.Info("setting cluster announce ip")
-
-	ips, err := r.fetchExternalIPs(ctx, valkey)
+	ips, pending, err := r.fetchExternalIPs(ctx, valkey)
 	if err != nil {
 		return err
 	}
-	if len(ips) == 0 {
-		return apierrors.NewBadRequest("external ip is empty")
+	if pending != "" {
+		return notReadyf("Service %s has no LoadBalancer address yet", pending)
 	}
-	clients := map[string]valkeyClient.Client{}
-	for podName, ip := range ips {
-		host := fmt.Sprintf("%s.%s-headless.%s.svc", podName, valkey.Name, valkey.Namespace)
-		address := fmt.Sprintf("%s:%d", host, ValkeyPort)
-		logger.Info("working on node", "ip", ip, "pod", podName, "address", address)
-		clients[podName], err = r.getClient(ctx, valkey, address)
-		if err != nil {
-			logger.Error(err, "failed to create valkey client")
+	pods := make([]string, 0, len(ips))
+	for pod := range ips {
+		pods = append(pods, pod)
+	}
+	sort.Strings(pods)
+	for _, podName := range pods {
+		if err := r.announceIP(ctx, valkey, podName, ips[podName]); err != nil {
+			logger.Error(err, "failed to set cluster announce ip", "pod", podName)
 			return err
 		}
-		defer clients[podName].Close()
-		logger.Info("setting cluster announce ip", "ip", ip, "pod", podName)
-		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Setting", "Configure", "%s",
-			fmt.Sprintf("Setting cluster announce ip %s on pod %s for %s/%s", ip, podName, valkey.Namespace, valkey.Name))
-
-		out, err := clients[podName].Do(ctx, clients[podName].B().ConfigSet().ParameterValue().ParameterValue("cluster-announce-ip", ip).Build()).ToString()
-		if err != nil {
-			logger.Error(err, "failed to set cluster announce ip "+out)
-			return err
-		}
-		cfgs, err := clients[podName].Do(ctx, clients[podName].B().ConfigGet().Parameter("cluster-announce-ip").Build()).ToMap()
-		if err != nil {
-			logger.Error(err, "failed to get cluster announce ip")
-		}
-		for k, v := range cfgs {
-			str, _ := v.ToString()
-			if str != ip {
-				logger.Error(err, "failed to set cluster announce ip ", k, str)
-			}
-		}
-		time.Sleep(time.Second * 1)
 	}
-	/* this might be useful in the future
-	for podName, _ := range ips {
-		for shard, shardIp := range ips {
-			if shard == podName {
-				continue
-			}
-			time.Sleep(time.Second * 1)
-			logger.Info("node meeting peer", "peer", shardIp, "pod", podName)
-			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Setting", "Configure", "%s",
-				fmt.Sprintf("Node meeting peer %s on pod %s for %s/%s", shardIp, podName, valkey.Namespace, valkey.Name))
-			if err := clients[podName].Do(ctx, clients[podName].B().ClusterMeet().Ip(shardIp).Port(6379).Build()).Error(); err != nil {
-				logger.Error(err, "failed to cluster meet", "shard", shard, "ip", shardIp, "pod", podName)
-			}
-		}
-	}
-	*/
 	return nil
 }
 
-func (r *ValkeyReconciler) fetchExternalIPs(ctx context.Context, valkey *hyperv1.Valkey) (map[string]string, error) {
-	logger := log.FromContext(ctx)
+// announceIP sets cluster-announce-ip on one pod, unless it already holds ip.
+//
+// A pod that can't be reached is a transient state (errClusterNotReady): a
+// held rollout has often just restarted it, and its DNS name comes back once
+// it is ready. Only an error the server itself answers with is a real one.
+func (r *ValkeyReconciler) announceIP(ctx context.Context, valkey *hyperv1.Valkey, podName, ip string) error {
+	address := net.JoinHostPort(fmt.Sprintf("%s.%s-headless.%s.svc", podName, valkey.Name, valkey.Namespace),
+		strconv.Itoa(ValkeyPort))
+	vc, err := r.getClient(ctx, valkey, address)
+	if err != nil {
+		return unreachable(podName, err)
+	}
+	defer vc.Close()
 
-	ips := map[string]string{}
+	current, err := vc.Do(ctx, vc.B().ConfigGet().Parameter("cluster-announce-ip").Build()).AsStrMap()
+	if err != nil {
+		return unreachable(podName, fmt.Errorf("reading cluster-announce-ip on %s: %w", podName, err))
+	}
+	if current["cluster-announce-ip"] == ip {
+		return nil
+	}
+	if err := vc.Do(ctx, vc.B().ConfigSet().ParameterValue().ParameterValue("cluster-announce-ip", ip).Build()).Error(); err != nil {
+		return unreachable(podName, fmt.Errorf("setting cluster-announce-ip on %s: %w", podName, err))
+	}
+	r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Setting", "Configure", "%s",
+		fmt.Sprintf("Set cluster announce ip %s on pod %s for %s/%s", ip, podName, valkey.Namespace, valkey.Name))
+	return nil
+}
+
+// unreachable marks err as transient (errClusterNotReady) when it is a
+// network failure a restarting pod causes: no DNS entry yet, a refused or
+// timed out connection, a connection closed under the client. Anything else
+// (an error the server answered, a missing password Secret or CA, a
+// certificate that doesn't verify, a cancelled reconcile) a retry won't fix,
+// so it is returned as it is and reaches the Degraded condition.
+func unreachable(podName string, err error) error {
+	if transientNetErr(err) {
+		return notReadyf("pod %s is not reachable yet: %v", podName, err)
+	}
+	return err
+}
+
+// transientNetErr reports whether err is a network failure that goes away
+// once the pod it was dialling is back.
+func transientNetErr(err error) bool {
+	var certErr *tls.CertificateVerificationError
+	var authorityErr x509.UnknownAuthorityError
+	var hostErr x509.HostnameError
+	var invalidErr x509.CertificateInvalidError
+	if errors.As(err, &certErr) || errors.As(err, &authorityErr) ||
+		errors.As(err, &hostErr) || errors.As(err, &invalidErr) ||
+		errors.Is(err, context.Canceled) {
+		return false
+	}
+	// A TLS alert the server sent (a certificate it rejects, no protocol in
+	// common) and a reply that isn't TLS at all come back the same way on
+	// every dial.
+	var opErr *net.OpError
+	var recordErr tls.RecordHeaderError
+	if (errors.As(err, &opErr) && opErr.Op == "remote error") || errors.As(err, &recordErr) {
+		return false
+	}
+	// A deadline counts as transient: a pod that stops answering (one being
+	// stopped, say) times out the command, and the next dial can succeed.
+	var netErr net.Error
+	return errors.As(err, &netErr) || errors.Is(err, valkeyClient.ErrClosing) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNREFUSED)
+}
+
+// fetchExternalIPs maps each pod to the LoadBalancer IP its Service was
+// given, or names a Service with no address yet (pending).
+func (r *ValkeyReconciler) fetchExternalIPs(ctx context.Context, valkey *hyperv1.Valkey) (map[string]string, string, error) {
+	sel := selectorLabels(valkey)
+	sel["app.kubernetes.io/component"] = "valkey-external"
 	svcs := &corev1.ServiceList{}
-	if err := r.List(ctx, svcs, client.InNamespace(valkey.Namespace)); err != nil {
-		logger.Error(err, "failed to list services")
-		return nil, err
+	if err := r.List(ctx, svcs, client.InNamespace(valkey.Namespace), client.MatchingLabels(sel)); err != nil {
+		return nil, "", fmt.Errorf("listing the LoadBalancer Services: %w", err)
 	}
-	for _, svc := range svcs.Items {
-		if svc.Labels["app.kubernetes.io/component"] == "valkey-external" && svc.Labels["app.kubernetes.io/instance"] == valkey.Name {
-			podName := strings.ReplaceAll(svc.Name, "-external", "")
-			if len(svc.Status.LoadBalancer.Ingress) == 0 {
-				logger.Info("external ip is empty")
-				return nil, nil
-			}
-			ip := svc.Status.LoadBalancer.Ingress[0].IP
-			if ip == "" {
-				logger.Info("external ip is empty")
-				return nil, nil
-			}
-			logger.Info("external ip", "pod", podName, "ip", ip)
-			ips[podName] = ip
+	ips, pending := externalIPs(valkey, svcs.Items)
+	return ips, pending, nil
+}
+
+// externalIPs maps each pod to the IP of its <valkey>-external-<i> Service.
+//
+// A load balancer that reports only a hostname (AWS's ELB and NLB do) has no
+// IP to announce: its pod keeps announcing its own address, and there is
+// nothing to wait for. Only a Service with no ingress at all is pending.
+func externalIPs(valkey *hyperv1.Valkey, svcs []corev1.Service) (map[string]string, string) {
+	prefix := valkey.Name + "-external-"
+	ips := map[string]string{}
+	for _, svc := range svcs {
+		// The pod index is the Service's suffix, not whatever is left once
+		// "-external" is cut out: the Valkey's own name may contain it.
+		index, ok := strings.CutPrefix(svc.Name, prefix)
+		if !ok || index == "" {
+			continue
 		}
+		if _, err := strconv.Atoi(index); err != nil {
+			continue
+		}
+		ingress := svc.Status.LoadBalancer.Ingress
+		if len(ingress) == 0 || (ingress[0].IP == "" && ingress[0].Hostname == "") {
+			return nil, svc.Name
+		}
+		if ingress[0].IP == "" {
+			continue
+		}
+		ips[valkey.Name+"-"+index] = ingress[0].IP
 	}
-	return ips, nil
+	return ips, ""
 }
 
 func (r *ValkeyReconciler) upsertExternalAccessLBSvc(ctx context.Context, valkey *hyperv1.Valkey) error {
@@ -1670,17 +1748,12 @@ func (r *ValkeyReconciler) upsertExternalAccessLBSvc(ctx context.Context, valkey
 		if err := controllerutil.SetControllerReference(valkey, svc, r.Scheme); err != nil {
 			return err
 		}
-		if err := r.Create(ctx, svc); err != nil {
-			if apierrors.IsAlreadyExists(err) {
-				if err := r.Update(ctx, svc); err != nil {
-					logger.Error(err, "failed to update external access svc")
-					return err
-				}
-			} else {
-				logger.Error(err, "failed to create external access svc")
-				return err
-			}
-		} else {
+		created, err := r.applyOwned(ctx, svc)
+		if err != nil {
+			logger.Error(err, "failed to apply external access svc")
+			return err
+		}
+		if created {
 			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 				fmt.Sprintf("Service %s/%s is created", valkey.Namespace, valkey.Name+"-external"))
 		}
@@ -1720,17 +1793,12 @@ func (r *ValkeyReconciler) upsertExternalAccessProxySvc(ctx context.Context, val
 	if err := controllerutil.SetControllerReference(valkey, svc, r.Scheme); err != nil {
 		return err
 	}
-	if err := r.Create(ctx, svc); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			if err := r.Update(ctx, svc); err != nil {
-				logger.Error(err, "failed to update external proxy svc")
-				return err
-			}
-		} else {
-			logger.Error(err, "failed to create external proxy svc")
-			return err
-		}
-	} else {
+	created, err := r.applyOwned(ctx, svc)
+	if err != nil {
+		logger.Error(err, "failed to apply external proxy svc")
+		return err
+	}
+	if created {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("Service %s/%s is created", valkey.Namespace, valkey.Name+"-proxy"))
 	}
@@ -1759,7 +1827,7 @@ func (r *ValkeyReconciler) upsertProxyCertificate(ctx context.Context, valkey *h
 				valkey.Name + "-proxy",
 				valkey.Name + "-proxy." + valkey.Namespace,
 				valkey.Name + "-proxy." + valkey.Namespace + ".svc",
-				valkey.Name + "-proxy." + valkey.Namespace + ".svc." + valkey.Spec.ClusterDomain,
+				valkey.Name + "-proxy." + valkey.Namespace + ".svc." + clusterDomain(valkey),
 			},
 		},
 	}
@@ -1916,14 +1984,21 @@ func (r *ValkeyReconciler) upsertExternalAccessProxySecret(ctx context.Context, 
 	upstreamPassword := ""
 	downstreamPassword := ""
 	if !valkey.Spec.AnonymousAuth {
+		// Clients use the Valkey's password; the proxy reaches the pods
+		// with the one they run with, which differs during a rotation.
 		password, err := r.GetPassword(ctx, valkey)
+		if err != nil {
+			logger.Error(err, "failed to get password")
+			return err
+		}
+		upstream, err := r.clusterPassword(ctx, valkey)
 		if err != nil {
 			logger.Error(err, "failed to get password")
 			return err
 		}
 		downstreamPassword = `          downstream_auth_passwords:
           - inline_string: "` + password + `"`
-		upstreamPassword = `            inline_string: "` + password + `"`
+		upstreamPassword = `            inline_string: "` + upstream + `"`
 	}
 	// envoy.clusters.redis discovers the topology with CLUSTER SLOTS, which a
 	// standalone server rejects; it is reached as a plain DNS upstream instead.
@@ -2012,18 +2087,14 @@ admin:
 	if err := controllerutil.SetControllerReference(valkey, secret, r.Scheme); err != nil {
 		return err
 	}
-	if err := r.Create(ctx, secret); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			if err := r.Update(ctx, secret); err != nil {
-				logger.Error(err, "failed to update external proxy secret")
-				return err
-			}
-		} else {
-			logger.Error(err, "failed to create external proxy configmap")
-		}
-	} else {
+	created, err := r.applyOwned(ctx, secret)
+	if err != nil {
+		logger.Error(err, "failed to apply external proxy secret")
+		return err
+	}
+	if created {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
-			fmt.Sprintf("ConfigMap %s/%s is created", valkey.Namespace, valkey.Name+"-proxy"))
+			fmt.Sprintf("Secret %s/%s is created", valkey.Namespace, valkey.Name+"-proxy"))
 	}
 	return nil
 }
@@ -2179,27 +2250,22 @@ func (r *ValkeyReconciler) upsertExternalAccessProxyDeployment(ctx context.Conte
 	if err := controllerutil.SetControllerReference(valkey, proxyDeployment, r.Scheme); err != nil {
 		return err
 	}
-	if err := r.Create(ctx, proxyDeployment); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			existing := &appsv1.Deployment{}
-			if err := r.Get(ctx, types.NamespacedName{Namespace: proxyDeployment.Namespace, Name: proxyDeployment.Name}, existing); err != nil {
-				logger.Error(err, "failed to fetch external proxy deployment")
-				return err
-			}
-			// The selector is immutable; keep the live one and make sure the
-			// pod template still matches it.
-			proxyDeployment.ResourceVersion = existing.ResourceVersion
-			proxyDeployment.Spec.Selector = existing.Spec.Selector
-			proxyDeployment.Spec.Template.Labels = mergeLabels(proxyDeployment.Spec.Template.Labels, existing.Spec.Selector.MatchLabels)
-			if err := r.Update(ctx, proxyDeployment); err != nil {
-				logger.Error(err, "failed to update external proxy deployment")
-				return err
-			}
-		} else {
-			logger.Error(err, "failed to create external proxy deployment")
-			return err
-		}
-	} else {
+	existing := &appsv1.Deployment{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(proxyDeployment), existing); err == nil {
+		// The selector is immutable; keep the live one and make sure the
+		// pod template still matches it.
+		proxyDeployment.Spec.Selector = existing.Spec.Selector
+		proxyDeployment.Spec.Template.Labels = mergeLabels(proxyDeployment.Spec.Template.Labels, existing.Spec.Selector.MatchLabels)
+	} else if !apierrors.IsNotFound(err) {
+		logger.Error(err, "failed to fetch external proxy deployment")
+		return err
+	}
+	created, err := r.applyOwned(ctx, proxyDeployment)
+	if err != nil {
+		logger.Error(err, "failed to apply external proxy deployment")
+		return err
+	}
+	if created {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("Deployment %s/%s is created", valkey.Namespace, valkey.Name+"-proxy"))
 	}
@@ -2226,11 +2292,13 @@ func (r *ValkeyReconciler) upsertServiceHeadless(ctx context.Context, valkey *hy
 					Name:       valkeyPortName,
 					Port:       ValkeyPort,
 					TargetPort: intstr.FromString(valkeyPortName),
+					Protocol:   corev1.ProtocolTCP,
 				},
 				{
 					Name:       valkeyBusPortName,
 					Port:       16379,
 					TargetPort: intstr.FromString(valkeyBusPortName),
+					Protocol:   corev1.ProtocolTCP,
 				},
 			},
 			Selector: selectorLabels(valkey),
@@ -2239,17 +2307,12 @@ func (r *ValkeyReconciler) upsertServiceHeadless(ctx context.Context, valkey *hy
 	if err := controllerutil.SetControllerReference(valkey, svc, r.Scheme); err != nil {
 		return err
 	}
-	if err := r.Create(ctx, svc); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			if err := r.Update(ctx, svc); err != nil {
-				logger.Error(err, "failed to update service")
-				return err
-			}
-		} else {
-			logger.Error(err, "failed to create service")
-			return err
-		}
-	} else {
+	created, err := r.applyOwned(ctx, svc)
+	if err != nil {
+		logger.Error(err, "failed to apply headless service")
+		return err
+	}
+	if created {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("Service %s/%s is created", valkey.Namespace, valkey.Name+"-headless"))
 	}
@@ -2288,17 +2351,12 @@ func (r *ValkeyReconciler) upsertMetricsService(ctx context.Context, valkey *hyp
 	if err := controllerutil.SetControllerReference(valkey, svc, r.Scheme); err != nil {
 		return err
 	}
-	if err := r.Create(ctx, svc); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			if err := r.Update(ctx, svc); err != nil {
-				logger.Error(err, "failed to update metrics service")
-				return err
-			}
-		} else {
-			logger.Error(err, "failed to create metrics service")
-			return err
-		}
-	} else {
+	created, err := r.applyOwned(ctx, svc)
+	if err != nil {
+		logger.Error(err, "failed to apply metrics service")
+		return err
+	}
+	if created {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("Service %s/%s is created", valkey.Namespace, valkey.Name+"-metrics"))
 	}
@@ -2363,12 +2421,7 @@ func (r *ValkeyReconciler) upsertCertificate(ctx context.Context, valkey *hyperv
 
 	logger.Info("upserting certificate")
 
-	clusterDomain, err := r.detectClusterDomain(ctx, valkey)
-	if err != nil {
-		logger.Error(err, "failed to detect cluster domain")
-		return err
-	}
-	logger.Info("using cluster domain " + clusterDomain)
+	domain := clusterDomain(valkey)
 	r.warnIssuerKind(ctx, valkey, "spec.issuerRef", serverIssuerRef(valkey))
 	cert := &certv1.Certificate{
 		ObjectMeta: metav1.ObjectMeta{
@@ -2384,15 +2437,15 @@ func (r *ValkeyReconciler) upsertCertificate(ctx context.Context, valkey *hyperv
 				"localhost",
 				valkey.Name,
 				valkey.Name + "." + valkey.Namespace + ".svc",
-				valkey.Name + "." + valkey.Namespace + ".svc." + clusterDomain,
+				valkey.Name + "." + valkey.Namespace + ".svc." + domain,
 				valkey.Name + "-headless",
 				valkey.Name + "-headless." + valkey.Namespace + ".svc",
-				valkey.Name + "-headless." + valkey.Namespace + ".svc." + clusterDomain,
+				valkey.Name + "-headless." + valkey.Namespace + ".svc." + domain,
 				"*." + valkey.Name + "-headless." + valkey.Namespace + ".svc",
-				"*." + valkey.Name + "-headless." + valkey.Namespace + ".svc." + clusterDomain,
+				"*." + valkey.Name + "-headless." + valkey.Namespace + ".svc." + domain,
 				// The temporary pods of a surge rollout.
 				"*." + surgeName(valkey) + "-headless." + valkey.Namespace + ".svc",
-				"*." + surgeName(valkey) + "-headless." + valkey.Namespace + ".svc." + clusterDomain,
+				"*." + surgeName(valkey) + "-headless." + valkey.Namespace + ".svc." + domain,
 			},
 			IPAddresses: []string{
 				"127.0.0.1",
@@ -2734,107 +2787,20 @@ func (r *ValkeyReconciler) getPodIPs(ctx context.Context, valkey *hyperv1.Valkey
 	return ret, nil
 }
 
-func (r *ValkeyReconciler) getCertManagerIp(ctx context.Context) (string, error) {
-	logger := log.FromContext(ctx)
-	pods := &corev1.PodList{}
-	l := map[string]string{
-		"app.kubernetes.io/component": "controller",
-	}
-	if err := r.List(ctx, pods, client.InNamespace("cert-manager"), client.MatchingLabels(l)); err != nil {
-		logger.Error(err, "failed to list coredns pods")
-		return "", err
-	}
-	for _, pod := range pods.Items {
-		return pod.Status.PodIP, nil
-	}
-	return "", nil
-}
-
-func (r *ValkeyReconciler) detectClusterDomain(ctx context.Context, valkey *hyperv1.Valkey) (string, error) {
-	logger := log.FromContext(ctx)
-
-	logger.Info("detecting cluster domain")
+// clusterDomain is the DNS domain of the Kubernetes cluster: spec.clusterDomain
+// (which the CRD defaults to cluster.local), else the operator's
+// CLUSTER_DOMAIN, else cluster.local. It is never written back to the spec:
+// the spec belongs to whoever applies it, and a controller that rewrites it
+// fights GitOps tools over the field.
+func clusterDomain(valkey *hyperv1.Valkey) string {
 	if valkey.Spec.ClusterDomain != "" {
-		return valkey.Spec.ClusterDomain, nil
+		return valkey.Spec.ClusterDomain
 	}
-
-	clusterDomain := os.Getenv("CLUSTER_DOMAIN")
-	if clusterDomain == "" {
-		clusterDomain = "cluster.local"
+	if d := os.Getenv("CLUSTER_DOMAIN"); d != "" {
+		return d
 	}
-	ip, err := r.getCertManagerIp(ctx)
-	if err != nil {
-		return "", err
-	}
-
-	if ip != "" {
-		addrs, err := net.LookupAddr(ip)
-		if err != nil {
-			logger.Error(err, "failed to lookup addr", "ip", ip)
-		} else {
-			logger.Info("detected addrs", "addrs", addrs)
-			clusterDomain = addrs[0]
-			clusterDomain = clusterDomain[strings.Index(clusterDomain, ".svc.")+5:]
-			clusterDomain = strings.TrimSuffix(clusterDomain, ".")
-			logger.Info("detected cluster domain", "clusterDomain", clusterDomain)
-		}
-	}
-	valkey.Spec.ClusterDomain = clusterDomain
-	if err := r.Update(ctx, valkey); err != nil {
-		logger.Error(err, "failed to update valkey")
-		return "", err
-	}
-	return clusterDomain, nil
+	return "cluster.local"
 }
-
-/*
-func (r *ValkeyReconciler) getPodIp(ctx context.Context, name, namespace string) (string, error) {
-	logger := log.FromContext(ctx)
-
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-		},
-	}
-	if err := r.waitForPod(ctx, name, namespace); err != nil {
-		return "", err
-	}
-
-	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, pod); err != nil {
-		logger.Error(err, "failed fetching pod", "name", name, "namespace", namespace)
-		return "", err
-	}
-	return pod.Status.PodIP, nil
-}
-
-func (r *ValkeyReconciler) waitForPod(ctx context.Context, name, namespace string) error {
-	logger := log.FromContext(ctx)
-
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-		},
-	}
-	var tries int
-	for {
-		if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, pod); err != nil {
-			logger.Error(err, "failed fetching pod", "name", name, "namespace", namespace)
-			continue
-		}
-		if pod.Status.Phase == corev1.PodRunning {
-			break
-		}
-		time.Sleep(time.Second * 3)
-		tries++
-		if tries > 15 {
-			return fmt.Errorf("pod %s/%s is not running", namespace, name)
-		}
-	}
-	return nil
-}
-*/
 
 // preserveNodesEnv copies VALKEY_NODES from existing into desired when both
 // describe a multi-node cluster.
@@ -3010,28 +2976,9 @@ func (r *ValkeyReconciler) exporter(valkey *hyperv1.Valkey) corev1.Container {
 		},
 	}
 	if !valkey.Spec.AnonymousAuth {
-		container.Env = append(container.Env, corev1.EnvVar{
-			Name: "VALKEY_PASSWORD",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					Key: getServicePasswordKey(valkey),
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: getServicePasswordName(valkey),
-					},
-				},
-			},
-		})
-		container.Env = append(container.Env, corev1.EnvVar{
-			Name: "REDIS_PASSWORD",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					Key: getServicePasswordKey(valkey),
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: getServicePasswordName(valkey),
-					},
-				},
-			},
-		})
+		container.Env = append(container.Env,
+			authPasswordEnv(valkey, "VALKEY_PASSWORD"),
+			authPasswordEnv(valkey, "REDIS_PASSWORD"))
 	}
 	if valkey.Spec.TLS {
 		container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{
@@ -3579,28 +3526,23 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		})
 	}
 	if !valkey.Spec.AnonymousAuth {
-		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{
-			Name: "REDISCLI_AUTH",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					Key: getServicePasswordKey(valkey),
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: getServicePasswordName(valkey),
-					},
-				},
-			},
-		})
-		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{
-			Name: "VALKEY_PASSWORD",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					Key: getServicePasswordKey(valkey),
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: getServicePasswordName(valkey),
-					},
-				},
-			},
-		})
+		// A rotation's revision restarts the pods on the new auth.conf.
+		st, err := r.readAuthConf(ctx, valkey)
+		if err != nil {
+			return err
+		}
+		if st.revision != "" {
+			if sts.Spec.Template.Annotations == nil {
+				sts.Spec.Template.Annotations = map[string]string{}
+			}
+			sts.Spec.Template.Annotations[passwordRevisionAnnotation] = st.revision
+		}
+		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, authConfVolume(valkey))
+		sts.Spec.Template.Spec.Containers[0].VolumeMounts = append(sts.Spec.Template.Spec.Containers[0].VolumeMounts,
+			corev1.VolumeMount{Name: authConfVolumeName, MountPath: authConfMountPath, ReadOnly: true})
+		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env,
+			authPasswordEnv(valkey, "REDISCLI_AUTH"),
+			authPasswordEnv(valkey, "VALKEY_PASSWORD"))
 	}
 	if valkey.Spec.ExternalAccess != nil && valkey.Spec.ExternalAccess.Enabled {
 		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{
@@ -3645,11 +3587,17 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		sts.Spec.Template.Labels = mergeLabels(sts.Spec.Template.Labels, existingSts.Spec.Selector.MatchLabels)
 	}
 
+	// A live template from an operator before auth.conf is compared
+	// against the desired one in that older form (see legacyAuthTemplate).
+	want := &sts.Spec.Template
+	if usesAuthConf(want) && !usesAuthConf(&existingSts.Spec.Template) {
+		want = legacyAuthTemplate(valkey, want)
+	}
 	updateReasons := make([]string, 0)
-	if !cmp.Equal(existingSts.Spec.Template.Spec.Containers[0].Env, sts.Spec.Template.Spec.Containers[0].Env) {
+	if !cmp.Equal(existingSts.Spec.Template.Spec.Containers[0].Env, want.Spec.Containers[0].Env) {
 		updateReasons = append(updateReasons, "env")
 	}
-	if !cmp.Equal(existingSts.Spec.Template.Spec.Containers[0].Command, sts.Spec.Template.Spec.Containers[0].Command) {
+	if !slices.Equal(existingSts.Spec.Template.Spec.Containers[0].Command, want.Spec.Containers[0].Command) {
 		updateReasons = append(updateReasons, "command")
 	}
 	if !equality.Semantic.DeepEqual(existingSts.Spec.Template.Spec.Containers[0].Resources, sts.Spec.Template.Spec.Containers[0].Resources) {
@@ -3670,6 +3618,9 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	if existingSts.Spec.Template.Annotations[userConfigHashAnnotation] != sts.Spec.Template.Annotations[userConfigHashAnnotation] {
 		updateReasons = append(updateReasons, "config")
 	}
+	if existingSts.Spec.Template.Annotations[passwordRevisionAnnotation] != sts.Spec.Template.Annotations[passwordRevisionAnnotation] {
+		updateReasons = append(updateReasons, "password")
+	}
 
 	desiredReplicas := podCount(valkey)
 	switch {
@@ -3683,7 +3634,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	}
 	// sts already carries the exporter when it is wanted (it was added
 	// above); note when it is added, removed or changed.
-	if reason := exporterChange(existingSts.Spec.Template.Spec.Containers, sts.Spec.Template.Spec.Containers); reason != "" {
+	if reason := exporterChange(existingSts.Spec.Template.Spec.Containers, want.Spec.Containers); reason != "" {
 		updateReasons = append(updateReasons, reason)
 	}
 	if !equality.Semantic.DeepEqual(dataEmptyDir(existingSts), dataEmptyDir(sts)) {
@@ -3699,9 +3650,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		updateReasons = append(updateReasons, "pvcRetentionPolicy")
 	}
 	if !policyDiffers {
-		if err := r.setRetentionPolicyCondition(ctx, valkey, true); err != nil {
-			return err
-		}
+		r.setRetentionPolicyCondition(valkey, true)
 	}
 	if existingSts.Spec.Template.Spec.Containers[0].Image != image {
 		sts.Spec.Template.Spec.Containers[0].Image = image
@@ -3713,6 +3662,14 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	if err := r.checkStorageSpec(ctx, valkey, existingSts); err != nil {
 		return err
 	}
+	if !templateChanged(updateReasons) {
+		// Nothing the operator compares in the pod template changed, so
+		// send the live one back. Otherwise a replica or retention policy
+		// update also carried any difference the comparisons above don't
+		// look at (an operator upgrade's, say) into the pods, all at once:
+		// holdRollout only paces template changes it is told about.
+		sts.Spec.Template = *existingSts.Spec.Template.DeepCopy()
+	}
 	holdRollout(valkey, existingSts, sts, updateReasons)
 	if len(updateReasons) > 0 {
 		if err := r.Update(ctx, sts); err != nil {
@@ -3722,10 +3679,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		// Update fills sts with what the server stored.
 		if policyDiffers {
 			stored := normalizeRetentionPolicy(sts.Spec.PersistentVolumeClaimRetentionPolicy)
-			if err := r.setRetentionPolicyCondition(ctx, valkey,
-				equality.Semantic.DeepEqual(stored, desiredPolicy)); err != nil {
-				return err
-			}
+			r.setRetentionPolicyCondition(valkey, equality.Semantic.DeepEqual(stored, desiredPolicy))
 		}
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Update", "%s",
 			fmt.Sprintf("StatefulSet %s/%s is updated (%s)",
@@ -3851,7 +3805,8 @@ func (r *ValkeyReconciler) checkStorageSpec(ctx context.Context, valkey *hyperv1
 	// ones (copied onto the desired StatefulSet) and carry on, so the rest of
 	// the spec and cluster initialization still go through; report the
 	// difference in a status condition instead of failing the reconcile.
-	return r.setStorageCondition(ctx, valkey, currentPVCSpec, definedPVCSpec)
+	r.setStorageCondition(ctx, valkey, currentPVCSpec, definedPVCSpec)
+	return nil
 }
 
 // volumeClaimTemplates returns the StatefulSet's claim templates: the data
@@ -3968,10 +3923,10 @@ func retentionPolicyDropped(valkey *hyperv1.Valkey) bool {
 // setRetentionPolicyCondition records whether the retention policy took
 // effect. A True condition is only written to clear an earlier False one, so
 // Valkeys that never hit the problem don't gain a condition.
-func (r *ValkeyReconciler) setRetentionPolicyCondition(ctx context.Context, valkey *hyperv1.Valkey, applied bool) error {
+func (r *ValkeyReconciler) setRetentionPolicyCondition(valkey *hyperv1.Valkey, applied bool) {
 	existing := meta.FindStatusCondition(valkey.Status.Conditions, ConditionPVCRetentionPolicyApplied)
 	if applied && existing == nil {
-		return nil
+		return
 	}
 	cond := metav1.Condition{
 		Type:               ConditionPVCRetentionPolicyApplied,
@@ -3987,16 +3942,11 @@ func (r *ValkeyReconciler) setRetentionPolicyCondition(ctx context.Context, valk
 			"(is the StatefulSetAutoDeletePVC feature gate off?); volume claims are retained"
 	}
 	if !meta.SetStatusCondition(&valkey.Status.Conditions, cond) {
-		return nil
+		return
 	}
 	if !applied {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "PVCRetentionPolicyIgnored", "Reconcile", "%s", cond.Message)
 	}
-	if err := r.Client.Status().Update(ctx, valkey); err != nil {
-		log.FromContext(ctx).Error(err, "Valkey status update failed.")
-		return err
-	}
-	return nil
 }
 
 // ConditionStorageSynced reports whether spec.storage matches the
@@ -4006,7 +3956,7 @@ const ConditionStorageSynced = "StorageSynced"
 // setStorageCondition records whether spec.storage matches the StatefulSet's
 // (immutable) volume claim template. The event and log line are emitted only
 // when the condition changes, not on every reconcile.
-func (r *ValkeyReconciler) setStorageCondition(ctx context.Context, valkey *hyperv1.Valkey, current, defined corev1.PersistentVolumeClaimSpec) error {
+func (r *ValkeyReconciler) setStorageCondition(ctx context.Context, valkey *hyperv1.Valkey, current, defined corev1.PersistentVolumeClaimSpec) {
 	logger := log.FromContext(ctx)
 
 	cond := metav1.Condition{
@@ -4023,7 +3973,7 @@ func (r *ValkeyReconciler) setStorageCondition(ctx context.Context, valkey *hype
 		cond.Message = "spec.storage differs from the StatefulSet's volume claim template, which cannot be changed; the existing storage is kept"
 	}
 	if !meta.SetStatusCondition(&valkey.Status.Conditions, cond) {
-		return nil
+		return
 	}
 	if !inSync {
 		logger.Info("storage spec differs from the statefulset's volume claim template, which cannot be changed; keeping the existing storage",
@@ -4032,18 +3982,17 @@ func (r *ValkeyReconciler) setStorageCondition(ctx context.Context, valkey *hype
 			fmt.Sprintf("spec.storage differs from StatefulSet %s/%s; volume claim templates are immutable, so the existing storage is kept (see operator logs for the diff)",
 				valkey.Namespace, valkey.Name))
 	}
-	if err := r.Client.Status().Update(ctx, valkey); err != nil {
-		logger.Error(err, "Valkey status update failed.")
-		return err
-	}
-	return nil
 }
 
-// UncachedObjects are the types the reconciler reads but never watches. The
-// manager's client reads them straight from the API server: a cached read
-// would start a cluster-wide informer for each type on first use, and while
-// that informer can't sync (missing list/watch RBAC, say) every read blocks
-// for good instead of returning an error. See #404.
+// UncachedObjects are the types the manager's client reads straight from the
+// API server. A cached read would start a cluster-wide informer for each type
+// on first use, and while that informer can't sync (missing list/watch RBAC,
+// say) every read blocks for good instead of returning an error. See #404.
+//
+// Some of them are still watched (see ownedKinds): on metadata only, through
+// informers that only list the operator's own objects (see CacheByObject).
+// Reads never go through those informers, so a user's Secret, which carries
+// none of the operator's labels, is still found.
 func UncachedObjects() []client.Object {
 	return []client.Object{
 		&corev1.Pod{},
@@ -4066,13 +4015,58 @@ func UncachedObjects() []client.Object {
 	}
 }
 
+// managedByLabel selects the objects the operator creates for a Valkey: every
+// one of them carries labels(valkey), which sets it.
+var managedByLabel = k8slabels.SelectorFromSet(k8slabels.Set{labelName: Valkey})
+
+// ownedKinds are the kinds of the Valkey's children that are watched on
+// metadata only, so that a change to one (an edit, a deletion) is repaired
+// at once instead of at the next periodic reconcile.
+func ownedKinds() []client.Object {
+	return []client.Object{
+		&corev1.Service{},
+		&corev1.ConfigMap{},
+		&corev1.Secret{},
+		&policyv1.PodDisruptionBudget{},
+		&appsv1.Deployment{},
+	}
+}
+
+// CacheByObject scopes the informers of ownedKinds to the operator's own
+// objects, so the operator does not hold the metadata of every Service,
+// ConfigMap and Secret in the cluster.
+func CacheByObject() map[client.Object]cache.ByObject {
+	by := map[client.Object]cache.ByObject{}
+	for _, obj := range ownedKinds() {
+		by[obj] = cache.ByObject{Label: managedByLabel}
+	}
+	return by
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *ValkeyReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	// Owning the StatefulSet means pods becoming ready (or going away) trigger
-	// a reconcile; without it a half-finished scale-up had nothing to retry it.
+	// Only spec (generation), label and annotation changes of the Valkey
+	// itself trigger a reconcile. Its status, which the reconcile writes,
+	// does not: reacting to that would reconcile again after every write.
+	// Annotations carry requests such as hibernation; labels are copied to
+	// the children.
 	b := ctrl.NewControllerManagedBy(mgr).
-		For(&hyperv1.Valkey{}).
+		For(&hyperv1.Valkey{}, builder.WithPredicates(predicate.Or(
+			predicate.GenerationChangedPredicate{},
+			predicate.AnnotationChangedPredicate{},
+			predicate.LabelChangedPredicate{},
+		))).
+		// Owning the StatefulSet means pods becoming ready (or going away)
+		// trigger a reconcile; without it a half-finished scale-up had
+		// nothing to retry it.
 		Owns(&appsv1.StatefulSet{})
+	for _, obj := range ownedKinds() {
+		b = b.Owns(obj, builder.OnlyMetadata)
+	}
+	b, err := watchServicePasswords(b, mgr)
+	if err != nil {
+		return err
+	}
 	return ownNetworkPolicies(b, mgr.GetRESTMapper()).
 		// A member Valkey shares its name with its ValkeyGlobal.
 		// Only spec changes (and creation and deletion) matter: the operator

@@ -19,7 +19,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 )
@@ -520,7 +519,6 @@ func (r *ValkeyReconciler) initPersistenceStatus(ctx context.Context, valkey *hy
 		if err != nil {
 			setPersistenceCondition(valkey, metav1.ConditionFalse, "WaitingForNodes",
 				"reading the nodes' current persistence settings: "+err.Error())
-			r.updatePersistenceStatus(ctx, valkey)
 			return err
 		}
 		defer closeClients(clients)
@@ -535,7 +533,6 @@ func (r *ValkeyReconciler) initPersistenceStatus(ctx context.Context, valkey *hy
 				msg := fmt.Sprintf("nodes run different persistence settings (%s and %s on %s); make them agree with CONFIG SET or remove spec.persistence",
 					modeName(current), modeName(spec), name)
 				setPersistenceCondition(valkey, metav1.ConditionFalse, "Conflict", msg)
-				r.updatePersistenceStatus(ctx, valkey)
 				return notReadyf("persistence: %s", msg)
 			}
 			current = spec
@@ -545,7 +542,8 @@ func (r *ValkeyReconciler) initPersistenceStatus(ctx context.Context, valkey *hy
 	if equality.Semantic.DeepEqual(valkey.Status.Persistence, desired) {
 		setPersistenceCondition(valkey, metav1.ConditionTrue, "Applied", "persistence is "+modeName(desired))
 	}
-	return r.Client.Status().Update(ctx, valkey)
+	// A checkpoint: valkey.conf is rendered from status.persistence next.
+	return r.patchStatus(ctx, valkey)
 }
 
 // dataVolumes returns the claims the StatefulSet creates for the data
@@ -666,7 +664,6 @@ func (r *ValkeyReconciler) reconcilePersistence(ctx context.Context, valkey *hyp
 
 	clients, err := r.persistenceClients(ctx, valkey, int(podCount(valkey)))
 	if err != nil {
-		r.updatePersistenceStatus(ctx, valkey)
 		return err
 	}
 	defer closeClients(clients)
@@ -677,17 +674,14 @@ func (r *ValkeyReconciler) reconcilePersistence(ctx context.Context, valkey *hyp
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "PersistenceFailed", "Configure", "%v", err)
 		setPersistenceCondition(valkey, metav1.ConditionFalse, "Failed",
 			"switching persistence to "+modeName(desiredSpec)+": "+err.Error())
-		r.updatePersistenceStatus(ctx, valkey)
 		return err
 	}
 	if err != nil {
-		r.updatePersistenceStatus(ctx, valkey)
 		return notReadyf("persistence: %v", err)
 	}
 	if waiting != "" {
 		setPersistenceCondition(valkey, metav1.ConditionFalse, "Applying",
 			"switching persistence to "+modeName(desiredSpec)+": waiting for "+waiting)
-		r.updatePersistenceStatus(ctx, valkey)
 		return notReadyf("persistence: waiting for %s", waiting)
 	}
 
@@ -699,7 +693,9 @@ func (r *ValkeyReconciler) reconcilePersistence(ctx context.Context, valkey *hyp
 		sw.ConfigUpdatedAt = &now
 		setPersistenceCondition(valkey, metav1.ConditionFalse, "Applying",
 			"switching persistence to "+modeName(desiredSpec)+": waiting for pods to see the new valkey.conf")
-		if err := r.Client.Status().Update(ctx, valkey); err != nil {
+		// A checkpoint: the switch must be on record before valkey.conf
+		// changes, or a crash here forgets that the nodes need phase two.
+		if err := r.patchStatus(ctx, valkey); err != nil {
 			return err
 		}
 		if err := r.upsertConfigMap(ctx, valkey); err != nil {
@@ -732,15 +728,11 @@ func (r *ValkeyReconciler) reconcilePersistence(ctx context.Context, valkey *hyp
 		slices.Sort(failed)
 		msg := "turning off old persistence settings: " + strings.Join(failed, "; ")
 		setPersistenceCondition(valkey, metav1.ConditionFalse, "Applying", msg)
-		r.updatePersistenceStatus(ctx, valkey)
 		return notReadyf("persistence: %s", msg)
 	}
 
 	valkey.Status.PersistenceSwitch = nil
 	setPersistenceCondition(valkey, metav1.ConditionTrue, "Applied", "persistence is "+modeName(desiredSpec))
-	if err := r.Client.Status().Update(ctx, valkey); err != nil {
-		return err
-	}
 	if !desired.appendOnly && desired.save == "" {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "PersistenceDisabled", "Configure",
 			"Persistence is off: a restarted node loads the snapshot taken at the switch, or comes back empty")
@@ -749,12 +741,6 @@ func (r *ValkeyReconciler) reconcilePersistence(ctx context.Context, valkey *hyp
 			"Persistence is %s", modeName(desiredSpec))
 	}
 	return nil
-}
-
-func (r *ValkeyReconciler) updatePersistenceStatus(ctx context.Context, valkey *hyperv1.Valkey) {
-	if err := r.Client.Status().Update(ctx, valkey); err != nil {
-		log.FromContext(ctx).Error(err, "failed to update persistence status")
-	}
 }
 
 func modeName(p *hyperv1.PersistenceSpec) string {

@@ -382,8 +382,11 @@ func TestValkeyCommandAnnounceHostname(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: "cache", Namespace: "apps"},
 				Spec:       tt.spec,
 			})
-			if got := slices.Contains(cmd, "--requirepass"); got != tt.auth {
-				t.Errorf("--requirepass present = %v, want %v: %v", got, tt.auth, cmd)
+			if got := slices.Contains(cmd, authConfPath); got != tt.auth {
+				t.Errorf("auth.conf included = %v, want %v: %v", got, tt.auth, cmd)
+			}
+			if strings.Contains(strings.Join(cmd, " "), "PASSWORD") {
+				t.Errorf("password on the command line: %v", cmd)
 			}
 			i := slices.Index(cmd, "--cluster-announce-hostname")
 			if !tt.announce {
@@ -402,11 +405,11 @@ func TestValkeyCommandAnnounceHostname(t *testing.T) {
 	}
 }
 
-// The ip command lines must stay byte-for-byte what they were before the
-// announce flag existed, or every cluster restarts on upgrade.
-func TestValkeyCommandUnchangedForIP(t *testing.T) {
+// The password never appears on the command line, which every process on the
+// node can read: valkey-server includes it from auth.conf.
+func TestValkeyCommandIP(t *testing.T) {
 	auth := valkeyCommand(&hyperspikeiov1.Valkey{Spec: hyperspikeiov1.ValkeySpec{}})
-	if want := []string{"valkey-server", valkeyConfPath, "--requirepass", "$(VALKEY_PASSWORD)", "--primaryauth", "$(VALKEY_PASSWORD)"}; !slices.Equal(auth, want) {
+	if want := []string{"valkey-server", valkeyConfPath, "--include", authConfPath}; !slices.Equal(auth, want) {
 		t.Errorf("auth command = %v, want %v", auth, want)
 	}
 	anon := valkeyCommand(&hyperspikeiov1.Valkey{Spec: hyperspikeiov1.ValkeySpec{AnonymousAuth: true}})

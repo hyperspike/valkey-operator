@@ -18,37 +18,33 @@ package main
 
 import (
 	"crypto/tls"
+	"errors"
 	"flag"
+	"net/http"
 	"os"
-	"strconv"
-	"strings"
-	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
-	"k8s.io/client-go/kubernetes"
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
-	"k8s.io/client-go/rest"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	certv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	hyperspikeiov1 "hyperspike.io/valkey-operator/api/v1"
-	"hyperspike.io/valkey-operator/cfg"
 	"hyperspike.io/valkey-operator/internal/controller"
 	"hyperspike.io/valkey-operator/internal/crds"
-	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -72,15 +68,6 @@ func init() {
 	// +kubebuilder:scaffold:scheme
 }
 
-func getOperatorNamespace() (string, error) {
-	nsBytes, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
-	if err != nil {
-		return "", err
-	}
-	ns := strings.TrimSpace(string(nsBytes))
-	return ns, nil
-}
-
 func main() {
 	var metricsAddr string
 	var enableLeaderElection bool
@@ -88,21 +75,33 @@ func main() {
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var installCRDs bool
-	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metric endpoint binds to. "+
-		"Use the port :8080. If not set, it will be 0 in order to disable the metrics server")
+	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to: "+
+		":8443 for HTTPS, :8080 for HTTP (with --metrics-secure=false), or 0 to disable the metrics server.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
-			"Enabling this will ensure there is only one active controller manager.")
-	flag.BoolVar(&secureMetrics, "metrics-secure", false,
-		"If set the metrics endpoint is served securely")
+			"Enabling this will ensure there is only one active controller manager. "+
+			"The shipped manifests turn it on: two operators acting on one cluster "+
+			"would run failovers and slot migrations against each other.")
+	flag.BoolVar(&secureMetrics, "metrics-secure", true,
+		"Serve the metrics endpoint over HTTPS, and only to callers whose token may get /metrics "+
+			"(checked with TokenReview and SubjectAccessReview).")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	flag.BoolVar(&installCRDs, "install-crds", true,
 		"Install and upgrade the operator's CustomResourceDefinitions at startup. "+
 			"Turn it off when something else manages them, such as OLM.")
+	// Production logging (JSON, info level, stack traces on errors only);
+	// --zap-devel switches to the console format for local runs. Unlike the
+	// sidecar's, this logger samples: past 100 copies of a message in a
+	// second it keeps every 100th. controller-runtime adds the sampler after
+	// every option given here, and only leaves it out at --zap-log-level=2 or
+	// more verbose, so that is the way to see every line. The sampler counts
+	// a message's text, not its fields, and a reconcile's backoff keeps one
+	// Valkey from logging an error that often: a line is dropped only when
+	// more than 100 reconciles log the same message within one second.
 	opts := zap.Options{
-		Development: true,
+		Development: false,
 	}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -146,92 +145,56 @@ func main() {
 		}
 	}
 
+	metricsOpts := metricsserver.Options{
+		BindAddress:   metricsAddr,
+		SecureServing: secureMetrics,
+		TLSOpts:       tlsOpts,
+	}
+	if secureMetrics {
+		// Without a filter, HTTPS only hides the metrics from the wire, not
+		// from any pod that can reach the port.
+		metricsOpts.FilterProvider = filters.WithAuthenticationAndAuthorization
+	}
+
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
-		Scheme: scheme,
-		Metrics: metricsserver.Options{
-			BindAddress:   metricsAddr,
-			SecureServing: secureMetrics,
-			TLSOpts:       tlsOpts,
-		},
+		Scheme:        scheme,
+		Metrics:       metricsOpts,
 		WebhookServer: webhookServer,
 		Client: client.Options{
 			Cache: &client.CacheOptions{DisableFor: controller.UncachedObjects()},
 		},
+		// The children the Valkey controller watches are listed by label,
+		// not cluster-wide.
+		Cache:                  cache.Options{ByObject: controller.CacheByObject()},
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "4ca2c877.hyperspike.io",
-		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
-		// when the Manager ends. This requires the binary to immediately end when the
-		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly
-		// speeds up voluntary leader transitions as the new leader don't have to wait
-		// LeaseDuration time first.
-		//
-		// In the default scaffold provided, the program ends immediately after
-		// the manager stops, so would be fine to enable this option. However,
-		// if you are doing or is intended to do any operation such as perform cleanups
-		// after the manager stops then its usage might be unsafe.
-		// LeaderElectionReleaseOnCancel: true,
+		// Step down as soon as the manager stops, so a rolling update hands
+		// over without waiting out the lease. Safe because main returns right
+		// after mgr.Start: nothing runs once leadership is given up.
+		LeaderElectionReleaseOnCancel: true,
 	})
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
 		os.Exit(1)
 	}
 
-	// k8sClient :=
-	instanceName := os.Getenv("INSTANCE_NAME")
-	if instanceName == "" {
-		instanceName = os.Getenv("APP_NAME")
-		if instanceName == "" {
-			instanceName = "valkey-operator"
-		}
-	}
-	cmName := instanceName + "-config"
-	cfgMap := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: cmName,
-		},
-	}
-	k8sCfg, err := rest.InClusterConfig()
-	if err != nil {
-		setupLog.Error(err, "failed to get in-cluster config")
-	}
-	// creates the clientset
-	clientset, err := kubernetes.NewForConfig(k8sCfg)
-	if err != nil {
-		setupLog.Error(err, "failed to get in-cluster config")
-	}
-	ns, err := getOperatorNamespace()
-	if err != nil {
-		setupLog.Error(err, "failed to get namespace")
-	}
-	cfgMap, err = clientset.CoreV1().ConfigMaps(ns).Get(ctx, cmName, metav1.GetOptions{})
-	if err != nil {
-		setupLog.Error(err, "failed to get global config")
-	}
-	config := cfg.Defaults()
-	config.OperatorNamespace = ns
+	ns := operatorNamespace()
 	if ns == "" {
-		setupLog.Info("operator namespace unknown: network policies will not let the operator reach the Valkey pods")
+		setupLog.Info("operator namespace unknown (set OPERATOR_NAMESPACE outside the cluster): " +
+			"using the default settings, and network policies will not let the operator reach the Valkey pods")
 	}
-	for k, v := range cfgMap.Data {
-		if k == "exporterImage" && v != "" {
-			config.SidecarImage = v
-		}
-		if k == "valkeyImage" && v != "" {
-			config.ValkeyImage = v
-		}
-		if k == "nodes" && v != "" {
-			n, _ := strconv.ParseInt(v, 10, 32)
-			config.Nodes = int32(n)
-		}
-		if k == "nodeStatusRefresh" && v != "" {
-			d, err := time.ParseDuration(v)
-			if err != nil || d < 0 {
-				setupLog.Error(err, "invalid nodeStatusRefresh, using the default", "value", v)
-				continue
-			}
-			config.NodeStatusRefresh = d
-		}
+	// The manager's client reads through a cache that only starts with the
+	// manager, so the ConfigMap is read with a direct client.
+	directClient, err := client.New(restCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		setupLog.Error(err, "unable to create a client")
+		os.Exit(1)
+	}
+	config, err := loadConfig(ctx, directClient, ns, configMapName())
+	if err != nil {
+		setupLog.Error(err, "unable to load the operator configuration")
+		os.Exit(1)
 	}
 
 	if err = (&controller.ValkeyReconciler{
@@ -239,6 +202,7 @@ func main() {
 		Scheme:       mgr.GetScheme(),
 		GlobalConfig: config,
 		Recorder:     mgr.GetEventRecorder("valkey-controller"),
+		APIReader:    mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Valkey")
 		os.Exit(1)
@@ -258,7 +222,15 @@ func main() {
 		setupLog.Error(err, "unable to set up health check")
 		os.Exit(1)
 	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+	// Ready once the informers have synced: before that every reconcile
+	// would read an empty cache.
+	cacheSynced := func(req *http.Request) error {
+		if !mgr.GetCache().WaitForCacheSync(req.Context()) {
+			return errors.New("informer caches have not synced")
+		}
+		return nil
+	}
+	if err := mgr.AddReadyzCheck("readyz", cacheSynced); err != nil {
 		setupLog.Error(err, "unable to set up ready check")
 		os.Exit(1)
 	}

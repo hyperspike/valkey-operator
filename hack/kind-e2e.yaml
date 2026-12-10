@@ -1,0 +1,8 @@
+# The kind cluster CI runs the e2e suite on. Two workers, so a drained node's
+# pods have somewhere to go.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+- role: worker
+- role: worker

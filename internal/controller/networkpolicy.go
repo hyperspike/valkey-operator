@@ -141,7 +141,7 @@ func policyPodSelector(valkey *hyperv1.Valkey) metav1.LabelSelector {
 // proxy.
 func instanceLabels(valkey *hyperv1.Valkey) map[string]string {
 	return map[string]string{
-		"app.kubernetes.io/name":     Valkey,
+		labelName:                    Valkey,
 		"app.kubernetes.io/instance": valkey.Name,
 	}
 }
@@ -435,6 +435,11 @@ func ownNetworkPolicies(b *builder.Builder, mapper meta.RESTMapper) *builder.Bui
 	return b
 }
 
+// networkPolicyTypes is every type of policy the operator can create.
+var networkPolicyTypes = []hyperv1.NetworkPolicyType{
+	hyperv1.NetworkPolicyKubernetes, hyperv1.NetworkPolicyCalico, hyperv1.NetworkPolicyCilium,
+}
+
 // networkPolicyObject returns an empty object of the type's kind, named
 // after the Valkey.
 func networkPolicyObject(valkey *hyperv1.Valkey, t hyperv1.NetworkPolicyType) client.Object {
@@ -483,13 +488,17 @@ func setNetworkPolicySpec(valkey *hyperv1.Valkey, t hyperv1.NetworkPolicyType, r
 }
 
 // reconcileNetworkPolicy applies the policy the spec asks for and deletes
-// the one status.networkPolicy says was applied before, if it is of another
-// type or the policy is now off. A type whose CRD is missing is reported
-// and skipped, and the previous policy is kept.
+// the policies of every other type that this Valkey controls. status.networkPolicy only says when to
+// look: whenever it differs from the spec, or the wanted policy had to be
+// created. It is written by the reconcile's last status patch, so it can be
+// out of date, and a leftover policy would keep letting in traffic the new
+// one blocks. A type whose CRD is missing is reported and skipped, and the
+// previous policy is kept.
 func (r *ValkeyReconciler) reconcileNetworkPolicy(ctx context.Context, valkey *hyperv1.Valkey, global *globalContext) error {
 	logger := log.FromContext(ctx)
 	want := networkPolicyType(valkey)
 	applied := valkey.Status.NetworkPolicy
+	created := false
 
 	if want != "" {
 		operatorNamespace := ""
@@ -516,26 +525,37 @@ func (r *ValkeyReconciler) reconcileNetworkPolicy(ctx context.Context, valkey *h
 			return err
 		}
 		if res == controllerutil.OperationResultCreated {
+			created = true
 			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 				fmt.Sprintf("%s network policy %s/%s is created", want, valkey.Namespace, valkey.Name))
 		}
 	}
 
-	if applied != "" && applied != want {
-		err := r.Delete(ctx, networkPolicyObject(valkey, applied))
-		if err != nil && !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
-			logger.Error(err, "failed to delete network policy", "type", applied)
-			return err
-		}
-		if err == nil {
-			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Deleted", "Delete", "%s",
-				fmt.Sprintf("%s network policy %s/%s is deleted", applied, valkey.Namespace, valkey.Name))
+	if applied != want || created {
+		for _, other := range networkPolicyTypes {
+			if other == want {
+				continue
+			}
+			obj := networkPolicyObject(valkey, other)
+			err := r.Get(ctx, client.ObjectKeyFromObject(obj), obj)
+			if err == nil {
+				if !metav1.IsControlledBy(obj, valkey) {
+					continue // someone else's policy that happens to share the name
+				}
+				uid := obj.GetUID()
+				err = r.Delete(ctx, obj, client.Preconditions{UID: &uid})
+			}
+			if err != nil && !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
+				logger.Error(err, "failed to delete network policy", "type", other)
+				return err
+			}
+			if err == nil {
+				r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Deleted", "Delete", "%s",
+					fmt.Sprintf("%s network policy %s/%s is deleted", other, valkey.Namespace, valkey.Name))
+			}
 		}
 	}
 
-	if applied == want {
-		return nil
-	}
 	valkey.Status.NetworkPolicy = want
-	return r.Status().Update(ctx, valkey)
+	return nil
 }

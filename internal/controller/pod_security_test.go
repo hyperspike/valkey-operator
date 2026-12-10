@@ -94,7 +94,9 @@ var _ = Describe("Pod Security Standards", func() {
 		sts := &appsv1.StatefulSet{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "vk-announce-auth", Namespace: "default"}, sts)).To(Succeed())
 		cmd := sts.Spec.Template.Spec.Containers[0].Command
-		Expect(cmd).To(ContainElement("--requirepass"))
+		Expect(cmd).To(ContainElements("--include", authConfPath))
+		Expect(sts.Spec.Template.Spec.Containers[0].VolumeMounts).To(ContainElement(
+			corev1.VolumeMount{Name: authConfVolumeName, MountPath: authConfMountPath, ReadOnly: true}))
 		Expect(cmd).To(ContainElements("--cluster-announce-hostname",
 			"$(POD_NAME).vk-announce-auth-headless.default.svc.cluster.local"))
 	})
