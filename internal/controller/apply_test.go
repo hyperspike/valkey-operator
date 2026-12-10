@@ -116,4 +116,36 @@ var _ = Describe("Upserting watched children", func() {
 		Expect(svc.Annotations).To(HaveKeyWithValue("example.com/other", "x"))
 		Expect(svc.Annotations).To(HaveKeyWithValue("example.com/someone-else", "set"))
 	})
+
+	It("the Service", func() {
+		valkey := create("vk-apply-svc", nil)
+		upsert := func() error { return r().upsertService(ctx, valkey) }
+		Expect(upsert()).To(Succeed())
+		foreign(&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "vk-apply-svc", Namespace: "default"}}, upsert)
+	})
+
+	It("the headless Service", func() {
+		valkey := create("vk-apply-headless", nil)
+		upsert := func() error { return r().upsertServiceHeadless(ctx, valkey) }
+		Expect(upsert()).To(Succeed())
+		foreign(&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "vk-apply-headless-headless", Namespace: "default"}}, upsert)
+	})
+
+	It("the metrics Service", func() {
+		valkey := create("vk-apply-metrics", nil)
+		upsert := func() error { return r().upsertMetricsService(ctx, valkey) }
+		Expect(upsert()).To(Succeed())
+		foreign(&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "vk-apply-metrics-metrics", Namespace: "default"}}, upsert)
+	})
+
+	It("the proxy Secret", func() {
+		valkey := create("vk-apply-proxysecret", &hyperspikeiov1.ExternalAccess{Enabled: true, Type: "Proxy"})
+		valkey.Spec.AnonymousAuth = true // no password Secret to read
+		upsert := func() error { return r().upsertExternalAccessProxySecret(ctx, valkey) }
+		Expect(upsert()).To(Succeed())
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "vk-apply-proxysecret-proxy", Namespace: "default"}}
+		foreign(secret, upsert)
+		Expect(secret.Data).To(HaveKey("envoy.yaml"))
+	})
+
 })

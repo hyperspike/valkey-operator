@@ -55,7 +55,8 @@ func (r *ValkeyReconciler) applyOwned(ctx context.Context, obj client.Object) (b
 	if err != nil {
 		return false, err
 	}
-	// Existence, read from the metadata cache the children's watch fills.
+	// Existence, read live: the children are in UncachedObjects, so this
+	// is a GET to the API server, as every read of them is (#404).
 	existing := &metav1.PartialObjectMetadata{}
 	existing.SetGroupVersionKind(gvk)
 	created := false

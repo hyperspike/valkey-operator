@@ -828,15 +828,11 @@ func (r *ValkeyReconciler) upsertService(ctx context.Context, valkey *hyperv1.Va
 	if err := controllerutil.SetControllerReference(valkey, svc, r.Scheme); err != nil {
 		return err
 	}
-	if err := r.Create(ctx, svc); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			if err := r.Update(ctx, svc); err != nil {
-				return err
-			}
-		} else {
-			return err
-		}
-	} else {
+	created, err := r.applyOwned(ctx, svc)
+	if err != nil {
+		return err
+	}
+	if created {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("Service %s/%s is created", valkey.Namespace, valkey.Name))
 	}
@@ -2050,18 +2046,14 @@ admin:
 	if err := controllerutil.SetControllerReference(valkey, secret, r.Scheme); err != nil {
 		return err
 	}
-	if err := r.Create(ctx, secret); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			if err := r.Update(ctx, secret); err != nil {
-				logger.Error(err, "failed to update external proxy secret")
-				return err
-			}
-		} else {
-			logger.Error(err, "failed to create external proxy configmap")
-		}
-	} else {
+	created, err := r.applyOwned(ctx, secret)
+	if err != nil {
+		logger.Error(err, "failed to apply external proxy secret")
+		return err
+	}
+	if created {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
-			fmt.Sprintf("ConfigMap %s/%s is created", valkey.Namespace, valkey.Name+"-proxy"))
+			fmt.Sprintf("Secret %s/%s is created", valkey.Namespace, valkey.Name+"-proxy"))
 	}
 	return nil
 }
@@ -2259,11 +2251,13 @@ func (r *ValkeyReconciler) upsertServiceHeadless(ctx context.Context, valkey *hy
 					Name:       valkeyPortName,
 					Port:       ValkeyPort,
 					TargetPort: intstr.FromString(valkeyPortName),
+					Protocol:   corev1.ProtocolTCP,
 				},
 				{
 					Name:       valkeyBusPortName,
 					Port:       16379,
 					TargetPort: intstr.FromString(valkeyBusPortName),
+					Protocol:   corev1.ProtocolTCP,
 				},
 			},
 			Selector: selectorLabels(valkey),
@@ -2272,17 +2266,12 @@ func (r *ValkeyReconciler) upsertServiceHeadless(ctx context.Context, valkey *hy
 	if err := controllerutil.SetControllerReference(valkey, svc, r.Scheme); err != nil {
 		return err
 	}
-	if err := r.Create(ctx, svc); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			if err := r.Update(ctx, svc); err != nil {
-				logger.Error(err, "failed to update service")
-				return err
-			}
-		} else {
-			logger.Error(err, "failed to create service")
-			return err
-		}
-	} else {
+	created, err := r.applyOwned(ctx, svc)
+	if err != nil {
+		logger.Error(err, "failed to apply headless service")
+		return err
+	}
+	if created {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("Service %s/%s is created", valkey.Namespace, valkey.Name+"-headless"))
 	}
@@ -2321,17 +2310,12 @@ func (r *ValkeyReconciler) upsertMetricsService(ctx context.Context, valkey *hyp
 	if err := controllerutil.SetControllerReference(valkey, svc, r.Scheme); err != nil {
 		return err
 	}
-	if err := r.Create(ctx, svc); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			if err := r.Update(ctx, svc); err != nil {
-				logger.Error(err, "failed to update metrics service")
-				return err
-			}
-		} else {
-			logger.Error(err, "failed to create metrics service")
-			return err
-		}
-	} else {
+	created, err := r.applyOwned(ctx, svc)
+	if err != nil {
+		logger.Error(err, "failed to apply metrics service")
+		return err
+	}
+	if created {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("Service %s/%s is created", valkey.Namespace, valkey.Name+"-metrics"))
 	}
