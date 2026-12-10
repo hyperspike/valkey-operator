@@ -146,11 +146,11 @@ func instanceLabels(valkey *hyperv1.Valkey) map[string]string {
 	}
 }
 
-func tcpPorts(ports ...int) []networkingv1.NetworkPolicyPort {
+func tcpPorts(ports ...int32) []networkingv1.NetworkPolicyPort {
 	out := make([]networkingv1.NetworkPolicyPort, 0, len(ports))
 	for _, p := range ports {
 		proto := corev1.ProtocolTCP
-		port := intstr.FromInt32(int32(p))
+		port := intstr.FromInt32(p)
 		out = append(out, networkingv1.NetworkPolicyPort{Protocol: &proto, Port: &port})
 	}
 	return out
