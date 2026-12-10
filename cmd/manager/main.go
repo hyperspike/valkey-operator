@@ -20,15 +20,10 @@ import (
 	"crypto/tls"
 	"flag"
 	"os"
-	"strconv"
-	"strings"
-	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
-	"k8s.io/client-go/kubernetes"
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
-	"k8s.io/client-go/rest"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -43,12 +38,9 @@ import (
 	certv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	hyperspikeiov1 "hyperspike.io/valkey-operator/api/v1"
-	"hyperspike.io/valkey-operator/cfg"
 	"hyperspike.io/valkey-operator/internal/controller"
 	"hyperspike.io/valkey-operator/internal/crds"
-	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -70,15 +62,6 @@ func init() {
 	utilruntime.Must(certv1.AddToScheme(scheme))
 	utilruntime.Must(apiextensionsv1.AddToScheme(scheme))
 	// +kubebuilder:scaffold:scheme
-}
-
-func getOperatorNamespace() (string, error) {
-	nsBytes, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
-	if err != nil {
-		return "", err
-	}
-	ns := strings.TrimSpace(string(nsBytes))
-	return ns, nil
 }
 
 func main() {
@@ -177,61 +160,22 @@ func main() {
 		os.Exit(1)
 	}
 
-	// k8sClient :=
-	instanceName := os.Getenv("INSTANCE_NAME")
-	if instanceName == "" {
-		instanceName = os.Getenv("APP_NAME")
-		if instanceName == "" {
-			instanceName = "valkey-operator"
-		}
-	}
-	cmName := instanceName + "-config"
-	cfgMap := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: cmName,
-		},
-	}
-	k8sCfg, err := rest.InClusterConfig()
-	if err != nil {
-		setupLog.Error(err, "failed to get in-cluster config")
-	}
-	// creates the clientset
-	clientset, err := kubernetes.NewForConfig(k8sCfg)
-	if err != nil {
-		setupLog.Error(err, "failed to get in-cluster config")
-	}
-	ns, err := getOperatorNamespace()
-	if err != nil {
-		setupLog.Error(err, "failed to get namespace")
-	}
-	cfgMap, err = clientset.CoreV1().ConfigMaps(ns).Get(ctx, cmName, metav1.GetOptions{})
-	if err != nil {
-		setupLog.Error(err, "failed to get global config")
-	}
-	config := cfg.Defaults()
-	config.OperatorNamespace = ns
+	ns := operatorNamespace()
 	if ns == "" {
-		setupLog.Info("operator namespace unknown: network policies will not let the operator reach the Valkey pods")
+		setupLog.Info("operator namespace unknown (set OPERATOR_NAMESPACE outside the cluster): " +
+			"using the default settings, and network policies will not let the operator reach the Valkey pods")
 	}
-	for k, v := range cfgMap.Data {
-		if k == "exporterImage" && v != "" {
-			config.SidecarImage = v
-		}
-		if k == "valkeyImage" && v != "" {
-			config.ValkeyImage = v
-		}
-		if k == "nodes" && v != "" {
-			n, _ := strconv.ParseInt(v, 10, 32)
-			config.Nodes = int32(n)
-		}
-		if k == "nodeStatusRefresh" && v != "" {
-			d, err := time.ParseDuration(v)
-			if err != nil || d < 0 {
-				setupLog.Error(err, "invalid nodeStatusRefresh, using the default", "value", v)
-				continue
-			}
-			config.NodeStatusRefresh = d
-		}
+	// The manager's client reads through a cache that only starts with the
+	// manager, so the ConfigMap is read with a direct client.
+	directClient, err := client.New(restCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		setupLog.Error(err, "unable to create a client")
+		os.Exit(1)
+	}
+	config, err := loadConfig(ctx, directClient, ns, configMapName())
+	if err != nil {
+		setupLog.Error(err, "unable to load the operator configuration")
+		os.Exit(1)
 	}
 
 	if err = (&controller.ValkeyReconciler{
