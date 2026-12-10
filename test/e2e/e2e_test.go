@@ -722,7 +722,7 @@ spec:
 		rvs := func() string {
 			var b strings.Builder
 			for _, obj := range []string{"valkey/" + clusterName, "service/" + clusterName, "configmap/" + clusterName,
-				"secret/" + clusterName + "-auth-conf", "sts/" + clusterName, "pdb/" + clusterName} {
+				"secret/" + clusterName + ".auth-conf", "sts/" + clusterName, "pdb/" + clusterName} {
 				rv, err := kubectl("get", obj, "-o", "jsonpath={.metadata.resourceVersion}")
 				Expect(err).NotTo(HaveOccurred(), obj)
 				fmt.Fprintf(&b, "%s=%s ", obj, rv)

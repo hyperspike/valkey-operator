@@ -67,7 +67,7 @@ func TestRenderValkeyConfStandalone(t *testing.T) {
 // Status().Update decodes the stored spec (nodes defaults to 3) back into it.
 func TestStandaloneRunsOnePodWhateverTheSpec(t *testing.T) {
 	r := &ValkeyReconciler{GlobalConfig: &globalcfg.Config{ValkeyImage: "valkey", SidecarImage: "sidecar", Nodes: 3}}
-	v := &hyperspikeiov1.Valkey{Spec: hyperspikeiov1.ValkeySpec{Standalone: true, Shards: 3}}
+	v := &hyperspikeiov1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk"}, Spec: hyperspikeiov1.ValkeySpec{Standalone: true, Shards: 3}}
 	if err := r.validateValkeySpec(v); err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +83,7 @@ func TestStandaloneRunsOnePodWhateverTheSpec(t *testing.T) {
 		t.Errorf("standalone VALKEY_NODES = %q, want one node", got)
 	}
 
-	c := &hyperspikeiov1.Valkey{Spec: hyperspikeiov1.ValkeySpec{Shards: 3, Replicas: 1}}
+	c := &hyperspikeiov1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk"}, Spec: hyperspikeiov1.ValkeySpec{Shards: 3, Replicas: 1}}
 	if err := r.validateValkeySpec(c); err != nil {
 		t.Fatal(err)
 	}

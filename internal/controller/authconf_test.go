@@ -9,6 +9,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	globalcfg "hyperspike.io/valkey-operator/cfg"
 )
 
 func TestQuoteConfValue(t *testing.T) {
@@ -86,7 +87,7 @@ func TestLegacyAuthTemplate(t *testing.T) {
 			Env:          []corev1.EnvVar{authPasswordEnv(vk, "REDISCLI_AUTH"), {Name: "OTHER", Value: "x"}},
 		}, {Name: Metrics, Env: []corev1.EnvVar{authPasswordEnv(vk, "VALKEY_PASSWORD")}}},
 	}}
-	if ref := desired.Spec.Containers[0].Env[0].ValueFrom.SecretKeyRef; ref.Name != "cache-auth-conf" || ref.Key != authConfPasswordKey {
+	if ref := desired.Spec.Containers[0].Env[0].ValueFrom.SecretKeyRef; ref.Name != "cache.auth-conf" || ref.Key != authConfPasswordKey {
 		t.Fatalf("REDISCLI_AUTH reads %s/%s, want the auth.conf Secret", ref.Name, ref.Key)
 	}
 	legacy := legacyAuthTemplate(vk, desired)
@@ -103,5 +104,18 @@ func TestLegacyAuthTemplate(t *testing.T) {
 	}
 	if !slices.Contains(legacy.Spec.Containers[0].Command, "--requirepass") {
 		t.Errorf("legacy command %v has no --requirepass", legacy.Spec.Containers[0].Command)
+	}
+}
+
+// A name that cannot name a Service is an invalid spec, caught before any
+// child is created. A dotted name is one, which is what keeps
+// authConfSecretName from naming another Valkey's password Secret.
+func TestValidateValkeySpecName(t *testing.T) {
+	r := &ValkeyReconciler{GlobalConfig: &globalcfg.Config{Nodes: 3, ValkeyImage: "valkey:test"}}
+	for name, ok := range map[string]bool{"cache": true, "cache-auth-conf": true, "cache.auth-conf": false, "1cache": false} {
+		vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		if err := r.validateValkeySpec(vk); (err == nil) != ok {
+			t.Errorf("%q: err = %v, want ok %v", name, err, ok)
+		}
 	}
 }

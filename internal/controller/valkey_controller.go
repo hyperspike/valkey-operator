@@ -60,6 +60,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	k8svalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -468,6 +469,12 @@ func podCount(valkey *hyperv1.Valkey) int32 {
 }
 
 func (r *ValkeyReconciler) validateValkeySpec(valkey *hyperv1.Valkey) error {
+	// The Valkey's Service carries its name, so only a DNS-1035 label can
+	// work at all. Checked first, before anything is created: the names of
+	// the children rely on it, as authConfSecretName does.
+	if errs := k8svalidation.IsDNS1035Label(valkey.Name); len(errs) > 0 {
+		return fmt.Errorf("the name %q cannot name a Service: %s", valkey.Name, strings.Join(errs, "; "))
+	}
 	if valkey.Spec.Shards < 1 {
 		valkey.Spec.Shards = r.GlobalConfig.Nodes
 		if valkey.Spec.Shards < 1 {
