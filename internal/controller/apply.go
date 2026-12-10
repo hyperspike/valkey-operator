@@ -90,8 +90,21 @@ func (r *ValkeyReconciler) applyOwned(ctx context.Context, obj client.Object) (b
 // wrote to the operator's apply manager. Left with the old manager, they
 // stay owned by it, and apply only shares them: a field the operator stops
 // setting (an annotation removed from the spec, the proxy's TLS volume) was
-// never removed. Fields other controllers own are left alone.
+// never removed.
+//
+// "manager" is also the default name of every kubebuilder controller, and
+// its fields on the same object can't be told apart from the old
+// operator's. So the adoption happens once, before the operator's first
+// apply to the object: afterwards the operator's fields are its own, and
+// whatever another "manager" writes is left with it. At worst that other
+// controller sees one of its fields removed once, at the upgrade, and puts
+// it back; it is never removed again.
 func (r *ValkeyReconciler) adoptLegacyFields(ctx context.Context, obj *metav1.PartialObjectMetadata) error {
+	for _, f := range obj.GetManagedFields() {
+		if f.Manager == fieldManager {
+			return nil
+		}
+	}
 	patch, err := csaupgrade.UpgradeManagedFieldsPatch(obj, legacyFieldManagers, fieldManager)
 	if err != nil || patch == nil {
 		return err

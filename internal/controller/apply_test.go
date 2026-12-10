@@ -48,9 +48,14 @@ var _ = Describe("Upserting watched children", func() {
 		return valkey
 	}
 
+	var foreignAs func(obj client.Object, upsert func() error, opts ...client.UpdateOption)
+
 	// foreign adds what another controller would, then runs the upsert again
 	// and checks it kept that and wrote nothing.
 	foreign := func(obj client.Object, upsert func() error) {
+		foreignAs(obj, upsert)
+	}
+	foreignAs = func(obj client.Object, upsert func() error, opts ...client.UpdateOption) {
 		key := client.ObjectKeyFromObject(obj)
 		Expect(k8sClient.Get(ctx, key, obj)).To(Succeed())
 		ann := obj.GetAnnotations()
@@ -60,7 +65,7 @@ var _ = Describe("Upserting watched children", func() {
 		ann["example.com/someone-else"] = "set"
 		obj.SetAnnotations(ann)
 		obj.SetFinalizers(append(obj.GetFinalizers(), "example.com/cleanup"))
-		Expect(k8sClient.Update(ctx, obj)).To(Succeed())
+		Expect(k8sClient.Update(ctx, obj, opts...)).To(Succeed())
 		DeferCleanup(func() {
 			if err := k8sClient.Get(ctx, key, obj); err == nil {
 				obj.SetFinalizers(nil)
@@ -148,4 +153,15 @@ var _ = Describe("Upserting watched children", func() {
 		Expect(secret.Data).To(HaveKey("envoy.yaml"))
 	})
 
+	// "manager" is also the name every kubebuilder controller writes as.
+	// Once the operator has applied an object, what such a controller adds
+	// to it is not the old operator's, and must not be taken over and
+	// removed.
+	It("another controller named manager", func() {
+		valkey := create("vk-apply-othermgr", nil)
+		upsert := func() error { return r().upsertServiceHeadless(ctx, valkey) }
+		Expect(upsert()).To(Succeed())
+		foreignAs(&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "vk-apply-othermgr-headless", Namespace: "default"}},
+			upsert, client.FieldOwner("manager"))
+	})
 })
