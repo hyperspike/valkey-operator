@@ -389,7 +389,7 @@ func (r *ValkeyReconciler) reconcileValkey(ctx context.Context, valkey *hyperv1.
 	if !standalone && externalAccess && externalType == LoadBalancer {
 		// The cluster already serves on its pod addresses, so waiting for
 		// the LoadBalancer IPs, or for a pod to announce them on, requeues
-		// without clearing Ready.
+		// as Progressing: Available, but not Ready.
 		if err := r.setClusterAnnounceIp(ctx, valkey); err != nil {
 			if errors.Is(err, errClusterNotReady) {
 				log.FromContext(ctx).Info("LoadBalancer IPs not announced yet, requeueing", "reason", err.Error())
@@ -1564,12 +1564,12 @@ func (r *ValkeyReconciler) clientOption(ctx context.Context, valkey *hyperv1.Val
 func (r *ValkeyReconciler) setClusterAnnounceIp(ctx context.Context, valkey *hyperv1.Valkey) error {
 	logger := log.FromContext(ctx)
 
-	ips, err := r.fetchExternalIPs(ctx, valkey)
+	ips, pending, err := r.fetchExternalIPs(ctx, valkey)
 	if err != nil {
 		return err
 	}
-	if len(ips) == 0 {
-		return notReadyf("the LoadBalancer Services have no external IP yet")
+	if pending != "" {
+		return notReadyf("Service %s has no LoadBalancer address yet", pending)
 	}
 	pods := make([]string, 0, len(ips))
 	for pod := range ips {
@@ -1644,32 +1644,47 @@ func transientNetErr(err error) bool {
 		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNREFUSED)
 }
 
-func (r *ValkeyReconciler) fetchExternalIPs(ctx context.Context, valkey *hyperv1.Valkey) (map[string]string, error) {
-	logger := log.FromContext(ctx)
-
-	ips := map[string]string{}
+// fetchExternalIPs maps each pod to the LoadBalancer IP its Service was
+// given, or names a Service with no address yet (pending).
+func (r *ValkeyReconciler) fetchExternalIPs(ctx context.Context, valkey *hyperv1.Valkey) (map[string]string, string, error) {
+	sel := selectorLabels(valkey)
+	sel["app.kubernetes.io/component"] = "valkey-external"
 	svcs := &corev1.ServiceList{}
-	if err := r.List(ctx, svcs, client.InNamespace(valkey.Namespace)); err != nil {
-		logger.Error(err, "failed to list services")
-		return nil, err
+	if err := r.List(ctx, svcs, client.InNamespace(valkey.Namespace), client.MatchingLabels(sel)); err != nil {
+		return nil, "", fmt.Errorf("listing the LoadBalancer Services: %w", err)
 	}
-	for _, svc := range svcs.Items {
-		if svc.Labels["app.kubernetes.io/component"] == "valkey-external" && svc.Labels["app.kubernetes.io/instance"] == valkey.Name {
-			podName := strings.ReplaceAll(svc.Name, "-external", "")
-			if len(svc.Status.LoadBalancer.Ingress) == 0 {
-				logger.Info("external ip is empty")
-				return nil, nil
-			}
-			ip := svc.Status.LoadBalancer.Ingress[0].IP
-			if ip == "" {
-				logger.Info("external ip is empty")
-				return nil, nil
-			}
-			logger.Info("external ip", "pod", podName, "ip", ip)
-			ips[podName] = ip
+	ips, pending := externalIPs(valkey, svcs.Items)
+	return ips, pending, nil
+}
+
+// externalIPs maps each pod to the IP of its <valkey>-external-<i> Service.
+//
+// A load balancer that reports only a hostname (AWS's ELB and NLB do) has no
+// IP to announce: its pod keeps announcing its own address, and there is
+// nothing to wait for. Only a Service with no ingress at all is pending.
+func externalIPs(valkey *hyperv1.Valkey, svcs []corev1.Service) (map[string]string, string) {
+	prefix := valkey.Name + "-external-"
+	ips := map[string]string{}
+	for _, svc := range svcs {
+		// The pod index is the Service's suffix, not whatever is left once
+		// "-external" is cut out: the Valkey's own name may contain it.
+		index, ok := strings.CutPrefix(svc.Name, prefix)
+		if !ok || index == "" {
+			continue
 		}
+		if _, err := strconv.Atoi(index); err != nil {
+			continue
+		}
+		ingress := svc.Status.LoadBalancer.Ingress
+		if len(ingress) == 0 || (ingress[0].IP == "" && ingress[0].Hostname == "") {
+			return nil, svc.Name
+		}
+		if ingress[0].IP == "" {
+			continue
+		}
+		ips[valkey.Name+"-"+index] = ingress[0].IP
 	}
-	return ips, nil
+	return ips, ""
 }
 
 func (r *ValkeyReconciler) upsertExternalAccessLBSvc(ctx context.Context, valkey *hyperv1.Valkey) error {
