@@ -93,7 +93,7 @@ func (r *ValkeyReconciler) patchStatus(ctx context.Context, valkey *hyperv1.Valk
 
 // finishStatus sets observedGeneration and the standard conditions from how
 // the reconcile went, then writes the status. It returns the reconcile's
-// error, or the patch's when the reconcile had none.
+// error, or the patch's when the reconcile had none or a terminal one.
 func (r *ValkeyReconciler) finishStatus(ctx context.Context, valkey *hyperv1.Valkey, result reconcile.Result, rerr error) (reconcile.Result, error) {
 	t := trackerFrom(ctx)
 	if t != nil {
@@ -107,6 +107,14 @@ func (r *ValkeyReconciler) finishStatus(ctx context.Context, valkey *hyperv1.Val
 			// A conflict means the status was computed from a stale read:
 			// the next reconcile reads it again.
 			return result, fmt.Errorf("updating status: %w", err)
+		}
+		if errors.Is(rerr, reconcile.TerminalError(nil)) {
+			// A terminal error is never retried, and the Valkey's own status
+			// writes don't trigger a reconcile: returned as it is, it would
+			// leave the old status in place until some unrelated event. The
+			// patch's error is retried; rerr is only reported, not wrapped,
+			// so the retry isn't terminal too.
+			return result, fmt.Errorf("updating status after %v: %w", rerr, err)
 		}
 	}
 	return result, rerr

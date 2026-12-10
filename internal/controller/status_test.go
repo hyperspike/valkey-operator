@@ -220,3 +220,27 @@ func TestReconcileInvalidSpec(t *testing.T) {
 		t.Fatalf("observedGeneration = %d, generation %d", stored.Status.ObservedGeneration, stored.Generation)
 	}
 }
+
+// A terminal error is never retried, so a status patch that fails with it
+// must be retried on its own, or the InvalidSpec status is never stored.
+func TestFinishStatusRetriesAFailedPatchAfterATerminalError(t *testing.T) {
+	ctx := context.Background()
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default", Generation: 2},
+		Spec: hyperv1.ValkeySpec{Shards: 3}}
+	r, c := hibernationFixture(t, vk)
+	r.GlobalConfig = &globalcfg.Config{Nodes: 3} // no default image anywhere
+	conflict := apierrors.NewConflict(hyperv1.GroupVersion.WithResource("valkeys").GroupResource(), "vk", errors.New("stale"))
+	r.Client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+			return conflict
+		},
+	})
+
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(vk)})
+	if err == nil || errors.Is(err, reconcile.TerminalError(nil)) {
+		t.Fatalf("err = %v, want a retried (non-terminal) error", err)
+	}
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("err = %v, want it to wrap the conflict", err)
+	}
+}
