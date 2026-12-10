@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
@@ -23,7 +24,9 @@ import (
 //
 // Every patch carries the resourceVersion it was computed from, so a status
 // built from a stale read fails with a conflict (and the reconcile is
-// retried) instead of overwriting a newer one. It patches a copy: the
+// retried) instead of overwriting a newer one. A conflict with a write that
+// changed neither the spec nor the status, such as a GitOps tool's
+// annotation, is not stale: the patch is applied again to the fresh object. It patches a copy: the
 // response never overwrites the in-memory spec, which the reconcile defaults.
 
 type statusTrackerKey struct{}
@@ -78,18 +81,39 @@ func (r *ValkeyReconciler) patchStatus(ctx context.Context, valkey *hyperv1.Valk
 		}
 		t = &statusTracker{base: live}
 	}
-	if equality.Semantic.DeepEqual(t.base.Status, valkey.Status) {
-		return nil
+	for attempt := 0; ; attempt++ {
+		if equality.Semantic.DeepEqual(t.base.Status, valkey.Status) {
+			return nil
+		}
+		obj := t.base.DeepCopy()
+		obj.Status = *valkey.Status.DeepCopy()
+		err := r.Status().Patch(ctx, obj, client.MergeFromWithOptions(t.base, client.MergeFromWithOptimisticLock{}))
+		if err == nil {
+			t.base = obj
+			valkey.ResourceVersion = obj.ResourceVersion
+			return nil
+		}
+		if !apierrors.IsConflict(err) || attempt >= maxStatusConflictRetries {
+			return err
+		}
+		live := &hyperv1.Valkey{}
+		if gerr := r.Get(ctx, client.ObjectKeyFromObject(valkey), live); gerr != nil {
+			return err
+		}
+		// Only a write that left the spec and the status alone (an
+		// annotation or label edit, say) is retried here. After any other,
+		// this status was computed from a stale read: the conflict stands
+		// and the next reconcile starts over.
+		if live.Generation != t.base.Generation || !equality.Semantic.DeepEqual(live.Status, t.base.Status) {
+			return err
+		}
+		t.base = live
 	}
-	obj := t.base.DeepCopy()
-	obj.Status = *valkey.Status.DeepCopy()
-	if err := r.Status().Patch(ctx, obj, client.MergeFromWithOptions(t.base, client.MergeFromWithOptimisticLock{})); err != nil {
-		return err
-	}
-	t.base = obj
-	valkey.ResourceVersion = obj.ResourceVersion
-	return nil
 }
+
+// maxStatusConflictRetries bounds how often patchStatus re-reads the Valkey
+// after a metadata-only write conflicts with its patch.
+const maxStatusConflictRetries = 3
 
 // finishStatus sets observedGeneration and the standard conditions from how
 // the reconcile went, then writes the status. It returns the reconcile's
@@ -108,6 +132,7 @@ func (r *ValkeyReconciler) finishStatus(ctx context.Context, valkey *hyperv1.Val
 			// the next reconcile reads it again.
 			return result, fmt.Errorf("updating status: %w", err)
 		}
+		log.FromContext(ctx).Error(err, "failed to update the status", "reconcileError", rerr.Error())
 		if errors.Is(rerr, reconcile.TerminalError(nil)) {
 			// A terminal error is never retried, and the Valkey's own status
 			// writes don't trigger a reconcile: returned as it is, it would

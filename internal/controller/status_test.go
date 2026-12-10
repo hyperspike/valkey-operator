@@ -280,3 +280,53 @@ func TestFailedReconcileDoesNotObserveANewGeneration(t *testing.T) {
 		t.Errorf("observedGeneration = %d after a later error, want 5", v.Status.ObservedGeneration)
 	}
 }
+
+// A write that changed neither the spec nor the status, such as a GitOps
+// tool's annotation, doesn't make the reconcile's status stale: the patch is
+// applied to the fresh object. A spec edit still conflicts.
+func TestPatchStatusRetriesAMetadataOnlyConflict(t *testing.T) {
+	ctx := context.Background()
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default", Generation: 1}}
+	r, c := hibernationFixture(t, vk)
+	read := func() *hyperv1.Valkey {
+		got := &hyperv1.Valkey{}
+		if err := c.Get(ctx, client.ObjectKeyFromObject(vk), got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	v := read()
+	tctx, _ := withStatusTracker(ctx, v)
+	edited := read()
+	edited.Annotations = map[string]string{"argocd.argoproj.io/tracking-id": "x"}
+	if err := c.Update(ctx, edited); err != nil {
+		t.Fatal(err)
+	}
+	v.Status.NetworkPolicy = hyperv1.NetworkPolicyKubernetes
+	if err := r.patchStatus(tctx, v); err != nil {
+		t.Fatalf("after an annotation edit: %v", err)
+	}
+	stored := read()
+	if stored.Status.NetworkPolicy != hyperv1.NetworkPolicyKubernetes || stored.Annotations["argocd.argoproj.io/tracking-id"] != "x" {
+		t.Fatalf("stored status %+v, annotations %v", stored.Status, stored.Annotations)
+	}
+	if v.ResourceVersion != stored.ResourceVersion {
+		t.Fatalf("in-memory resourceVersion %s, stored %s", v.ResourceVersion, stored.ResourceVersion)
+	}
+
+	// The fake client doesn't bump the generation, so stand in for a spec
+	// edit by writing one.
+	v = read()
+	tctx, _ = withStatusTracker(ctx, v)
+	edited = read()
+	edited.Generation = 2
+	edited.Spec.Shards = 5
+	if err := c.Update(ctx, edited); err != nil {
+		t.Fatal(err)
+	}
+	v.Status.Ready = true
+	if err := r.patchStatus(tctx, v); !apierrors.IsConflict(err) {
+		t.Fatalf("after a spec edit: err = %v, want a conflict", err)
+	}
+}
