@@ -11,8 +11,14 @@ metadata:
 spec:
   endpoints:
     - path: /metrics
-      port: http # Ensure this is the name of the port that exposes HTTP metrics
-      scheme: http
+      port: https # the metrics Service's port name
+      scheme: https
+      # The manager checks this token with TokenReview and SubjectAccessReview:
+      # bind the metrics-reader ClusterRole to Prometheus's service account.
+      bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+      tlsConfig:
+        # The manager serves a self-signed certificate.
+        insecureSkipVerify: true
   selector:
     matchLabels:
       control-plane: controller-manager

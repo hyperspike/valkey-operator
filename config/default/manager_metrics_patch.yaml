@@ -1,4 +1,5 @@
-# This patch adds the args to allow exposing the metrics endpoint securely
+# Serves the metrics endpoint on :8443 over HTTPS. The manager only answers
+# callers whose token may get /metrics (see rbac/metrics_reader_role.yaml).
 - op: add
   path: /spec/template/spec/containers/0/args/0
-  value: --metrics-bind-address=:8080
+  value: --metrics-bind-address=:8443
