@@ -84,8 +84,10 @@ func main() {
 	flag.BoolVar(&installCRDs, "install-crds", true,
 		"Install and upgrade the operator's CustomResourceDefinitions at startup. "+
 			"Turn it off when something else manages them, such as OLM.")
+	// Production logging (JSON, info level, stack traces on errors only);
+	// --zap-devel switches to the console format for local runs.
 	opts := zap.Options{
-		Development: true,
+		Development: false,
 	}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
