@@ -592,10 +592,9 @@ type ValkeyStatus struct {
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type" protobuf:"bytes,1,rep,name=conditions"`
 
-	// Ready mirrors the Ready condition's status.
-	//
-	// Deprecated: read the Ready condition, which also says why. This field
-	// will be removed in a future API version.
+	// Ready mirrors the Ready condition's status. Clients should read the
+	// Ready condition, which also says why; this field is kept for
+	// compatibility and will be removed in a future API version.
 	// +optional
 	Ready bool `json:"ready"`
 

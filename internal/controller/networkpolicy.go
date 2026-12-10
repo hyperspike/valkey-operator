@@ -141,7 +141,7 @@ func policyPodSelector(valkey *hyperv1.Valkey) metav1.LabelSelector {
 // proxy.
 func instanceLabels(valkey *hyperv1.Valkey) map[string]string {
 	return map[string]string{
-		"app.kubernetes.io/name":     Valkey,
+		labelName:                    Valkey,
 		"app.kubernetes.io/instance": valkey.Name,
 	}
 }

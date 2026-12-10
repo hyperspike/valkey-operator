@@ -69,20 +69,21 @@ func (t *nodeProbeTracker) probed(valkey *hyperv1.Valkey, now time.Time) {
 	t.last[client.ObjectKeyFromObject(valkey)] = now
 }
 
-// refreshNodeStatus probes the nodes into valkey.Status.Nodes and reports
-// whether they changed. With throttle set it skips the probe if one ran less
-// than nodeProbeInterval ago; the caller is a path that requeues quickly.
-func (r *ValkeyReconciler) refreshNodeStatus(ctx context.Context, valkey *hyperv1.Valkey, throttle bool) bool {
+// refreshNodeStatus probes the nodes into valkey.Status.Nodes; the status is
+// written with the rest when the reconcile ends, and only if it changed. With
+// throttle set it skips the probe if one ran less than nodeProbeInterval ago;
+// the caller is a path that requeues quickly.
+func (r *ValkeyReconciler) refreshNodeStatus(ctx context.Context, valkey *hyperv1.Valkey, throttle bool) {
 	now := time.Now()
 	if throttle {
 		if !r.nodeProbes.due(valkey, now) {
-			return false
+			return
 		}
 	} else {
 		// The throttled paths count from this probe too.
 		r.nodeProbes.probed(valkey, now)
 	}
-	return setNodeStatus(valkey, r.observeNodes(ctx, valkey))
+	setNodeStatus(valkey, r.observeNodes(ctx, valkey))
 }
 
 // nodeStatusRefresh is how often a healthy Valkey is reconciled again so

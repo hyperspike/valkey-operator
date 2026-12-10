@@ -89,6 +89,8 @@ const (
 
 // Names and paths shared between the resources built by the reconciler.
 const (
+	// labelName is the app.kubernetes.io/name label every child carries.
+	labelName          = "app.kubernetes.io/name"
 	valkeyPortName     = "tcp-valkey"
 	valkeyBusPortName  = "tcp-valkey-bus"
 	metricsPortName    = "valkey-metrics"
@@ -493,7 +495,7 @@ func (r *ValkeyReconciler) validateValkeySpec(valkey *hyperv1.Valkey) error {
 // are immutable, so a label added to the CR would otherwise block every update.
 func selectorLabels(valkey *hyperv1.Valkey) map[string]string {
 	return map[string]string{
-		"app.kubernetes.io/name":      Valkey,
+		labelName:                     Valkey,
 		"app.kubernetes.io/instance":  valkey.Name,
 		"app.kubernetes.io/component": Valkey,
 	}
@@ -590,7 +592,7 @@ func labels(valkey *hyperv1.Valkey) map[string]string {
 		}
 		l[k] = v
 	}
-	l["app.kubernetes.io/name"] = Valkey
+	l[labelName] = Valkey
 	l["app.kubernetes.io/instance"] = valkey.Name
 	l["app.kubernetes.io/component"] = Valkey
 	return l
@@ -3972,7 +3974,7 @@ func UncachedObjects() []client.Object {
 
 // managedByLabel selects the objects the operator creates for a Valkey: every
 // one of them carries labels(valkey), which sets it.
-var managedByLabel = k8slabels.SelectorFromSet(k8slabels.Set{"app.kubernetes.io/name": Valkey})
+var managedByLabel = k8slabels.SelectorFromSet(k8slabels.Set{labelName: Valkey})
 
 // ownedKinds are the kinds of the Valkey's children that are watched on
 // metadata only, so that a change to one (an edit, a deletion) is repaired
