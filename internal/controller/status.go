@@ -96,8 +96,10 @@ func (r *ValkeyReconciler) patchStatus(ctx context.Context, valkey *hyperv1.Valk
 		if !apierrors.IsConflict(err) || attempt >= maxStatusConflictRetries {
 			return err
 		}
+		// Read past the cache: it may not have seen the write that
+		// conflicted yet, and would hand back the same resourceVersion.
 		live := &hyperv1.Valkey{}
-		if gerr := r.Get(ctx, client.ObjectKeyFromObject(valkey), live); gerr != nil {
+		if gerr := r.apiReader().Get(ctx, client.ObjectKeyFromObject(valkey), live); gerr != nil {
 			return err
 		}
 		// Only a write that left the spec and the status alone (an
@@ -109,6 +111,15 @@ func (r *ValkeyReconciler) patchStatus(ctx context.Context, valkey *hyperv1.Valk
 		}
 		t.base = live
 	}
+}
+
+// apiReader reads straight from the API server, or through the Client when
+// no APIReader is set.
+func (r *ValkeyReconciler) apiReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
 }
 
 // maxStatusConflictRetries bounds how often patchStatus re-reads the Valkey

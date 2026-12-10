@@ -202,6 +202,7 @@ func main() {
 		Scheme:       mgr.GetScheme(),
 		GlobalConfig: config,
 		Recorder:     mgr.GetEventRecorder("valkey-controller"),
+		APIReader:    mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Valkey")
 		os.Exit(1)

@@ -135,6 +135,10 @@ type ValkeyReconciler struct {
 	Recorder     events.EventRecorder
 	Scheme       *runtime.Scheme
 	GlobalConfig *globalcfg.Config
+	// APIReader reads straight from the API server, where the cache could
+	// still hold an object the reconcile has already moved past. Unset (in
+	// tests), the Client is used.
+	APIReader client.Reader
 
 	// zones caches each Kubernetes node's zone label (see hostZones).
 	zones zoneCache
