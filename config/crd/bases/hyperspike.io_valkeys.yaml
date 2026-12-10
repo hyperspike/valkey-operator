@@ -2813,7 +2813,8 @@ spec:
               observedGeneration:
                 description: |-
                   ObservedGeneration is the metadata.generation of the spec the operator
-                  last reconciled. Until it equals metadata.generation, the rest of the
+                  last acted on. A reconcile that fails before acting on a new spec
+                  leaves it behind. Until it equals metadata.generation, the rest of the
                   status describes an older spec.
                 format: int64
                 type: integer
@@ -2973,9 +2974,11 @@ spec:
                 type: object
               ready:
                 description: |-
-                  Ready mirrors the Ready condition's status. Clients should read the
-                  Ready condition, which also says why; this field is kept for
-                  compatibility and will be removed in a future API version.
+                  Ready is the result of the last health check, as the Available
+                  condition is. It is not the Ready condition: it stays true while a
+                  change rolls out. Clients should read the Ready condition, which also
+                  says why; this field is kept for compatibility and will be removed in
+                  a future API version.
                 type: boolean
             type: object
         type: object

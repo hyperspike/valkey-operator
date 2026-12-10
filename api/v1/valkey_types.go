@@ -561,8 +561,9 @@ type LoadBalancerSettings struct {
 // The standard conditions of a Valkey.
 const (
 	// ValkeyConditionReady summarises the others: True while the cluster
-	// serves (every pod is up and the cluster is healthy), False while it
-	// does not, hibernates, or its spec is invalid.
+	// serves the current spec, that is, while it is Available and not
+	// Progressing. False while it is unhealthy, hibernates, is still rolling
+	// out a change, could not apply the spec, or its spec is invalid.
 	ValkeyConditionReady = "Ready"
 	// ValkeyConditionAvailable is True while every node is reachable and the
 	// cluster owns every slot.
@@ -579,7 +580,8 @@ const (
 // ValkeyStatus defines the observed state of Valkey
 type ValkeyStatus struct {
 	// ObservedGeneration is the metadata.generation of the spec the operator
-	// last reconciled. Until it equals metadata.generation, the rest of the
+	// last acted on. A reconcile that fails before acting on a new spec
+	// leaves it behind. Until it equals metadata.generation, the rest of the
 	// status describes an older spec.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
@@ -592,9 +594,11 @@ type ValkeyStatus struct {
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type" protobuf:"bytes,1,rep,name=conditions"`
 
-	// Ready mirrors the Ready condition's status. Clients should read the
-	// Ready condition, which also says why; this field is kept for
-	// compatibility and will be removed in a future API version.
+	// Ready is the result of the last health check, as the Available
+	// condition is. It is not the Ready condition: it stays true while a
+	// change rolls out. Clients should read the Ready condition, which also
+	// says why; this field is kept for compatibility and will be removed in
+	// a future API version.
 	// +optional
 	Ready bool `json:"ready"`
 
