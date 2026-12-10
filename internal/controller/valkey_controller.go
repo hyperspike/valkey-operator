@@ -1675,17 +1675,12 @@ func (r *ValkeyReconciler) upsertExternalAccessLBSvc(ctx context.Context, valkey
 		if err := controllerutil.SetControllerReference(valkey, svc, r.Scheme); err != nil {
 			return err
 		}
-		if err := r.Create(ctx, svc); err != nil {
-			if apierrors.IsAlreadyExists(err) {
-				if err := r.Update(ctx, svc); err != nil {
-					logger.Error(err, "failed to update external access svc")
-					return err
-				}
-			} else {
-				logger.Error(err, "failed to create external access svc")
-				return err
-			}
-		} else {
+		created, err := r.applyOwned(ctx, svc)
+		if err != nil {
+			logger.Error(err, "failed to apply external access svc")
+			return err
+		}
+		if created {
 			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 				fmt.Sprintf("Service %s/%s is created", valkey.Namespace, valkey.Name+"-external"))
 		}
@@ -1725,17 +1720,12 @@ func (r *ValkeyReconciler) upsertExternalAccessProxySvc(ctx context.Context, val
 	if err := controllerutil.SetControllerReference(valkey, svc, r.Scheme); err != nil {
 		return err
 	}
-	if err := r.Create(ctx, svc); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			if err := r.Update(ctx, svc); err != nil {
-				logger.Error(err, "failed to update external proxy svc")
-				return err
-			}
-		} else {
-			logger.Error(err, "failed to create external proxy svc")
-			return err
-		}
-	} else {
+	created, err := r.applyOwned(ctx, svc)
+	if err != nil {
+		logger.Error(err, "failed to apply external proxy svc")
+		return err
+	}
+	if created {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("Service %s/%s is created", valkey.Namespace, valkey.Name+"-proxy"))
 	}
@@ -2184,27 +2174,22 @@ func (r *ValkeyReconciler) upsertExternalAccessProxyDeployment(ctx context.Conte
 	if err := controllerutil.SetControllerReference(valkey, proxyDeployment, r.Scheme); err != nil {
 		return err
 	}
-	if err := r.Create(ctx, proxyDeployment); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			existing := &appsv1.Deployment{}
-			if err := r.Get(ctx, types.NamespacedName{Namespace: proxyDeployment.Namespace, Name: proxyDeployment.Name}, existing); err != nil {
-				logger.Error(err, "failed to fetch external proxy deployment")
-				return err
-			}
-			// The selector is immutable; keep the live one and make sure the
-			// pod template still matches it.
-			proxyDeployment.ResourceVersion = existing.ResourceVersion
-			proxyDeployment.Spec.Selector = existing.Spec.Selector
-			proxyDeployment.Spec.Template.Labels = mergeLabels(proxyDeployment.Spec.Template.Labels, existing.Spec.Selector.MatchLabels)
-			if err := r.Update(ctx, proxyDeployment); err != nil {
-				logger.Error(err, "failed to update external proxy deployment")
-				return err
-			}
-		} else {
-			logger.Error(err, "failed to create external proxy deployment")
-			return err
-		}
-	} else {
+	existing := &appsv1.Deployment{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(proxyDeployment), existing); err == nil {
+		// The selector is immutable; keep the live one and make sure the
+		// pod template still matches it.
+		proxyDeployment.Spec.Selector = existing.Spec.Selector
+		proxyDeployment.Spec.Template.Labels = mergeLabels(proxyDeployment.Spec.Template.Labels, existing.Spec.Selector.MatchLabels)
+	} else if !apierrors.IsNotFound(err) {
+		logger.Error(err, "failed to fetch external proxy deployment")
+		return err
+	}
+	created, err := r.applyOwned(ctx, proxyDeployment)
+	if err != nil {
+		logger.Error(err, "failed to apply external proxy deployment")
+		return err
+	}
+	if created {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("Deployment %s/%s is created", valkey.Namespace, valkey.Name+"-proxy"))
 	}
