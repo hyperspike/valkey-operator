@@ -49,7 +49,7 @@ const (
 	// passwordRevisionAnnotation names the rotation auth.conf is at, on its
 	// Secret and on the pod template. Absent until the first rotation, so an
 	// operator upgrade restarts nothing.
-	passwordRevisionAnnotation = "hyperspike.io/password-revision"
+	passwordRevisionAnnotation = "hyperspike.io/password-revision" // #nosec G101 -- an annotation name, not a credential
 )
 
 // authConfState is what the auth.conf Secret holds.
