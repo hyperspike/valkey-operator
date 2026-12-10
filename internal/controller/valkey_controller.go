@@ -158,7 +158,7 @@ type zoneEntry struct {
 //go:embed scripts/*
 var scripts embed.FS
 
-// +kubebuilder:rbac:groups=hyperspike.io,resources=valkeys,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=hyperspike.io,resources=valkeys,verbs=get;list;watch
 // +kubebuilder:rbac:groups=hyperspike.io,resources=valkeys/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=hyperspike.io,resources=valkeys/finalizers,verbs=update
 // +kubebuilder:rbac:groups=cert-manager.io,resources=clusterissuers;issuers,verbs=get;list;watch
@@ -553,7 +553,7 @@ func valkeyCommandFor(valkey *hyperv1.Valkey, global *globalContext) []string {
 	}
 	if !valkey.Spec.Standalone && resolveEndpointType(valkey) == "hostname" {
 		cmd = append(cmd, "--cluster-announce-hostname",
-			fmt.Sprintf("$(POD_NAME).%s-headless.%s.svc.%s", valkey.Name, valkey.Namespace, valkey.Spec.ClusterDomain))
+			fmt.Sprintf("$(POD_NAME).%s-headless.%s.svc.%s", valkey.Name, valkey.Namespace, clusterDomain(valkey)))
 	}
 	return cmd
 }
@@ -1748,7 +1748,7 @@ func (r *ValkeyReconciler) upsertProxyCertificate(ctx context.Context, valkey *h
 				valkey.Name + "-proxy",
 				valkey.Name + "-proxy." + valkey.Namespace,
 				valkey.Name + "-proxy." + valkey.Namespace + ".svc",
-				valkey.Name + "-proxy." + valkey.Namespace + ".svc." + valkey.Spec.ClusterDomain,
+				valkey.Name + "-proxy." + valkey.Namespace + ".svc." + clusterDomain(valkey),
 			},
 		},
 	}
@@ -2352,12 +2352,7 @@ func (r *ValkeyReconciler) upsertCertificate(ctx context.Context, valkey *hyperv
 
 	logger.Info("upserting certificate")
 
-	clusterDomain, err := r.detectClusterDomain(ctx, valkey)
-	if err != nil {
-		logger.Error(err, "failed to detect cluster domain")
-		return err
-	}
-	logger.Info("using cluster domain " + clusterDomain)
+	domain := clusterDomain(valkey)
 	r.warnIssuerKind(ctx, valkey, "spec.issuerRef", serverIssuerRef(valkey))
 	cert := &certv1.Certificate{
 		ObjectMeta: metav1.ObjectMeta{
@@ -2373,15 +2368,15 @@ func (r *ValkeyReconciler) upsertCertificate(ctx context.Context, valkey *hyperv
 				"localhost",
 				valkey.Name,
 				valkey.Name + "." + valkey.Namespace + ".svc",
-				valkey.Name + "." + valkey.Namespace + ".svc." + clusterDomain,
+				valkey.Name + "." + valkey.Namespace + ".svc." + domain,
 				valkey.Name + "-headless",
 				valkey.Name + "-headless." + valkey.Namespace + ".svc",
-				valkey.Name + "-headless." + valkey.Namespace + ".svc." + clusterDomain,
+				valkey.Name + "-headless." + valkey.Namespace + ".svc." + domain,
 				"*." + valkey.Name + "-headless." + valkey.Namespace + ".svc",
-				"*." + valkey.Name + "-headless." + valkey.Namespace + ".svc." + clusterDomain,
+				"*." + valkey.Name + "-headless." + valkey.Namespace + ".svc." + domain,
 				// The temporary pods of a surge rollout.
 				"*." + surgeName(valkey) + "-headless." + valkey.Namespace + ".svc",
-				"*." + surgeName(valkey) + "-headless." + valkey.Namespace + ".svc." + clusterDomain,
+				"*." + surgeName(valkey) + "-headless." + valkey.Namespace + ".svc." + domain,
 			},
 			IPAddresses: []string{
 				"127.0.0.1",
@@ -2723,57 +2718,19 @@ func (r *ValkeyReconciler) getPodIPs(ctx context.Context, valkey *hyperv1.Valkey
 	return ret, nil
 }
 
-func (r *ValkeyReconciler) getCertManagerIp(ctx context.Context) (string, error) {
-	logger := log.FromContext(ctx)
-	pods := &corev1.PodList{}
-	l := map[string]string{
-		"app.kubernetes.io/component": "controller",
-	}
-	if err := r.List(ctx, pods, client.InNamespace("cert-manager"), client.MatchingLabels(l)); err != nil {
-		logger.Error(err, "failed to list coredns pods")
-		return "", err
-	}
-	for _, pod := range pods.Items {
-		return pod.Status.PodIP, nil
-	}
-	return "", nil
-}
-
-func (r *ValkeyReconciler) detectClusterDomain(ctx context.Context, valkey *hyperv1.Valkey) (string, error) {
-	logger := log.FromContext(ctx)
-
-	logger.Info("detecting cluster domain")
+// clusterDomain is the DNS domain of the Kubernetes cluster: spec.clusterDomain
+// (which the CRD defaults to cluster.local), else the operator's
+// CLUSTER_DOMAIN, else cluster.local. It is never written back to the spec:
+// the spec belongs to whoever applies it, and a controller that rewrites it
+// fights GitOps tools over the field.
+func clusterDomain(valkey *hyperv1.Valkey) string {
 	if valkey.Spec.ClusterDomain != "" {
-		return valkey.Spec.ClusterDomain, nil
+		return valkey.Spec.ClusterDomain
 	}
-
-	clusterDomain := os.Getenv("CLUSTER_DOMAIN")
-	if clusterDomain == "" {
-		clusterDomain = "cluster.local"
+	if d := os.Getenv("CLUSTER_DOMAIN"); d != "" {
+		return d
 	}
-	ip, err := r.getCertManagerIp(ctx)
-	if err != nil {
-		return "", err
-	}
-
-	if ip != "" {
-		addrs, err := net.LookupAddr(ip)
-		if err != nil {
-			logger.Error(err, "failed to lookup addr", "ip", ip)
-		} else {
-			logger.Info("detected addrs", "addrs", addrs)
-			clusterDomain = addrs[0]
-			clusterDomain = clusterDomain[strings.Index(clusterDomain, ".svc.")+5:]
-			clusterDomain = strings.TrimSuffix(clusterDomain, ".")
-			logger.Info("detected cluster domain", "clusterDomain", clusterDomain)
-		}
-	}
-	valkey.Spec.ClusterDomain = clusterDomain
-	if err := r.Update(ctx, valkey); err != nil {
-		logger.Error(err, "failed to update valkey")
-		return "", err
-	}
-	return clusterDomain, nil
+	return "cluster.local"
 }
 
 /*
