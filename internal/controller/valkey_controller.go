@@ -2866,18 +2866,19 @@ func (r *ValkeyReconciler) upsertPodDisruptionBudget(ctx context.Context, valkey
 	logger := log.FromContext(ctx)
 
 	logger.Info("upserting pod disruption budget")
+	desired := policyv1.PodDisruptionBudgetSpec{
+		MaxUnavailable: func(i intstr.IntOrString) *intstr.IntOrString { return &i }(intstr.FromInt32(1)),
+		Selector: &metav1.LabelSelector{
+			MatchLabels: selectorLabels(valkey),
+		},
+	}
 	pdb := &policyv1.PodDisruptionBudget{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      valkey.Name,
 			Namespace: valkey.Namespace,
 			Labels:    labels(valkey),
 		},
-		Spec: policyv1.PodDisruptionBudgetSpec{
-			MaxUnavailable: func(i intstr.IntOrString) *intstr.IntOrString { return &i }(intstr.FromInt32(1)),
-			Selector: &metav1.LabelSelector{
-				MatchLabels: selectorLabels(valkey),
-			},
-		},
+		Spec: desired,
 	}
 	if err := controllerutil.SetControllerReference(valkey, pdb, r.Scheme); err != nil {
 		return err
@@ -2893,8 +2894,11 @@ func (r *ValkeyReconciler) upsertPodDisruptionBudget(ctx context.Context, valkey
 	} else if err != nil {
 		logger.Error(err, "failed to fetch pod disruption budget")
 		return err
-	} else if err == nil && pdb.Spec.MaxUnavailable.IntVal != int32(1) {
-		pdb.Spec.MaxUnavailable = func(i intstr.IntOrString) *intstr.IntOrString { return &i }(intstr.FromInt(1))
+	} else if !equality.Semantic.DeepEqual(pdb.Spec, desired) {
+		// The whole spec, not one field: a budget that carries minAvailable
+		// instead has no MaxUnavailable to read, and a nil dereference here
+		// takes the operator down with the reconcile.
+		pdb.Spec = desired
 		if err := r.Update(ctx, pdb); err != nil {
 			logger.Error(err, "failed to update pod disruption budget")
 			return err
