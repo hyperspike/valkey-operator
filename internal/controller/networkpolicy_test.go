@@ -342,3 +342,44 @@ func TestReconcileNetworkPolicy(t *testing.T) {
 		t.Fatalf("turned off: status %q", v.Status.NetworkPolicy)
 	}
 }
+
+// status.networkPolicy is written at the end of the reconcile and can be
+// lost. A policy left behind by such a reconcile is still deleted when the
+// type changes again, and a policy the Valkey doesn't control is left alone.
+func TestReconcileNetworkPolicyStaleStatus(t *testing.T) {
+	ctx := context.Background()
+	vk := netpolValkey(hyperv1.NetworkPolicyKubernetes)
+	r, c, _ := netpolFixture(t, vk)
+	run := func(typ hyperv1.NetworkPolicyType, recorded hyperv1.NetworkPolicyType) {
+		t.Helper()
+		v := &hyperv1.Valkey{}
+		if err := c.Get(ctx, client.ObjectKeyFromObject(vk), v); err != nil {
+			t.Fatal(err)
+		}
+		v.Spec.NetworkPolicy.Type = typ
+		v.Status.NetworkPolicy = recorded
+		if err := r.reconcileNetworkPolicy(ctx, v, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	run(hyperv1.NetworkPolicyKubernetes, "")
+	// Switched to Cilium, but the status write is lost: it still says Kubernetes.
+	run(hyperv1.NetworkPolicyCilium, hyperv1.NetworkPolicyKubernetes)
+	// Now to Calico, with the stale status.
+	run(hyperv1.NetworkPolicyCalico, hyperv1.NetworkPolicyKubernetes)
+	if !policyExists(t, c, vk, hyperv1.NetworkPolicyCalico) ||
+		policyExists(t, c, vk, hyperv1.NetworkPolicyCilium) || policyExists(t, c, vk, hyperv1.NetworkPolicyKubernetes) {
+		t.Fatal("a policy of an earlier type was left behind")
+	}
+
+	// Somebody's own NetworkPolicy with the Valkey's name survives a switch.
+	theirs := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: vk.Name, Namespace: vk.Namespace}}
+	if err := c.Create(ctx, theirs); err != nil {
+		t.Fatal(err)
+	}
+	run(hyperv1.NetworkPolicyCilium, hyperv1.NetworkPolicyCalico)
+	if !policyExists(t, c, vk, hyperv1.NetworkPolicyKubernetes) {
+		t.Fatal("deleted a NetworkPolicy the Valkey doesn't control")
+	}
+}
