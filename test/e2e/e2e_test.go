@@ -1244,7 +1244,7 @@ spec:
 		Expect(out).To(ContainSubstring("cluster_state:ok"))
 	})
 
-	It("rotates the password on a running cluster", func() {
+	It("rotates the password on a running cluster", Label("pr"), func() {
 		const name = rotateName
 		Expect(apply(fmt.Sprintf(`apiVersion: hyperspike.io/v1
 kind: Valkey
