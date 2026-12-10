@@ -76,8 +76,13 @@ func getEnvInt64(key string, defaultVal int64) int64 {
 
 func daemon() {
 	// JSON at info level with timestamps; zap.NewExample logs at debug and
-	// without times, which is for examples, not for a pod.
-	base, err := zap.NewProduction()
+	// without times, which is for examples, not for a pod. Without sampling:
+	// the production default drops all but every 100th repeat of a line
+	// within a second, and an error repeating in a tight loop is the one
+	// worth seeing in full.
+	zcfg := zap.NewProductionConfig()
+	zcfg.Sampling = nil
+	base, err := zcfg.Build()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "unable to build the logger:", err)
 		os.Exit(1)
