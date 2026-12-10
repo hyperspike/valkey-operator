@@ -214,3 +214,31 @@ func TestUpsertPodDisruptionBudgetMergesItsLabelsAndKeepsForeignOnes(t *testing.
 		t.Errorf("updates = %d, want 1: a label change is a change", *updates)
 	}
 }
+
+// Another object controlling a budget with this name used to fail the whole
+// reconcile on AlreadyOwnedError, which stopped the StatefulSet, the bootstrap
+// and the balance behind it. The operator leaves such a budget alone.
+func TestUpsertPodDisruptionBudgetLeavesABudgetAnotherObjectControls(t *testing.T) {
+	vk := pdbValkey()
+	// UIDs decide who controls what: without them every object looks like every
+	// other one, which is not how the API server hands them out.
+	vk.UID = "valkey-uid"
+	other := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "gitops", Namespace: "apps", UID: "gitops-uid"}}
+	existing := pdbObject()
+	existing.Spec.MinAvailable = pdbInt(1)
+	existing.OwnerReferences = []metav1.OwnerReference{
+		*metav1.NewControllerRef(other, corev1.SchemeGroupVersion.WithKind("ConfigMap")),
+	}
+	r, c, updates := pdbFixture(t, vk, other, existing)
+
+	if err := r.upsertPodDisruptionBudget(context.Background(), vk); err != nil {
+		t.Fatalf("upsertPodDisruptionBudget: %v, want the budget left alone and no error", err)
+	}
+	got := fetchPDB(t, c)
+	if got.Spec.MinAvailable == nil {
+		t.Errorf("minAvailable = nil, want it kept: another object controls this budget")
+	}
+	if *updates != 0 {
+		t.Errorf("updates = %d, want 0", *updates)
+	}
+}

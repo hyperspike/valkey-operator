@@ -2902,12 +2902,28 @@ func (r *ValkeyReconciler) upsertPodDisruptionBudget(ctx context.Context, valkey
 		// deleting the Valkey leaves it behind, and Owns() never sees its later
 		// edits.
 		changed := false
-		if !metav1.IsControlledBy(pdb, valkey) {
+		switch owner := metav1.GetControllerOf(pdb); {
+		case owner != nil && !metav1.IsControlledBy(pdb, valkey):
+			// Another object controls this budget. Returning the
+			// AlreadyOwnedError would stop every reconcile here, before the
+			// StatefulSet, the bootstrap and the balance, so the budget is left
+			// alone and the reason is visible instead.
+			logger.Info("pod disruption budget is controlled by another object, leaving it alone",
+				"owner", owner.Name, "kind", owner.Kind)
+			r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "Skipped", "Skip", "%s",
+				fmt.Sprintf("PodDisruptionBudget %s/%s is controlled by %s, leaving it alone",
+					valkey.Namespace, valkey.Name, owner.Name))
+			return nil
+		case owner == nil:
+			// No controller: the budget was here before the operator, and taking
+			// it over is a change someone should be able to see.
 			if err := controllerutil.SetControllerReference(valkey, pdb, r.Scheme); err != nil {
 				logger.Error(err, "failed to set the pod disruption budget's owner reference")
 				return err
 			}
 			changed = true
+			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Adopted", "Adopt", "%s",
+				fmt.Sprintf("PodDisruptionBudget %s/%s is adopted", valkey.Namespace, valkey.Name))
 		}
 		if merged := mergeLabels(pdb.Labels, labels(valkey)); !maps.Equal(merged, pdb.Labels) {
 			pdb.Labels = merged
