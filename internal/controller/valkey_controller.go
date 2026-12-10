@@ -1497,12 +1497,28 @@ func (r *ValkeyReconciler) getClient(ctx context.Context, valkey *hyperv1.Valkey
 	return vc, nil
 }
 
+// valkeyDialTimeout bounds connecting to a node.
+const valkeyDialTimeout = 5 * time.Second
+
+// valkeyCommandTimeout bounds how long a connection waits on a write, or on a
+// node that answers neither a command nor the keep-alive PING, before the
+// command fails. It is valkey-go's default today, pinned so an upgrade can't
+// change it, and matches migrateTimeoutMs, the longest a MIGRATE batch may
+// stall the source node.
+const valkeyCommandTimeout = 10 * time.Second
+
 // clientOption returns the credentials and TLS settings for connecting to
 // valkey; the caller fills in the addresses.
 func (r *ValkeyReconciler) clientOption(ctx context.Context, valkey *hyperv1.Valkey) (valkeyClient.ClientOption, error) {
 	logger := log.FromContext(ctx)
 
-	opt := valkeyClient.ClientOption{}
+	opt := valkeyClient.ClientOption{
+		// Spelled out rather than left to the library's defaults: a node
+		// that stops answering must fail the command, not hang the reconcile
+		// (whose context has no deadline) and every Valkey queued behind it.
+		Dialer:           net.Dialer{Timeout: valkeyDialTimeout},
+		ConnWriteTimeout: valkeyCommandTimeout,
+	}
 	if !valkey.Spec.AnonymousAuth {
 		var err error
 		opt.Password, err = r.GetPassword(ctx, valkey)
