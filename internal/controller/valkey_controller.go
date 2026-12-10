@@ -2922,28 +2922,9 @@ func (r *ValkeyReconciler) exporter(valkey *hyperv1.Valkey) corev1.Container {
 		},
 	}
 	if !valkey.Spec.AnonymousAuth {
-		container.Env = append(container.Env, corev1.EnvVar{
-			Name: "VALKEY_PASSWORD",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					Key: getServicePasswordKey(valkey),
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: getServicePasswordName(valkey),
-					},
-				},
-			},
-		})
-		container.Env = append(container.Env, corev1.EnvVar{
-			Name: "REDIS_PASSWORD",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					Key: getServicePasswordKey(valkey),
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: getServicePasswordName(valkey),
-					},
-				},
-			},
-		})
+		container.Env = append(container.Env,
+			authPasswordEnv(valkey, "VALKEY_PASSWORD"),
+			authPasswordEnv(valkey, "REDIS_PASSWORD"))
 	}
 	if valkey.Spec.TLS {
 		container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{
@@ -3494,28 +3475,9 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, authConfVolume(valkey))
 		sts.Spec.Template.Spec.Containers[0].VolumeMounts = append(sts.Spec.Template.Spec.Containers[0].VolumeMounts,
 			corev1.VolumeMount{Name: authConfVolumeName, MountPath: authConfMountPath, ReadOnly: true})
-		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{
-			Name: "REDISCLI_AUTH",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					Key: getServicePasswordKey(valkey),
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: getServicePasswordName(valkey),
-					},
-				},
-			},
-		})
-		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{
-			Name: "VALKEY_PASSWORD",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					Key: getServicePasswordKey(valkey),
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: getServicePasswordName(valkey),
-					},
-				},
-			},
-		})
+		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env,
+			authPasswordEnv(valkey, "REDISCLI_AUTH"),
+			authPasswordEnv(valkey, "VALKEY_PASSWORD"))
 	}
 	if valkey.Spec.ExternalAccess != nil && valkey.Spec.ExternalAccess.Enabled {
 		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{
@@ -3560,11 +3522,17 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		sts.Spec.Template.Labels = mergeLabels(sts.Spec.Template.Labels, existingSts.Spec.Selector.MatchLabels)
 	}
 
+	// A live template from an operator before auth.conf is compared
+	// against the desired one in that older form (see legacyAuthTemplate).
+	want := &sts.Spec.Template
+	if usesAuthConf(want) && !usesAuthConf(&existingSts.Spec.Template) {
+		want = legacyAuthTemplate(valkey, want)
+	}
 	updateReasons := make([]string, 0)
-	if !cmp.Equal(existingSts.Spec.Template.Spec.Containers[0].Env, sts.Spec.Template.Spec.Containers[0].Env) {
+	if !cmp.Equal(existingSts.Spec.Template.Spec.Containers[0].Env, want.Spec.Containers[0].Env) {
 		updateReasons = append(updateReasons, "env")
 	}
-	if commandChanged(existingSts.Spec.Template.Spec.Containers[0].Command, sts.Spec.Template.Spec.Containers[0].Command) {
+	if !slices.Equal(existingSts.Spec.Template.Spec.Containers[0].Command, want.Spec.Containers[0].Command) {
 		updateReasons = append(updateReasons, "command")
 	}
 	if !equality.Semantic.DeepEqual(existingSts.Spec.Template.Spec.Containers[0].Resources, sts.Spec.Template.Spec.Containers[0].Resources) {
@@ -3598,7 +3566,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	}
 	// sts already carries the exporter when it is wanted (it was added
 	// above); note when it is added, removed or changed.
-	if reason := exporterChange(existingSts.Spec.Template.Spec.Containers, sts.Spec.Template.Spec.Containers); reason != "" {
+	if reason := exporterChange(existingSts.Spec.Template.Spec.Containers, want.Spec.Containers); reason != "" {
 		updateReasons = append(updateReasons, reason)
 	}
 	if !equality.Semantic.DeepEqual(dataEmptyDir(existingSts), dataEmptyDir(sts)) {
@@ -3625,6 +3593,14 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	}
 	if err := r.checkStorageSpec(ctx, valkey, existingSts); err != nil {
 		return err
+	}
+	if !templateChanged(updateReasons) {
+		// Nothing the operator compares in the pod template changed, so
+		// send the live one back. Otherwise a replica or retention policy
+		// update also carried any difference the comparisons above don't
+		// look at (an operator upgrade's, say) into the pods, all at once:
+		// holdRollout only paces template changes it is told about.
+		sts.Spec.Template = *existingSts.Spec.Template.DeepCopy()
 	}
 	holdRollout(valkey, existingSts, sts, updateReasons)
 	if len(updateReasons) > 0 {

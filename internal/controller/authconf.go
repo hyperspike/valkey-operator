@@ -21,6 +21,13 @@ const (
 	authConfMountPath  = "/valkey/auth"
 	authConfFile       = "auth.conf"
 	authConfPath       = authConfMountPath + "/" + authConfFile
+	// authConfPasswordKey holds the bare password next to auth.conf, for
+	// the probes and the exporter. Reading it from the same Secret as
+	// auth.conf keeps them on the password valkey-server started with: a
+	// user's own password Secret carries no operator label, so the
+	// operator is not told when it changes, and only a reconcile copies it
+	// here.
+	authConfPasswordKey = "password"
 )
 
 // authConfSecretName is the Secret holding auth.conf.
@@ -65,7 +72,10 @@ func (r *ValkeyReconciler) upsertAuthConf(ctx context.Context, valkey *hyperv1.V
 	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, secret, func() error {
 		secret.Labels = mergeLabels(secret.Labels, labels(valkey))
 		secret.Type = corev1.SecretTypeOpaque
-		secret.Data = map[string][]byte{authConfFile: []byte(renderAuthConf(password))}
+		secret.Data = map[string][]byte{
+			authConfFile:        []byte(renderAuthConf(password)),
+			authConfPasswordKey: []byte(password),
+		}
 		return controllerutil.SetControllerReference(valkey, secret, r.Scheme)
 	})
 	if err != nil {
@@ -104,11 +114,48 @@ func legacyAuthCommand(cmd []string) []string {
 	return out
 }
 
-// commandChanged reports whether the live command differs from the desired
-// one. A live command that differs only by taking the password on the
-// command line does not count: switching to auth.conf alone would restart
-// every pod of every password-protected Valkey on the operator's upgrade.
-// It moves to auth.conf with the next rollout that has another reason.
-func commandChanged(live, desired []string) bool {
-	return !slices.Equal(live, desired) && !slices.Equal(live, legacyAuthCommand(desired))
+// authPasswordEnv is an environment variable holding the password, read from
+// the auth.conf Secret so it always matches what valkey-server loaded.
+func authPasswordEnv(valkey *hyperv1.Valkey, name string) corev1.EnvVar {
+	return corev1.EnvVar{
+		Name: name,
+		ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+			Key:                  authConfPasswordKey,
+			LocalObjectReference: corev1.LocalObjectReference{Name: authConfSecretName(valkey)},
+		}},
+	}
+}
+
+// usesAuthConf reports whether a pod template mounts the auth.conf Secret.
+func usesAuthConf(t *corev1.PodTemplateSpec) bool {
+	return slices.ContainsFunc(t.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == authConfVolumeName })
+}
+
+// legacyAuthTemplate is the desired pod template as operators before
+// auth.conf wrote it: the password on valkey-server's command line, and the
+// probes and exporter reading it from the Valkey's password Secret. A live
+// template from such an operator is compared against this form, so moving to
+// auth.conf alone is no reason to restart every pod of every
+// password-protected Valkey on the operator's upgrade. It moves with the next
+// rollout that has another reason.
+func legacyAuthTemplate(valkey *hyperv1.Valkey, desired *corev1.PodTemplateSpec) *corev1.PodTemplateSpec {
+	t := desired.DeepCopy()
+	t.Spec.Volumes = slices.DeleteFunc(t.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == authConfVolumeName })
+	for i := range t.Spec.Containers {
+		c := &t.Spec.Containers[i]
+		c.VolumeMounts = slices.DeleteFunc(c.VolumeMounts, func(m corev1.VolumeMount) bool { return m.Name == authConfVolumeName })
+		for j := range c.Env {
+			ref := c.Env[j].ValueFrom
+			if ref == nil || ref.SecretKeyRef == nil ||
+				ref.SecretKeyRef.Name != authConfSecretName(valkey) || ref.SecretKeyRef.Key != authConfPasswordKey {
+				continue
+			}
+			ref.SecretKeyRef.Name = getServicePasswordName(valkey)
+			ref.SecretKeyRef.Key = getServicePasswordKey(valkey)
+		}
+	}
+	if len(t.Spec.Containers) > 0 {
+		t.Spec.Containers[0].Command = legacyAuthCommand(t.Spec.Containers[0].Command)
+	}
+	return t
 }

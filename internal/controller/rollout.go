@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +40,12 @@ var nonTemplateReasons = map[string]bool{
 	"pvcRetentionPolicy": true,
 }
 
+// templateChanged reports whether any of the update reasons changes the pod
+// template.
+func templateChanged(reasons []string) bool {
+	return slices.ContainsFunc(reasons, func(r string) bool { return !nonTemplateReasons[r] })
+}
+
 // gatedRollout reports whether the operator paces template rollouts itself:
 // for every cluster, and for a standalone server whose data is on an emptyDir.
 func gatedRollout(valkey *hyperv1.Valkey) bool {
@@ -54,14 +61,7 @@ func holdRollout(valkey *hyperv1.Valkey, existing, desired *appsv1.StatefulSet, 
 		return
 	}
 	desired.Spec.UpdateStrategy = *existing.Spec.UpdateStrategy.DeepCopy()
-	templateChanged := false
-	for _, r := range reasons {
-		if !nonTemplateReasons[r] {
-			templateChanged = true
-			break
-		}
-	}
-	if !templateChanged {
+	if !templateChanged(reasons) {
 		return
 	}
 	partition := int32(0)
