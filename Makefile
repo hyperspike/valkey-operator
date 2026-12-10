@@ -3,6 +3,8 @@ REGISTRY ?= ghcr.io/hyperspike
 IMG_CONTROLLER ?= $(REGISTRY)/valkey-operator:$(VERSION)
 IMG_SIDECAR ?= $(REGISTRY)/valkey-sidecar:$(VERSION)
 IMG_VALKEY ?= $(REGISTRY)/valkey:$(VALKEY_VERSION)
+# The delve debug image (make docker-build-debug) is for local clusters only.
+IMG_DEBUG ?= valkey-operator-debug:$(VERSION)
 # ENVTEST_K8S_VERSION refers to the version of kubebuilder assets to be downloaded by envtest binary.
 
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
@@ -39,6 +41,7 @@ ENVTEST_K8S_VERSION ?= 1.37.0
 CILIUM_VERSION ?= 1.20.5
 CERTMANAGER_VERSION ?= v1.21.3
 VALKEY_VERSION ?= 9.2.1
+DELVE_VERSION ?= v1.27.2
 
 V ?= 0
 ifeq ($(V), 1)
@@ -214,6 +217,35 @@ deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in
 .PHONY: undeploy
 undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
 	$(KUSTOMIZE) build config/default | $(KUBECTL) delete --ignore-not-found=$(ignore-not-found) -f -
+
+##@ Debug
+
+# The debug targets run the manager under delve, see docs/debugging.md.
+# On Apple silicon set GOARCH=arm64 to match the cluster's nodes.
+MINIKUBE_PROFILE ?= north
+
+manager-debug: manifests generate fmt vet ## Build the manager with optimizations off and symbols kept, for delve.
+	$QCGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) $(GO) build $(VV) \
+		-gcflags all="-N -l" \
+		-ldflags "-X main.BuildDate=$(DATE) -X main.Version=$(VERSION) -X main.Commit=$(SHA) \
+			-X $(PKG)/cfg.DefaultSidecarImage=$(IMG_SIDECAR) -X $(PKG)/cfg.DefaultValkeyImage=$(IMG_VALKEY)" \
+		-o $@ ./cmd/manager/
+
+.PHONY: docker-build-debug
+docker-build-debug: manager-debug ## Build the delve debug image (IMG_DEBUG).
+	$(CONTAINER_TOOL) build --platform linux/$(GOARCH) -t $(IMG_DEBUG) --build-arg DELVE_VERSION=$(DELVE_VERSION) -f Dockerfile.debug .
+
+.PHONY: minikube-load-debug
+minikube-load-debug: docker-build-debug ## Build the debug image and load it into minikube profile MINIKUBE_PROFILE.
+	$Qminikube -p $(MINIKUBE_PROFILE) image load $(IMG_DEBUG)
+
+.PHONY: deploy-debug
+deploy-debug: manifests kustomize ## Deploy the manager under delve, using IMG_DEBUG. The cluster must already have the image (see minikube-load-debug).
+	$(KUSTOMIZE) build config/debug | sed 's|image: controller-debug:latest|image: $(IMG_DEBUG)|' | $(KUBECTL) apply -f -
+
+.PHONY: debug-port-forward
+debug-port-forward: ## Forward localhost:2345 to the manager's delve server.
+	$(KUBECTL) -n valkey-operator-system port-forward deploy/valkey-operator-controller-manager 2345:2345
 
 ##@ Quickstart
 

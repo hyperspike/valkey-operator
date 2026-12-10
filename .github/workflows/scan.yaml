@@ -30,6 +30,9 @@ jobs:
     - uses: hadolint/hadolint-action@v3.5.0
       with:
         dockerfile: Dockerfile.sidecar
+    - uses: hadolint/hadolint-action@v3.5.0
+      with:
+        dockerfile: Dockerfile.debug
   gosec:
     runs-on: ubuntu-26.04
     steps:

@@ -411,6 +411,9 @@ cosign verify ghcr.io/hyperspike/valkey-operator:$LATEST  --certificate-oidc-iss
 
 More information can be found via the [Kubebuilder Documentation](https://book.kubebuilder.io/introduction.html)
 
+To step through the operator with delve in a local cluster, see
+[docs/debugging.md](docs/debugging.md).
+
 Spool up a local cluster:
 
 ```sh
