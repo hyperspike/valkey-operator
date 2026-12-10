@@ -47,6 +47,7 @@ import (
 	valkeyClient "github.com/valkey-io/valkey-go"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -224,6 +225,9 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 	if err = r.upsertServiceAccount(ctx, valkey); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err = r.reconcileNetworkPolicy(ctx, valkey, global); err != nil {
 		return ctrl.Result{}, err
 	}
 	if global != nil {
@@ -4002,6 +4006,9 @@ func UncachedObjects() []client.Object {
 		&corev1.ServiceAccount{},
 		&appsv1.Deployment{},
 		&policyv1.PodDisruptionBudget{},
+		// Watched on metadata only (ownNetworkPolicies); reads still go
+		// straight to the API server.
+		&networkingv1.NetworkPolicy{},
 		&storagev1.StorageClass{},
 		&certv1.Certificate{},
 		&certv1.Issuer{},
@@ -4014,9 +4021,10 @@ func UncachedObjects() []client.Object {
 func (r *ValkeyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// Owning the StatefulSet means pods becoming ready (or going away) trigger
 	// a reconcile; without it a half-finished scale-up had nothing to retry it.
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&hyperv1.Valkey{}).
-		Owns(&appsv1.StatefulSet{}).
+		Owns(&appsv1.StatefulSet{})
+	return ownNetworkPolicies(b, mgr.GetRESTMapper()).
 		// A member Valkey shares its name with its ValkeyGlobal.
 		// Only spec changes (and creation and deletion) matter: the operator
 		// writes the status itself, and reacting to that would reconcile in a

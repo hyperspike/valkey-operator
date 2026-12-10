@@ -19,6 +19,7 @@ package v1
 import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -162,6 +163,13 @@ type ValkeySpec struct {
 	// External access configuration
 	// +optional
 	ExternalAccess *ExternalAccess `json:"externalAccess,omitempty"`
+
+	// NetworkPolicy has the operator write an ingress policy for the Valkey
+	// pods, so only the traffic the cluster needs gets through: the Valkey's
+	// own pods (cluster bus, replication, surge and proxy pods), the operator,
+	// clients, and Prometheus on the exporter port.
+	// +optional
+	NetworkPolicy *NetworkPolicySpec `json:"networkPolicy,omitempty"`
 
 	// Anonymous Auth.
 	//
@@ -470,6 +478,54 @@ type ExternalAccess struct {
 	ExternalDNS bool `json:"externalDNS,omitempty"`
 }
 
+// NetworkPolicyType is the kind of policy the operator writes.
+// +kubebuilder:validation:Enum=Kubernetes;Calico;Cilium
+type NetworkPolicyType string
+
+const (
+	// NetworkPolicyKubernetes writes a networking.k8s.io/v1 NetworkPolicy,
+	// which any policy-enforcing CNI honors.
+	NetworkPolicyKubernetes NetworkPolicyType = "Kubernetes"
+	// NetworkPolicyCalico writes a projectcalico.org/v3 NetworkPolicy. It
+	// needs the Calico API server.
+	NetworkPolicyCalico NetworkPolicyType = "Calico"
+	// NetworkPolicyCilium writes a cilium.io/v2 CiliumNetworkPolicy. Its
+	// selectors are cluster-aware, so a global Valkey's members in other
+	// ClusterMesh clusters are let in by label rather than from anywhere.
+	NetworkPolicyCilium NetworkPolicyType = "Cilium"
+)
+
+// NetworkPolicySpec configures the ingress policy for the Valkey pods.
+//
+// The policy always lets in the Valkey's own pods on the client and cluster
+// bus ports, and the operator's namespace on the client port. Egress is not
+// restricted. With external access of type LoadBalancer, or a global Valkey
+// (except with Cilium on ClusterMesh), the client and bus ports are open to
+// any source, since the traffic arrives from outside the cluster.
+type NetworkPolicySpec struct {
+	// Enabled turns the policy on. Turning it off deletes the policy.
+	// +kubebuilder:default:=false
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+
+	// Type is Kubernetes (the default), Calico or Cilium.
+	// +kubebuilder:default:=Kubernetes
+	// +optional
+	Type NetworkPolicyType `json:"type,omitempty"`
+
+	// Clients are the sources allowed to connect to the Valkey port (6379).
+	// Defaults to every pod in the Valkey's namespace. For Calico and Cilium
+	// the peers are translated into their selector syntax.
+	// +optional
+	Clients []networkingv1.NetworkPolicyPeer `json:"clients,omitempty"`
+
+	// Metrics are the sources allowed to scrape the exporter port (9121),
+	// which is only opened when prometheus or serviceMonitor is set.
+	// Defaults to every pod in the cluster.
+	// +optional
+	Metrics []networkingv1.NetworkPolicyPeer `json:"metrics,omitempty"`
+}
+
 // ProxySettings defines the proxy settings
 type ProxySettings struct {
 	// Image to use for the proxy
@@ -522,6 +578,12 @@ type ValkeyStatus struct {
 	// is cleared once every node runs status.persistence alone.
 	// +optional
 	PersistenceSwitch *PersistenceSwitchStatus `json:"persistenceSwitch,omitempty"`
+
+	// NetworkPolicy is the type of the network policy the operator last
+	// applied, so it can delete it when the type changes or the policy is
+	// turned off.
+	// +optional
+	NetworkPolicy NetworkPolicyType `json:"networkPolicy,omitempty"`
 
 	// Nodes is what each Valkey server last reported about itself, one
 	// entry per pod, ordered by pod ordinal. It is refreshed while the

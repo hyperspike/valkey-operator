@@ -209,6 +209,10 @@ func main() {
 		setupLog.Error(err, "failed to get global config")
 	}
 	config := cfg.Defaults()
+	config.OperatorNamespace = ns
+	if ns == "" {
+		setupLog.Info("operator namespace unknown: network policies will not let the operator reach the Valkey pods")
+	}
 	for k, v := range cfgMap.Data {
 		if k == "exporterImage" && v != "" {
 			config.SidecarImage = v

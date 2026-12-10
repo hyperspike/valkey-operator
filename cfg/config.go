@@ -22,6 +22,10 @@ type Config struct {
 	// How often a healthy Valkey is reconciled again so status.nodes picks
 	// up changes that raise no Kubernetes event; 0 turns it off.
 	NodeStatusRefresh time.Duration `json:"nodeStatusRefresh"`
+	// OperatorNamespace is the namespace the operator runs in. Network
+	// policies let it reach the Valkey pods. Empty when it runs outside the
+	// cluster.
+	OperatorNamespace string `json:"-"`
 }
 
 func Defaults() *Config {
