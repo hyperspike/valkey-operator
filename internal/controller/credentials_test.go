@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -48,5 +50,40 @@ func TestCachedClientOption(t *testing.T) {
 	}
 	if opt, _ := r.cachedClientOption(ctx, vk); opt.InitAddress != nil {
 		t.Fatal("a caller's address leaked into the cache")
+	}
+}
+
+// A global Valkey reads its home claims from several goroutines at once;
+// they share the cache safely and still read the Secret once.
+func TestCachedClientOptionConcurrent(t *testing.T) {
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"}}
+	r, c := hibernationFixture(t, vk)
+	if err := c.Create(context.Background(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"},
+		Data: map[string][]byte{"password": []byte("hunter2")}}); err != nil {
+		t.Fatal(err)
+	}
+	var reads atomic.Int32
+	r.Client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, o ...client.GetOption) error {
+			if _, ok := obj.(*corev1.Secret); ok {
+				reads.Add(1)
+			}
+			return cl.Get(ctx, key, obj, o...)
+		},
+	})
+	ctx := withCredentialCache(context.Background())
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if opt, err := r.cachedClientOption(ctx, vk); err != nil || opt.Password != "hunter2" {
+				t.Errorf("opt = %+v, err = %v", opt, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := reads.Load(); n != 1 {
+		t.Fatalf("%d Secret reads, want 1", n)
 	}
 }

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"sync"
 
 	valkeyClient "github.com/valkey-io/valkey-go"
 
@@ -13,8 +14,11 @@ type credentialCacheKey struct{}
 // credentialCache keeps the client options (the password and the CA pool)
 // for the rest of a reconcile, which dials every pod, often more than once:
 // without it each dial read the password Secret, the Certificate and the CA
-// Secret again.
+// Secret again. The reads of a global Valkey's home claims fan out over
+// goroutines, so the cache is locked; holding the lock while it is filled
+// keeps that to one read too.
 type credentialCache struct {
+	mu  sync.Mutex
 	opt *valkeyClient.ClientOption
 }
 
@@ -28,17 +32,20 @@ func withCredentialCache(ctx context.Context) context.Context {
 // reconcile. Each caller gets its own copy, and its own TLS config.
 func (r *ValkeyReconciler) cachedClientOption(ctx context.Context, valkey *hyperv1.Valkey) (valkeyClient.ClientOption, error) {
 	c, _ := ctx.Value(credentialCacheKey{}).(*credentialCache)
-	if c != nil && c.opt != nil {
+	if c == nil {
+		return r.clientOption(ctx, valkey)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.opt != nil {
 		return copyClientOption(*c.opt), nil
 	}
 	opt, err := r.clientOption(ctx, valkey)
 	if err != nil {
 		return opt, err
 	}
-	if c != nil {
-		kept := copyClientOption(opt)
-		c.opt = &kept
-	}
+	kept := copyClientOption(opt)
+	c.opt = &kept
 	return opt, nil
 }
 
