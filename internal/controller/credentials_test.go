@@ -2,9 +2,11 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -85,5 +87,22 @@ func TestCachedClientOptionConcurrent(t *testing.T) {
 	wg.Wait()
 	if n := reads.Load(); n != 1 {
 		t.Fatalf("%d Secret reads, want 1", n)
+	}
+}
+
+// A caller waiting for another's read of the credentials gives up when its
+// own context ends, as each home-claim read's short timeout expects.
+func TestCachedClientOptionWaitHonorsContext(t *testing.T) {
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"}}
+	r, _ := hibernationFixture(t, vk)
+	ctx := withCredentialCache(context.Background())
+	c := ctx.Value(credentialCacheKey{}).(*credentialCache)
+	c.lock <- struct{}{} // a slow first reader holds the lock
+	defer func() { <-c.lock }()
+
+	wctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if _, err := r.cachedClientOption(wctx, vk); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want the waiter's deadline", err)
 	}
 }
