@@ -47,6 +47,7 @@ import (
 	valkeyClient "github.com/valkey-io/valkey-go"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -224,6 +225,9 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 	if err = r.upsertServiceAccount(ctx, valkey); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err = r.reconcileNetworkPolicy(ctx, valkey, global); err != nil {
 		return ctrl.Result{}, err
 	}
 	if global != nil {
@@ -4002,6 +4006,7 @@ func UncachedObjects() []client.Object {
 		&corev1.ServiceAccount{},
 		&appsv1.Deployment{},
 		&policyv1.PodDisruptionBudget{},
+		&networkingv1.NetworkPolicy{},
 		&storagev1.StorageClass{},
 		&certv1.Certificate{},
 		&certv1.Issuer{},

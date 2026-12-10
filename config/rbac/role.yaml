@@ -102,6 +102,18 @@ rules:
   - list
   - watch
 - apiGroups:
+  - cilium.io
+  resources:
+  - ciliumnetworkpolicies
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
   - hyperspike.io
   resources:
   - valkeyglobals
@@ -163,6 +175,19 @@ rules:
   - multicluster.x-k8s.io
   resources:
   - serviceexports
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - networking.k8s.io
+  - projectcalico.org
+  resources:
+  - networkpolicies
   verbs:
   - create
   - delete

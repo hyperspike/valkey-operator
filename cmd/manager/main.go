@@ -209,6 +209,7 @@ func main() {
 		setupLog.Error(err, "failed to get global config")
 	}
 	config := cfg.Defaults()
+	config.OperatorNamespace = ns
 	for k, v := range cfgMap.Data {
 		if k == "exporterImage" && v != "" {
 			config.SidecarImage = v
