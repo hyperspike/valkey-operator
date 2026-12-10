@@ -1,0 +1,16 @@
+# Debug image for the manager: delve plus a manager built with optimizations
+# off and symbols kept (make manager-debug). Not for production. See
+# docs/debugging.md.
+FROM golang:1.27 AS delve
+ARG DELVE_VERSION=v1.27.2
+RUN CGO_ENABLED=0 go install github.com/go-delve/delve/cmd/dlv@${DELVE_VERSION}
+
+FROM gcr.io/distroless/static:nonroot
+COPY --from=delve /go/bin/dlv /dlv
+COPY manager-debug /manager
+USER 65532:65532
+EXPOSE 2345
+
+# --continue starts the manager right away, so it reconciles before a client
+# attaches. --accept-multiclient keeps it running when the client disconnects.
+ENTRYPOINT ["/dlv", "exec", "/manager", "--headless", "--listen=:2345", "--api-version=2", "--accept-multiclient", "--continue", "--"]

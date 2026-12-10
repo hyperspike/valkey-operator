@@ -33,6 +33,7 @@ go.work
 blank.yaml
 cilium/
 /manager
+/manager-debug
 /sidecar
 valkey-operator/
 valkey-operator-*.tgz

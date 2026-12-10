@@ -1,0 +1,39 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: controller-manager
+  namespace: system
+spec:
+  template:
+    spec:
+      containers:
+      - name: manager
+        image: controller-debug:latest
+        imagePullPolicy: IfNotPresent
+        command:
+        - /dlv
+        args:
+        - exec
+        - /manager
+        - --headless
+        - --listen=:2345
+        - --api-version=2
+        - --accept-multiclient
+        - --continue
+        - --
+        - --leader-elect=false
+        - --health-probe-bind-address=:8081
+        ports:
+        - containerPort: 2345
+          name: dlv
+          protocol: TCP
+        # A breakpoint stops the health endpoint too, so the liveness probe
+        # would restart the pod mid-session.
+        livenessProbe: null
+        resources:
+          limits:
+            cpu: "1"
+            memory: 512Mi
+          requests:
+            cpu: 10m
+            memory: 128Mi

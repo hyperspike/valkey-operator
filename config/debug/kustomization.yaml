@@ -1,0 +1,10 @@
+# Deploys the manager under delve. `make deploy-debug` replaces the
+# controller-debug:latest image with $(IMG_DEBUG). See docs/debugging.md.
+resources:
+- ../default
+
+patches:
+- path: manager_debug_patch.yaml
+  target:
+    kind: Deployment
+    name: controller-manager
