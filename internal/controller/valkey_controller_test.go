@@ -519,6 +519,21 @@ var _ = Describe("Valkey Controller", func() {
 					Image: &hyperspikeiov1.ModuleImage{Reference: "example.com/bloom:1", PullPolicy: "Sometimes"},
 				}},
 			}, "Unsupported value"),
+			Entry("module image path naming the image root", "vk-val-14", hyperspikeiov1.ValkeySpec{
+				Modules: []hyperspikeiov1.ModuleConfig{{
+					Path:  "lib/..",
+					Image: &hyperspikeiov1.ModuleImage{Reference: "example.com/bloom:1"},
+				}},
+			}, "path must name a file in the image"),
+			Entry("module image path of /", "vk-val-15", hyperspikeiov1.ValkeySpec{
+				Modules: []hyperspikeiov1.ModuleConfig{{
+					Path:  "/",
+					Image: &hyperspikeiov1.ModuleImage{Reference: "example.com/bloom:1"},
+				}},
+			}, "path must name a file in the image"),
+			Entry("directory-like path without an image", "vk-val-16", hyperspikeiov1.ValkeySpec{
+				Modules: []hyperspikeiov1.ModuleConfig{{Path: "/usr/lib/valkey/.."}},
+			}, ""),
 		)
 
 		It("mounts module images and rolls the pods when one changes", func() {

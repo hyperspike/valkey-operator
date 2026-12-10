@@ -1430,6 +1430,11 @@ spec:
                   required:
                   - path
                   type: object
+                  x-kubernetes-validations:
+                  - message: with image, path must name a file in the image, not a
+                      directory such as / or ..
+                    rule: '!has(self.image) || !(self.path in [''.'', ''..''] || self.path.endsWith(''/'')
+                      || self.path.endsWith(''/.'') || self.path.endsWith(''/..''))'
                 type: array
                 x-kubernetes-list-type: atomic
               networkPolicy:

@@ -132,7 +132,7 @@ func (r *ValkeyReconciler) startSurge(ctx context.Context, valkey *hyperv1.Valke
 		return err
 	}
 	if err := r.Create(ctx, sts); err != nil && !apierrors.IsAlreadyExists(err) {
-		return err
+		return r.moduleImageError(valkey, err)
 	}
 	why := "so every shard can fail over during the rollout"
 	if resources.ReplicaCount(valkey) > 0 {

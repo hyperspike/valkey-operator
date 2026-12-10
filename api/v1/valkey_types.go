@@ -452,6 +452,7 @@ const (
 )
 
 // ModuleConfig defines a Valkey module to load at startup.
+// +kubebuilder:validation:XValidation:rule="!has(self.image) || !(self.path in ['.', '..'] || self.path.endsWith('/') || self.path.endsWith('/.') || self.path.endsWith('/..'))",message="with image, path must name a file in the image, not a directory such as / or .."
 type ModuleConfig struct {
 	// Path to the module shared library. Without image, it is a path in
 	// the Valkey image. With image, it is a path inside that image.

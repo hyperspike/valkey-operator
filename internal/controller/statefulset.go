@@ -64,7 +64,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		sts.Annotations = r.appliedAnnotations(valkey)
 		setUserConfigShape(sts, resources.UserConfigShape(valkey))
 		if _, err := r.applyChild(ctx, valkey, sts); err != nil {
-			return err
+			return r.moduleImageError(valkey, err)
 		}
 		if t := trackerFrom(ctx); t != nil {
 			t.rolloutPods = ptr.To(int32(0))
@@ -94,7 +94,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	quiet.Spec.Template = *quietTemplate(valkey, &existing.Spec.Template, &sts.Spec.Template)
 	stored, err := r.dryRunApply(ctx, existing, quiet)
 	if err != nil {
-		return err
+		return r.moduleImageError(valkey, err)
 	}
 	wait, applied := "", false
 	if equality.Semantic.DeepEqual(stored.Spec.Template, existing.Spec.Template) {
@@ -141,7 +141,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		sessionFrom(ctx).changed()
 	}
 	if _, err := r.applyChild(ctx, valkey, sts); err != nil {
-		return err
+		return r.moduleImageError(valkey, err)
 	}
 	applied = true
 	// Only now is it what the pods are made from.
