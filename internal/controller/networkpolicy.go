@@ -435,13 +435,13 @@ func ownNetworkPolicies(b *builder.Builder, mapper meta.RESTMapper) *builder.Bui
 	return b
 }
 
-// networkPolicyObject returns an empty object of the type's kind, named
-// after the Valkey.
 // networkPolicyTypes is every type of policy the operator can create.
 var networkPolicyTypes = []hyperv1.NetworkPolicyType{
 	hyperv1.NetworkPolicyKubernetes, hyperv1.NetworkPolicyCalico, hyperv1.NetworkPolicyCilium,
 }
 
+// networkPolicyObject returns an empty object of the type's kind, named
+// after the Valkey.
 func networkPolicyObject(valkey *hyperv1.Valkey, t hyperv1.NetworkPolicyType) client.Object {
 	om := metav1.ObjectMeta{Name: valkey.Name, Namespace: valkey.Namespace}
 	switch t {
