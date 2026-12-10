@@ -128,6 +128,11 @@ func setStandardConditions(valkey *hyperv1.Valkey, t *statusTracker, rerr error)
 		valkey.Status.Ready = false
 		set(hyperv1.ValkeyConditionDegraded, metav1.ConditionTrue, "InvalidSpec", t.invalid)
 		set(hyperv1.ValkeyConditionReady, metav1.ConditionFalse, "InvalidSpec", t.invalid)
+		// Nothing was checked or changed for this generation, so no older
+		// Available or Progressing may pass for its outcome. The pods may
+		// still serve the last valid spec: Available is unknown, not False.
+		set(hyperv1.ValkeyConditionAvailable, metav1.ConditionUnknown, "InvalidSpec", t.invalid)
+		set(hyperv1.ValkeyConditionProgressing, metav1.ConditionFalse, "InvalidSpec", t.invalid)
 		return
 	}
 

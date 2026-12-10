@@ -89,10 +89,19 @@ func TestSetStandardConditions(t *testing.T) {
 		t.Errorf("Progressing = %+v", c)
 	}
 
-	// An invalid spec.
+	// An invalid spec, after a healthy reconcile: none of the healthy
+	// conditions may remain.
 	v = newValkey()
 	v.Status.Ready = true
+	setStandardConditions(v, &statusTracker{}, nil)
+	v.Generation++
 	setStandardConditions(v, &statusTracker{invalid: "shards must be at least 1"}, nil)
+	if c := condition(t, v, hyperv1.ValkeyConditionAvailable); c.Status != metav1.ConditionUnknown || c.Reason != "InvalidSpec" {
+		t.Errorf("Available = %+v", c)
+	}
+	if c := condition(t, v, hyperv1.ValkeyConditionProgressing); c.Status != metav1.ConditionFalse || c.Reason != "InvalidSpec" {
+		t.Errorf("Progressing = %+v", c)
+	}
 	if v.Status.Ready {
 		t.Error("status.ready kept with an invalid spec")
 	}
