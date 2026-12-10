@@ -31,7 +31,7 @@ const (
 )
 
 // authConfSecretName is the Secret holding auth.conf. The dot keeps it
-// apart from every other Valkey's objects: a Valkey's own name is a DNS-1035
+// apart from every other Valkey's objects: a Valkey's own name is a DNS-1123
 // label (validateValkeySpec), which has none. With a dash, the auth.conf of
 // Valkey "cache" would be the password Secret of a Valkey "cache-auth-conf".
 func authConfSecretName(valkey *hyperv1.Valkey) string {

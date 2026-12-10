@@ -107,12 +107,14 @@ func TestLegacyAuthTemplate(t *testing.T) {
 	}
 }
 
-// A name that cannot name a Service is an invalid spec, caught before any
+// A name that is not a DNS-1123 label is an invalid spec, caught before any
 // child is created. A dotted name is one, which is what keeps
-// authConfSecretName from naming another Valkey's password Secret.
+// authConfSecretName from naming another Valkey's password Secret. A leading
+// digit is not: RelaxedServiceNameValidation lets a Service have one, and an
+// existing Valkey named so must not stop being reconciled.
 func TestValidateValkeySpecName(t *testing.T) {
 	r := &ValkeyReconciler{GlobalConfig: &globalcfg.Config{Nodes: 3, ValkeyImage: "valkey:test"}}
-	for name, ok := range map[string]bool{"cache": true, "cache-auth-conf": true, "cache.auth-conf": false, "1cache": false} {
+	for name, ok := range map[string]bool{"cache": true, "cache-auth-conf": true, "cache.auth-conf": false, "1cache": true, "Cache": false} {
 		vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: name}}
 		if err := r.validateValkeySpec(vk); (err == nil) != ok {
 			t.Errorf("%q: err = %v, want ok %v", name, err, ok)

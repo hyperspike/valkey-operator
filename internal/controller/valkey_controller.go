@@ -469,10 +469,14 @@ func podCount(valkey *hyperv1.Valkey) int32 {
 }
 
 func (r *ValkeyReconciler) validateValkeySpec(valkey *hyperv1.Valkey) error {
-	// The Valkey's Service carries its name, so only a DNS-1035 label can
-	// work at all. Checked first, before anything is created: the names of
-	// the children rely on it, as authConfSecretName does.
-	if errs := k8svalidation.IsDNS1035Label(valkey.Name); len(errs) > 0 {
+	// The Valkey's Service and pods carry its name, so it must be a DNS-1123
+	// label: no dots, at most 63 characters. Checked first, before anything
+	// is created: the names of the children rely on it, as
+	// authConfSecretName does. A leading digit is allowed: a Service can
+	// have one where RelaxedServiceNameValidation is on, and elsewhere the
+	// Service create reports it, as an error that clears if the gate is
+	// turned on.
+	if errs := k8svalidation.IsDNS1123Label(valkey.Name); len(errs) > 0 {
 		return fmt.Errorf("the name %q cannot name a Service: %s", valkey.Name, strings.Join(errs, "; "))
 	}
 	if valkey.Spec.Shards < 1 {
