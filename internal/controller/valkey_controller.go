@@ -55,6 +55,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -62,6 +63,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -3928,11 +3930,15 @@ func (r *ValkeyReconciler) setStorageCondition(ctx context.Context, valkey *hype
 	}
 }
 
-// UncachedObjects are the types the reconciler reads but never watches. The
-// manager's client reads them straight from the API server: a cached read
-// would start a cluster-wide informer for each type on first use, and while
-// that informer can't sync (missing list/watch RBAC, say) every read blocks
-// for good instead of returning an error. See #404.
+// UncachedObjects are the types the manager's client reads straight from the
+// API server. A cached read would start a cluster-wide informer for each type
+// on first use, and while that informer can't sync (missing list/watch RBAC,
+// say) every read blocks for good instead of returning an error. See #404.
+//
+// Some of them are still watched (see ownedKinds): on metadata only, through
+// informers that only list the operator's own objects (see CacheByObject).
+// Reads never go through those informers, so a user's Secret, which carries
+// none of the operator's labels, is still found.
 func UncachedObjects() []client.Object {
 	return []client.Object{
 		&corev1.Pod{},
@@ -3955,13 +3961,54 @@ func UncachedObjects() []client.Object {
 	}
 }
 
+// managedByLabel selects the objects the operator creates for a Valkey: every
+// one of them carries labels(valkey), which sets it.
+var managedByLabel = k8slabels.SelectorFromSet(k8slabels.Set{"app.kubernetes.io/name": Valkey})
+
+// ownedKinds are the kinds of the Valkey's children that are watched on
+// metadata only, so that a change to one (an edit, a deletion) is repaired
+// at once instead of at the next periodic reconcile.
+func ownedKinds() []client.Object {
+	return []client.Object{
+		&corev1.Service{},
+		&corev1.ConfigMap{},
+		&corev1.Secret{},
+		&policyv1.PodDisruptionBudget{},
+		&appsv1.Deployment{},
+	}
+}
+
+// CacheByObject scopes the informers of ownedKinds to the operator's own
+// objects, so the operator does not hold the metadata of every Service,
+// ConfigMap and Secret in the cluster.
+func CacheByObject() map[client.Object]cache.ByObject {
+	by := map[client.Object]cache.ByObject{}
+	for _, obj := range ownedKinds() {
+		by[obj] = cache.ByObject{Label: managedByLabel}
+	}
+	return by
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *ValkeyReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	// Owning the StatefulSet means pods becoming ready (or going away) trigger
-	// a reconcile; without it a half-finished scale-up had nothing to retry it.
+	// Only spec (generation), label and annotation changes of the Valkey
+	// itself trigger a reconcile. Its status, which the reconcile writes,
+	// does not: reacting to that would reconcile again after every write.
+	// Annotations carry requests such as hibernation; labels are copied to
+	// the children.
 	b := ctrl.NewControllerManagedBy(mgr).
-		For(&hyperv1.Valkey{}).
+		For(&hyperv1.Valkey{}, builder.WithPredicates(predicate.Or(
+			predicate.GenerationChangedPredicate{},
+			predicate.AnnotationChangedPredicate{},
+			predicate.LabelChangedPredicate{},
+		))).
+		// Owning the StatefulSet means pods becoming ready (or going away)
+		// trigger a reconcile; without it a half-finished scale-up had
+		// nothing to retry it.
 		Owns(&appsv1.StatefulSet{})
+	for _, obj := range ownedKinds() {
+		b = b.Owns(obj, builder.OnlyMetadata)
+	}
 	return ownNetworkPolicies(b, mgr.GetRESTMapper()).
 		// A member Valkey shares its name with its ValkeyGlobal.
 		// Only spec changes (and creation and deletion) matter: the operator
