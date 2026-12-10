@@ -23,6 +23,9 @@ spec:
         - --
         - --leader-elect=false
         - --health-probe-bind-address=:8081
+        # These args replace the default overlay's, which add this one: the
+        # metrics Service and the container port point at 8443.
+        - --metrics-bind-address=:8443
         ports:
         - containerPort: 2345
           name: dlv
@@ -30,6 +33,10 @@ spec:
         # A breakpoint stops the health endpoint too, so the liveness probe
         # would restart the pod mid-session.
         livenessProbe: null
+        # delve may write (its history, a core dump), which the default's
+        # read-only root would refuse. Debug clusters only.
+        securityContext:
+          readOnlyRootFilesystem: false
         resources:
           limits:
             cpu: "1"
