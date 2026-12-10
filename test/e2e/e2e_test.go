@@ -663,7 +663,7 @@ var _ = Describe("valkey-operator", Ordered, func() {
 		}
 	})
 
-	It("applies its own CRD at startup", func() {
+	It("applies its own CRD at startup", Label("pr"), func() {
 		crd, err := kubectl("get", "crd", "valkeys.hyperspike.io", "-o",
 			`jsonpath={.metadata.annotations.hyperspike\.io/operator-version} {.metadata.managedFields[*].manager}`)
 		Expect(err).NotTo(HaveOccurred())
@@ -672,7 +672,7 @@ var _ = Describe("valkey-operator", Ordered, func() {
 		Expect(f[1:]).To(ContainElement("valkey-operator"))
 	})
 
-	It("forms a cluster from an unlabeled CR", func() {
+	It("forms a cluster from an unlabeled CR", Label("pr"), func() {
 		manifest := fmt.Sprintf(`apiVersion: hyperspike.io/v1
 kind: Valkey
 metadata:
@@ -699,7 +699,72 @@ spec:
 		expectAllKeys(password())
 	})
 
-	It("keeps every key when scaling up", func() {
+	It("reports its status through observedGeneration and conditions", Label("pr"), func() {
+		gen, err := kubectl("get", "valkey", clusterName, "-o", "jsonpath={.metadata.generation}")
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func(g Gomega) {
+			out, err := kubectl("get", "valkey", clusterName, "-o", `jsonpath={.status.observedGeneration} `+
+				`{.status.conditions[?(@.type=="Ready")].status} `+
+				`{.status.conditions[?(@.type=="Available")].status} `+
+				`{.status.conditions[?(@.type=="Progressing")].status} `+
+				`{.status.conditions[?(@.type=="Degraded")].status}`)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(strings.Fields(out)).To(Equal([]string{gen, "True", "True", "False", "False"}), out)
+		}, 2*time.Minute, 5*time.Second).Should(Succeed())
+		_, err = kubectl("wait", "valkey/"+clusterName, "--for=condition=Ready", "--timeout=10s")
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	// The operator writes the status only when it changes, its own status
+	// writes don't reconcile it again, and it doesn't rewrite children that
+	// already match: a settled cluster's objects keep their resourceVersions.
+	It("leaves a settled cluster's objects alone", Label("pr"), func() {
+		rvs := func() string {
+			var b strings.Builder
+			for _, obj := range []string{"valkey/" + clusterName, "service/" + clusterName, "configmap/" + clusterName,
+				"secret/" + clusterName + "-auth-conf", "sts/" + clusterName, "pdb/" + clusterName} {
+				rv, err := kubectl("get", obj, "-o", "jsonpath={.metadata.resourceVersion}")
+				Expect(err).NotTo(HaveOccurred(), obj)
+				fmt.Fprintf(&b, "%s=%s ", obj, rv)
+			}
+			return b.String()
+		}
+		// An annotation is a trigger the watch keeps: the reconcile it starts
+		// must settle again.
+		_, err := kubectl("annotate", "valkey", clusterName, "e2e.hyperspike.io/poke="+strconv.FormatInt(time.Now().UnixNano(), 10), "--overwrite")
+		Expect(err).NotTo(HaveOccurred())
+		time.Sleep(20 * time.Second)
+		before := rvs()
+		Consistently(rvs, 30*time.Second, 5*time.Second).Should(Equal(before))
+	})
+
+	It("repairs a deleted child at once", Label("pr"), func() {
+		uid, err := kubectl("get", "service", clusterName, "-o", "jsonpath={.metadata.uid}")
+		Expect(err).NotTo(HaveOccurred())
+		_, err = kubectl("delete", "service", clusterName, "--wait=true")
+		Expect(err).NotTo(HaveOccurred())
+		// Well within the 5-minute periodic reconcile: the watch on the
+		// Service brings it back.
+		Eventually(func(g Gomega) {
+			now, err := kubectl("get", "service", clusterName, "-o", "jsonpath={.metadata.uid}")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(now).NotTo(BeEmpty())
+			g.Expect(now).NotTo(Equal(uid))
+		}, 30*time.Second, 2*time.Second).Should(Succeed())
+	})
+
+	It("keeps the password off the server's command line", Label("pr"), func() {
+		pw := password()
+		cmd, err := kubectl("get", "sts", clusterName, "-o", "jsonpath={.spec.template.spec.containers[0].command}")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cmd).To(ContainSubstring("/valkey/auth/auth.conf"))
+		Expect(cmd).NotTo(ContainSubstring("PASSWORD"))
+		out, err := kubectl("exec", clusterName+"-0", "-c", "valkey", "--", "cat", "/proc/1/cmdline")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(out).NotTo(ContainSubstring(pw))
+	})
+
+	It("keeps every key when scaling up", Label("pr"), func() {
 		scaleTo(4)
 		expectAllKeys(password())
 		scaleTo(5)
@@ -707,13 +772,13 @@ spec:
 		expectNodeStatus(clusterName, 5, 0, false)
 	})
 
-	It("keeps every key when scaling down", func() {
+	It("keeps every key when scaling down", Label("pr"), func() {
 		scaleTo(3)
 		expectAllKeys(password())
 		expectNodeStatus(clusterName, 3, 0, false)
 	})
 
-	It("rolls a cluster without replicas through surge pods", func() {
+	It("rolls a cluster without replicas through surge pods", Label("pr"), func() {
 		pw := password()
 		startWriter(clusterName, pw)
 
@@ -752,7 +817,7 @@ spec:
 		Expect(eventReasons(clusterName)).NotTo(ContainSubstring("FailoverTimeout"))
 	})
 
-	It("resumes a surge rollout after the operator restarts", func() {
+	It("resumes a surge rollout after the operator restarts", Label("pr"), func() {
 		pw := password()
 		startWriter(clusterName, pw)
 		watch := watchPrimaries(clusterName, pw, 3)
@@ -872,7 +937,7 @@ spec:
 		Expect(strings.TrimSpace(out)).To(Equal("100"))
 	})
 
-	It("rolls a cluster with replicas without failing writes", func() {
+	It("rolls a cluster with replicas without failing writes", Label("pr"), func() {
 		manifest := fmt.Sprintf(`apiVersion: hyperspike.io/v1
 kind: Valkey
 metadata:
@@ -1177,7 +1242,7 @@ spec:
 		Expect(out).To(ContainSubstring("cluster_state:ok"))
 	})
 
-	It("never panics", func() {
+	It("never panics", Label("pr"), func() {
 		expectNoOperatorPanics()
 	})
 })
