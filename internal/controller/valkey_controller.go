@@ -1141,6 +1141,10 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 		}
 		promote = nil
 	}
+	// TAKEOVER needs no agreement, so it must never reach a shard whose
+	// primary may still be alive. By now every desired pod has answered, and
+	// the old primary's ID is one no pod has: its process is gone. See
+	// docs/design/takeover-and-forget.md before changing any of this.
 	if len(promote) > 0 {
 		names := make([]string, 0, len(promote))
 		for _, node := range promote {
