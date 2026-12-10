@@ -24,12 +24,20 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/util/csaupgrade"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 )
 
 // fieldManager names the operator in the managedFields of what it applies.
 const fieldManager = "valkey-operator"
+
+// legacyFieldManagers are the field managers operators before server-side
+// apply wrote the children as. Create and Update name no manager, so the API
+// server takes it from the user agent: the binary's name, "manager".
+var legacyFieldManagers = sets.New("manager")
 
 // applyOwned server-side applies obj, the operator's desired copy of a
 // child, and reports whether it had to be created.
@@ -56,6 +64,8 @@ func (r *ValkeyReconciler) applyOwned(ctx context.Context, obj client.Object) (b
 			return false, err
 		}
 		created = true
+	} else if err := r.adoptLegacyFields(ctx, existing); err != nil {
+		return false, err
 	}
 	content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
 	if err != nil {
@@ -73,4 +83,20 @@ func (r *ValkeyReconciler) applyOwned(ctx context.Context, obj client.Object) (b
 		return false, fmt.Errorf("applying %s %s: %w", gvk.Kind, client.ObjectKeyFromObject(obj), err)
 	}
 	return created, nil
+}
+
+// adoptLegacyFields hands the fields an operator before server-side apply
+// wrote to the operator's apply manager. Left with the old manager, they
+// stay owned by it, and apply only shares them: a field the operator stops
+// setting (an annotation removed from the spec, the proxy's TLS volume) was
+// never removed. Fields other controllers own are left alone.
+func (r *ValkeyReconciler) adoptLegacyFields(ctx context.Context, obj *metav1.PartialObjectMetadata) error {
+	patch, err := csaupgrade.UpgradeManagedFieldsPatch(obj, legacyFieldManagers, fieldManager)
+	if err != nil || patch == nil {
+		return err
+	}
+	if err := r.Patch(ctx, obj, client.RawPatch(types.JSONPatchType, patch)); err != nil {
+		return fmt.Errorf("adopting the fields of %s %s: %w", obj.Kind, client.ObjectKeyFromObject(obj), err)
+	}
+	return nil
 }
