@@ -1,6 +1,6 @@
 # Codebase inventory: hyperspike/valkey-operator (as of commit 60613cb, 2026-12-10)
 
-All sources are local files in the repo at /Users/dan/code/hyperspike/valkey-operator. Citations use `path:line` relative to the repo root. Line counts come from `wc -l`. Coverage numbers come from a `cover.out` in the repo root dated Dec 7, so they may be slightly out of date.
+All sources are files in this repository. Citations use `path:line` relative to the repo root. Line counts come from `wc -l`. Coverage numbers come from a `cover.out` in the repo root dated Dec 7, so they may be slightly out of date.
 
 ## Layout, versions and build
 
