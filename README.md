@@ -347,7 +347,10 @@ The policy always lets in:
 
 `clients` and `metrics` take Kubernetes `NetworkPolicyPeer`s
 (`podSelector`, `namespaceSelector`, `ipBlock`); for Calico and Cilium they
-are translated into those projects' selectors. With `externalAccess` of type
+are translated into those projects' selectors. An `ipBlock` may not match
+the same traffic everywhere: Cilium matches CIDRs only against traffic from
+outside the cluster, never pods, and Calico matches pod IPs too. Use pod and
+namespace selectors for in-cluster clients. With `externalAccess` of type
 `LoadBalancer`, or for a member of a global Valkey, 6379 and 16379 are open to
 any source, since the traffic comes through LoadBalancers or from other
 clusters. With `type: Cilium` a ClusterMesh member instead lets in the
@@ -363,6 +366,10 @@ is not restricted.
 If the cluster doesn't serve the chosen type's API, the operator emits a
 `NetworkPolicyUnsupported` warning event and keeps whatever policy it applied
 before. Changing the type replaces the policy; turning it off deletes it.
+The operator watches the policies it writes and puts back any that are
+edited or deleted. Calico and Cilium policies are only watched if their API
+was served when the operator started; otherwise a hand edit is undone at the
+next reconcile.
 
 ### Node status
 

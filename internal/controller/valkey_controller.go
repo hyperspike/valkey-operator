@@ -4006,6 +4006,8 @@ func UncachedObjects() []client.Object {
 		&corev1.ServiceAccount{},
 		&appsv1.Deployment{},
 		&policyv1.PodDisruptionBudget{},
+		// Watched on metadata only (ownNetworkPolicies); reads still go
+		// straight to the API server.
 		&networkingv1.NetworkPolicy{},
 		&storagev1.StorageClass{},
 		&certv1.Certificate{},
@@ -4019,9 +4021,10 @@ func UncachedObjects() []client.Object {
 func (r *ValkeyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// Owning the StatefulSet means pods becoming ready (or going away) trigger
 	// a reconcile; without it a half-finished scale-up had nothing to retry it.
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&hyperv1.Valkey{}).
-		Owns(&appsv1.StatefulSet{}).
+		Owns(&appsv1.StatefulSet{})
+	return ownNetworkPolicies(b, mgr.GetRESTMapper()).
 		// A member Valkey shares its name with its ValkeyGlobal.
 		// Only spec changes (and creation and deletion) matter: the operator
 		// writes the status itself, and reacting to that would reconcile in a

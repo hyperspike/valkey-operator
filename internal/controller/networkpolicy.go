@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -413,6 +414,27 @@ func sortedKeys(m map[string]string) []string {
 	return keys
 }
 
+// ownNetworkPolicies watches the network policies the operator writes, so a
+// policy that is edited or deleted by hand is put back. The watches are on
+// metadata only. Calico and Cilium policies are watched only if their API is
+// served when the operator starts: a watch on a kind the API server doesn't
+// serve would stop the manager from starting.
+func ownNetworkPolicies(b *builder.Builder, mapper meta.RESTMapper) *builder.Builder {
+	logger := log.Log.WithName("networkpolicy")
+	b = b.Owns(&networkingv1.NetworkPolicy{}, builder.OnlyMetadata)
+	for _, gvk := range []schema.GroupVersionKind{calicoPolicyGVK, ciliumPolicyGVK} {
+		if _, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version); err != nil {
+			logger.Info("not watching network policies of this kind; changes to them are undone at the next reconcile",
+				"kind", gvk.String(), "reason", err.Error())
+			continue
+		}
+		u := &unstructured.Unstructured{}
+		u.SetGroupVersionKind(gvk)
+		b = b.Owns(u, builder.OnlyMetadata)
+	}
+	return b
+}
+
 // networkPolicyObject returns an empty object of the type's kind, named
 // after the Valkey.
 func networkPolicyObject(valkey *hyperv1.Valkey, t hyperv1.NetworkPolicyType) client.Object {
@@ -473,9 +495,6 @@ func (r *ValkeyReconciler) reconcileNetworkPolicy(ctx context.Context, valkey *h
 		operatorNamespace := ""
 		if r.GlobalConfig != nil {
 			operatorNamespace = r.GlobalConfig.OperatorNamespace
-		}
-		if operatorNamespace == "" {
-			logger.Info("operator namespace unknown, the network policy does not let the operator in")
 		}
 		rules := desiredPolicyRules(valkey, global, operatorNamespace)
 		obj := networkPolicyObject(valkey, want)
