@@ -92,7 +92,14 @@ func main() {
 		"Install and upgrade the operator's CustomResourceDefinitions at startup. "+
 			"Turn it off when something else manages them, such as OLM.")
 	// Production logging (JSON, info level, stack traces on errors only);
-	// --zap-devel switches to the console format for local runs.
+	// --zap-devel switches to the console format for local runs. Unlike the
+	// sidecar's, this logger samples: past 100 copies of a message in a
+	// second it keeps every 100th. controller-runtime adds the sampler after
+	// every option given here, and only leaves it out at --zap-log-level=2 or
+	// more verbose, so that is the way to see every line. The sampler counts
+	// a message's text, not its fields, and a reconcile's backoff keeps one
+	// Valkey from logging an error that often: a line is dropped only when
+	// more than 100 reconciles log the same message within one second.
 	opts := zap.Options{
 		Development: false,
 	}
