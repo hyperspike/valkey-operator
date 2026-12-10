@@ -48,6 +48,12 @@ func TestModulePullPolicy(t *testing.T) {
 		"example.com/bloom":             corev1.PullAlways,
 		"example.com:5000/bloom":        corev1.PullAlways,
 		"example.com/bloom@sha256:abcd": corev1.PullIfNotPresent,
+		// The server decides by the tag alone, so :latest pulls even
+		// when a digest pins it.
+		"example.com/bloom:latest@sha256:abcd":      corev1.PullAlways,
+		"example.com/bloom:1@sha256:abcd":           corev1.PullIfNotPresent,
+		"example.com:5000/bloom@sha256:abcd":        corev1.PullIfNotPresent,
+		"example.com:5000/bloom:latest@sha256:abcd": corev1.PullAlways,
 	} {
 		if got := modulePullPolicy(&hyperv1.ModuleImage{Reference: ref}); got != want {
 			t.Errorf("modulePullPolicy(%q) = %s, want %s", ref, got, want)
@@ -166,4 +172,17 @@ func TestPodAnnotationsModuleImage(t *testing.T) {
 	if podAnnotations(a)[UserConfigHashAnnotation] == podAnnotations(b)[UserConfigHashAnnotation] {
 		t.Error("a module with an image hashed like one whose args spell out the image")
 	}
+
+	// Edits that render the same valkey.conf and volumes must not roll pods.
+	same := func(name string, edit func(*hyperv1.ModuleConfig)) {
+		t.Helper()
+		v := a.DeepCopy()
+		edit(&v.Spec.Modules[1])
+		if podAnnotations(v)[UserConfigHashAnnotation] != podAnnotations(a)[UserConfigHashAnnotation] {
+			t.Errorf("%s changed the config hash", name)
+		}
+	}
+	same("empty args instead of none", func(m *hyperv1.ModuleConfig) { m.Args = []string{} })
+	same("an absolute path for the same file", func(m *hyperv1.ModuleConfig) { m.Path = "/q" })
+	same("a path through ./", func(m *hyperv1.ModuleConfig) { m.Path = "./q" })
 }

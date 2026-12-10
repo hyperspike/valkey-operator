@@ -66,6 +66,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		if _, err := r.applyChild(ctx, valkey, sts); err != nil {
 			return r.moduleImageError(valkey, err)
 		}
+		r.setModuleImageCondition(valkey, true)
 		if t := trackerFrom(ctx); t != nil {
 			t.rolloutPods = ptr.To(int32(0))
 		}
@@ -144,6 +145,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		return r.moduleImageError(valkey, err)
 	}
 	applied = true
+	r.setModuleImageCondition(valkey, true)
 	// Only now is it what the pods are made from.
 	r.setUpgradePending(valkey, wait)
 	recordWorkload(valkey, sts)

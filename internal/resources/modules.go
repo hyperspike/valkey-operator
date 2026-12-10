@@ -49,28 +49,32 @@ func modulePath(i int, m hyperv1.ModuleConfig) (string, error) {
 }
 
 // modulePullPolicy is the pull policy the API server defaults an image
-// volume to when none is set: Always for a :latest (or untagged) reference
-// without a digest, IfNotPresent otherwise.
+// volume to when none is set. Like the server, it looks only at the tag:
+// Always for a :latest tag (even when pinned by digest too) or for a
+// reference with neither tag nor digest, IfNotPresent otherwise.
 func modulePullPolicy(img *hyperv1.ModuleImage) corev1.PullPolicy {
 	if img.PullPolicy != "" {
 		return img.PullPolicy
 	}
-	ref := img.Reference
-	if strings.Contains(ref, "@") {
-		return corev1.PullIfNotPresent
-	}
+	ref, _, digested := strings.Cut(img.Reference, "@")
 	name := ref[strings.LastIndex(ref, "/")+1:]
-	if i := strings.LastIndex(name, ":"); i >= 0 && name[i+1:] != "latest" {
-		return corev1.PullIfNotPresent
+	tag := ""
+	if i := strings.LastIndex(name, ":"); i >= 0 {
+		tag = name[i+1:]
 	}
-	return corev1.PullAlways
+	if tag == "latest" || (tag == "" && !digested) {
+		return corev1.PullAlways
+	}
+	return corev1.PullIfNotPresent
 }
 
 // moduleImageHashInput encodes spec.modules for the config hash once any
 // module has an image. JSON keeps the fields apart, so no args can spell out
 // an image. The leading "v2" keeps it from matching the encoding used for
-// modules without images. The pull policy is the effective one, so writing
-// out the default does not roll the pods.
+// modules without images. Each field is hashed as it takes effect, so edits
+// that leave the pods unchanged do not roll them: the path is the resolved
+// one ("bloom.so" and "/bloom.so" load the same file), no args and empty args
+// are the same, and the pull policy is the effective one.
 func moduleImageHashInput(modules []hyperv1.ModuleConfig) string {
 	type image struct {
 		Reference  string            `json:"r"`
@@ -83,7 +87,15 @@ func moduleImageHashInput(modules []hyperv1.ModuleConfig) string {
 	}
 	ms := make([]module, len(modules))
 	for i, m := range modules {
-		ms[i] = module{Path: m.Path, Args: m.Args}
+		p, err := modulePath(i, m)
+		if err != nil {
+			p = m.Path // rendering valkey.conf fails on it anyway
+		}
+		args := m.Args
+		if args == nil {
+			args = []string{}
+		}
+		ms[i] = module{Path: p, Args: args}
 		if m.Image != nil {
 			ms[i].Image = &image{Reference: m.Image.Reference, PullPolicy: modulePullPolicy(m.Image)}
 		}
@@ -101,6 +113,10 @@ func hasModuleImage(valkey *hyperv1.Valkey) bool {
 	return false
 }
 
+// ModuleImageUnsupportedMessage says why a cluster rejected module images.
+const ModuleImageUnsupportedMessage = "spec.modules[].image needs image volumes, which this cluster does not serve " +
+	"(Kubernetes 1.35 or later, or 1.33 with the ImageVolume feature gate)"
+
 // ModuleImageVolumeError explains a StatefulSet the API server rejected for
 // a volume with no source. A server that does not serve image volumes
 // (before Kubernetes 1.35, or 1.33 and 1.34 without the ImageVolume feature
@@ -116,8 +132,7 @@ func ModuleImageVolumeError(valkey *hyperv1.Valkey, err error) error {
 	}
 	for _, c := range status.Status().Details.Causes {
 		if strings.Contains(c.Field, ".volumes[") && strings.Contains(c.Message, "must specify a volume type") {
-			return fmt.Errorf("spec.modules[].image needs image volumes, which this cluster does not serve "+
-				"(Kubernetes 1.35 or later, or 1.33 with the ImageVolume feature gate): %w", err)
+			return fmt.Errorf("%s: %w", ModuleImageUnsupportedMessage, err)
 		}
 	}
 	return nil
