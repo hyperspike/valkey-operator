@@ -2866,18 +2866,19 @@ func (r *ValkeyReconciler) upsertPodDisruptionBudget(ctx context.Context, valkey
 	logger := log.FromContext(ctx)
 
 	logger.Info("upserting pod disruption budget")
+	desired := policyv1.PodDisruptionBudgetSpec{
+		MaxUnavailable: func(i intstr.IntOrString) *intstr.IntOrString { return &i }(intstr.FromInt32(1)),
+		Selector: &metav1.LabelSelector{
+			MatchLabels: selectorLabels(valkey),
+		},
+	}
 	pdb := &policyv1.PodDisruptionBudget{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      valkey.Name,
 			Namespace: valkey.Namespace,
 			Labels:    labels(valkey),
 		},
-		Spec: policyv1.PodDisruptionBudgetSpec{
-			MaxUnavailable: func(i intstr.IntOrString) *intstr.IntOrString { return &i }(intstr.FromInt32(1)),
-			Selector: &metav1.LabelSelector{
-				MatchLabels: selectorLabels(valkey),
-			},
-		},
+		Spec: desired,
 	}
 	if err := controllerutil.SetControllerReference(valkey, pdb, r.Scheme); err != nil {
 		return err
@@ -2893,8 +2894,56 @@ func (r *ValkeyReconciler) upsertPodDisruptionBudget(ctx context.Context, valkey
 	} else if err != nil {
 		logger.Error(err, "failed to fetch pod disruption budget")
 		return err
-	} else if err == nil && pdb.Spec.MaxUnavailable.IntVal != int32(1) {
-		pdb.Spec.MaxUnavailable = func(i intstr.IntOrString) *intstr.IntOrString { return &i }(intstr.FromInt(1))
+	} else {
+		// The Get replaced the object built above with the stored one, owner
+		// reference and labels included, so put back what the operator owns
+		// before deciding whether anything needs writing. A budget adopted by a
+		// takeover would otherwise carry the operator's spec and no owner:
+		// deleting the Valkey leaves it behind, and Owns() never sees its later
+		// edits.
+		changed := false
+		switch owner := metav1.GetControllerOf(pdb); {
+		case owner != nil && !metav1.IsControlledBy(pdb, valkey):
+			// Another object controls this budget. Returning the
+			// AlreadyOwnedError would stop every reconcile here, before the
+			// StatefulSet, the bootstrap and the balance, so the budget is left
+			// alone and the reason is visible instead.
+			logger.Info("pod disruption budget is controlled by another object, leaving it alone",
+				"owner", owner.Name, "kind", owner.Kind)
+			r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "Skipped", "Skip", "%s",
+				fmt.Sprintf("PodDisruptionBudget %s/%s is controlled by %s, leaving it alone",
+					valkey.Namespace, valkey.Name, owner.Name))
+			return nil
+		case owner == nil:
+			// No controller: the budget was here before the operator, and taking
+			// it over is a change someone should be able to see.
+			if err := controllerutil.SetControllerReference(valkey, pdb, r.Scheme); err != nil {
+				logger.Error(err, "failed to set the pod disruption budget's owner reference")
+				return err
+			}
+			changed = true
+			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Adopted", "Adopt", "%s",
+				fmt.Sprintf("PodDisruptionBudget %s/%s is adopted", valkey.Namespace, valkey.Name))
+		}
+		if merged := mergeLabels(pdb.Labels, labels(valkey)); !maps.Equal(merged, pdb.Labels) {
+			pdb.Labels = merged
+			changed = true
+		}
+		// Only the fields the operator owns. Comparing the whole spec reverts
+		// what a person sets on the budget, such as an unhealthy pod eviction
+		// policy; reading maxUnavailable alone dereferences a nil field on a
+		// budget that carries minAvailable, which is the crash this fixes.
+		if !equality.Semantic.DeepEqual(pdb.Spec.MaxUnavailable, desired.MaxUnavailable) ||
+			!equality.Semantic.DeepEqual(pdb.Spec.Selector, desired.Selector) ||
+			pdb.Spec.MinAvailable != nil {
+			pdb.Spec.MaxUnavailable = desired.MaxUnavailable
+			pdb.Spec.Selector = desired.Selector
+			pdb.Spec.MinAvailable = nil
+			changed = true
+		}
+		if !changed {
+			return nil
+		}
 		if err := r.Update(ctx, pdb); err != nil {
 			logger.Error(err, "failed to update pod disruption budget")
 			return err
