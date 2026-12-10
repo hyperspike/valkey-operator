@@ -386,11 +386,12 @@ func (r *ValkeyReconciler) reconcileValkey(ctx context.Context, valkey *hyperv1.
 	}
 	if !standalone && externalAccess && externalType == LoadBalancer {
 		// The cluster already serves on its pod addresses, so waiting for
-		// the LoadBalancer IPs requeues without clearing Ready.
+		// the LoadBalancer IPs, or for a pod to announce them on, requeues
+		// without clearing Ready.
 		if err := r.setClusterAnnounceIp(ctx, valkey); err != nil {
 			if errors.Is(err, errClusterNotReady) {
-				log.FromContext(ctx).Info("waiting for LoadBalancer IPs, requeueing", "reason", err.Error())
-				markProgressing(ctx, "WaitingForLoadBalancer", err.Error())
+				log.FromContext(ctx).Info("LoadBalancer IPs not announced yet, requeueing", "reason", err.Error())
+				markProgressing(ctx, "AnnouncingLoadBalancerIPs", err.Error())
 				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 			}
 			return ctrl.Result{}, err
@@ -1581,28 +1582,41 @@ func (r *ValkeyReconciler) setClusterAnnounceIp(ctx context.Context, valkey *hyp
 }
 
 // announceIP sets cluster-announce-ip on one pod, unless it already holds ip.
+//
+// A pod that can't be reached is a transient state (errClusterNotReady): a
+// held rollout has often just restarted it, and its DNS name comes back once
+// it is ready. Only an error the server itself answers with is a real one.
 func (r *ValkeyReconciler) announceIP(ctx context.Context, valkey *hyperv1.Valkey, podName, ip string) error {
 	address := net.JoinHostPort(fmt.Sprintf("%s.%s-headless.%s.svc", podName, valkey.Name, valkey.Namespace),
 		strconv.Itoa(ValkeyPort))
 	vc, err := r.getClient(ctx, valkey, address)
 	if err != nil {
-		return err
+		return unreachable(podName, err)
 	}
 	defer vc.Close()
 
 	current, err := vc.Do(ctx, vc.B().ConfigGet().Parameter("cluster-announce-ip").Build()).AsStrMap()
 	if err != nil {
-		return fmt.Errorf("reading cluster-announce-ip on %s: %w", podName, err)
+		return unreachable(podName, fmt.Errorf("reading cluster-announce-ip on %s: %w", podName, err))
 	}
 	if current["cluster-announce-ip"] == ip {
 		return nil
 	}
 	if err := vc.Do(ctx, vc.B().ConfigSet().ParameterValue().ParameterValue("cluster-announce-ip", ip).Build()).Error(); err != nil {
-		return fmt.Errorf("setting cluster-announce-ip on %s: %w", podName, err)
+		return unreachable(podName, fmt.Errorf("setting cluster-announce-ip on %s: %w", podName, err))
 	}
 	r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Setting", "Configure", "%s",
 		fmt.Sprintf("Set cluster announce ip %s on pod %s for %s/%s", ip, podName, valkey.Namespace, valkey.Name))
 	return nil
+}
+
+// unreachable marks err as transient (errClusterNotReady) unless the server
+// answered it, which a retry won't change.
+func unreachable(podName string, err error) error {
+	if _, ok := valkeyClient.IsValkeyErr(err); ok {
+		return err
+	}
+	return notReadyf("pod %s is not reachable yet: %v", podName, err)
 }
 
 func (r *ValkeyReconciler) fetchExternalIPs(ctx context.Context, valkey *hyperv1.Valkey) (map[string]string, error) {
