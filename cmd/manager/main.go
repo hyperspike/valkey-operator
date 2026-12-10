@@ -18,7 +18,9 @@ package main
 
 import (
 	"crypto/tls"
+	"errors"
 	"flag"
+	"net/http"
 	"os"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
@@ -147,8 +149,8 @@ func main() {
 	}
 
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
-		Scheme:  scheme,
-		Metrics: metricsOpts,
+		Scheme:        scheme,
+		Metrics:       metricsOpts,
 		WebhookServer: webhookServer,
 		Client: client.Options{
 			Cache: &client.CacheOptions{DisableFor: controller.UncachedObjects()},
@@ -208,7 +210,15 @@ func main() {
 		setupLog.Error(err, "unable to set up health check")
 		os.Exit(1)
 	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+	// Ready once the informers have synced: before that every reconcile
+	// would read an empty cache.
+	cacheSynced := func(req *http.Request) error {
+		if !mgr.GetCache().WaitForCacheSync(req.Context()) {
+			return errors.New("informer caches have not synced")
+		}
+		return nil
+	}
+	if err := mgr.AddReadyzCheck("readyz", cacheSynced); err != nil {
 		setupLog.Error(err, "unable to set up ready check")
 		os.Exit(1)
 	}
