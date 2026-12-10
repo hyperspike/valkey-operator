@@ -143,6 +143,16 @@ var _ = Describe("Upserting watched children", func() {
 		foreign(&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "vk-apply-metrics-metrics", Namespace: "default"}}, upsert)
 	})
 
+	It("the ConfigMap", func() {
+		valkey := create("vk-apply-cm", nil)
+		valkey.Spec.Image = "valkey:test"
+		upsert := func() error { return r().upsertConfigMap(ctx, valkey) }
+		Expect(upsert()).To(Succeed())
+		cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "vk-apply-cm", Namespace: "default"}}
+		foreign(cm, upsert)
+		Expect(cm.Data).To(HaveKey("valkey.conf"))
+	})
+
 	It("the proxy Secret", func() {
 		valkey := create("vk-apply-proxysecret", &hyperspikeiov1.ExternalAccess{Enabled: true, Type: "Proxy"})
 		valkey.Spec.AnonymousAuth = true // no password Secret to read

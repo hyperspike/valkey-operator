@@ -916,17 +916,12 @@ func (r *ValkeyReconciler) upsertConfigMap(ctx context.Context, valkey *hyperv1.
 	if err := controllerutil.SetControllerReference(valkey, cm, r.Scheme); err != nil {
 		return err
 	}
-	if err := r.Create(ctx, cm); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			if err := r.Update(ctx, cm); err != nil {
-				logger.Error(err, "failed to update ConfigMap")
-				return err
-			}
-		} else {
-			logger.Error(err, "failed to create ConfigMap")
-			return err
-		}
-	} else {
+	created, err := r.applyOwned(ctx, cm)
+	if err != nil {
+		logger.Error(err, "failed to apply ConfigMap")
+		return err
+	}
+	if created {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 			fmt.Sprintf("ConfigMap %s/%s is created", valkey.Namespace, valkey.Name))
 	}
