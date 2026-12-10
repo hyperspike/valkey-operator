@@ -1642,6 +1642,16 @@ func transientNetErr(err error) bool {
 		errors.Is(err, context.Canceled) {
 		return false
 	}
+	// A TLS alert the server sent (a certificate it rejects, no protocol in
+	// common) and a reply that isn't TLS at all come back the same way on
+	// every dial.
+	var opErr *net.OpError
+	var recordErr tls.RecordHeaderError
+	if (errors.As(err, &opErr) && opErr.Op == "remote error") || errors.As(err, &recordErr) {
+		return false
+	}
+	// A deadline counts as transient: a pod that stops answering (one being
+	// stopped, say) times out the command, and the next dial can succeed.
 	var netErr net.Error
 	return errors.As(err, &netErr) || errors.Is(err, valkeyClient.ErrClosing) ||
 		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNREFUSED)
