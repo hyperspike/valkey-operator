@@ -48,7 +48,9 @@ func TestSetStandardConditions(t *testing.T) {
 		}
 	}
 
-	// Rolling out a healthy cluster: still Ready, but Progressing.
+	// Rolling out a healthy cluster: Available, but not Ready until the
+	// rollout is done, so observedGeneration never pairs with Ready=True
+	// while the old spec still runs.
 	v = newValkey()
 	v.Status.Ready = true
 	tr := &statusTracker{}
@@ -59,8 +61,24 @@ func TestSetStandardConditions(t *testing.T) {
 	if c := condition(t, v, hyperv1.ValkeyConditionProgressing); c.Status != metav1.ConditionTrue || c.Reason != "RollingOut" {
 		t.Errorf("Progressing = %+v", c)
 	}
-	if c := condition(t, v, hyperv1.ValkeyConditionReady); c.Status != metav1.ConditionTrue {
+	if c := condition(t, v, hyperv1.ValkeyConditionReady); c.Status != metav1.ConditionFalse || c.Reason != "RollingOut" {
 		t.Errorf("Ready = %+v", c)
+	}
+	if c := condition(t, v, hyperv1.ValkeyConditionAvailable); c.Status != metav1.ConditionTrue {
+		t.Errorf("Available = %+v", c)
+	}
+
+	// An error in the middle of the rollout keeps Progressing, and so
+	// keeps Ready False.
+	setStandardConditions(v, &statusTracker{}, errors.New("dial timeout"))
+	if c := condition(t, v, hyperv1.ValkeyConditionReady); c.Status != metav1.ConditionFalse || c.Reason != "RollingOut" {
+		t.Errorf("Ready after an error = %+v", c)
+	}
+
+	// Once the rollout is done, Ready.
+	setStandardConditions(v, &statusTracker{}, nil)
+	if c := condition(t, v, hyperv1.ValkeyConditionReady); c.Status != metav1.ConditionTrue {
+		t.Errorf("Ready after the rollout = %+v", c)
 	}
 
 	// A transient not-ready state is Progressing, not Degraded.

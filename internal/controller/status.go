@@ -160,10 +160,22 @@ func setStandardConditions(valkey *hyperv1.Valkey, t *statusTracker, rerr error)
 	// After an error Progressing keeps its last value: the error says
 	// nothing about whether the cluster is still changing.
 
+	// Ready means the cluster matches this generation, so it waits for
+	// Progressing: during a rollout the cluster is healthy (Available) but
+	// still on the old spec, and a GitOps tool or `kubectl wait` reading
+	// Ready=True with observedGeneration current would call it done. After
+	// an error Progressing keeps its last value, and so does this.
+	progressing := meta.FindStatusCondition(valkey.Status.Conditions, hyperv1.ValkeyConditionProgressing)
+	stillProgressing := progressing != nil && progressing.Status == metav1.ConditionTrue
+
 	switch {
 	case hibernating:
 		set(hyperv1.ValkeyConditionAvailable, metav1.ConditionFalse, "Hibernated", hib.Message)
 		set(hyperv1.ValkeyConditionReady, metav1.ConditionFalse, "Hibernated", hib.Message)
+	case valkey.Status.Ready && stillProgressing:
+		set(hyperv1.ValkeyConditionAvailable, metav1.ConditionTrue, "ClusterHealthy",
+			"every node is reachable and the cluster owns every slot")
+		set(hyperv1.ValkeyConditionReady, metav1.ConditionFalse, progressing.Reason, progressing.Message)
 	case valkey.Status.Ready:
 		set(hyperv1.ValkeyConditionAvailable, metav1.ConditionTrue, "ClusterHealthy",
 			"every node is reachable and the cluster owns every slot")

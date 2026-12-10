@@ -378,7 +378,7 @@ the rest of the status describes, and four standard conditions:
 
 | Condition | True when |
 |---|---|
-| `Ready` | the cluster serves: every pod is up and the cluster is healthy |
+| `Ready` | the cluster serves the current spec: it is `Available` and not `Progressing` |
 | `Available` | every node is reachable and the cluster owns every slot |
 | `Progressing` | the operator is changing the cluster: creating, scaling, resharding, rolling the pods, switching persistence, or hibernating |
 | `Degraded` | the last reconcile failed (`ReconcileError`), or the spec cannot be acted on (`InvalidSpec`) |
@@ -388,8 +388,11 @@ kubectl wait valkey/my-valkey --for=condition=Ready
 ```
 
 A GitOps tool should treat the Valkey as current once `observedGeneration`
-equals `metadata.generation` and `Ready` is `True`. `status.ready` mirrors
-`Ready` and is deprecated. The feature conditions (`PersistenceApplied`,
+equals `metadata.generation` and `Ready` is `True`. While a change is rolled
+out the cluster stays `Available` but `Ready` is `False`, with the
+`Progressing` reason (`RollingOut`, say). `status.ready` is deprecated: it
+only reports the last health check, as `Available` does, and stays `true`
+through a rollout. The feature conditions (`PersistenceApplied`,
 `Hibernated`, `StorageSynced`, `PVCRetentionPolicyApplied`) are unchanged.
 
 ### Node status
