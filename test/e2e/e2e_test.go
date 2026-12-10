@@ -51,6 +51,8 @@ const (
 	// replaced pods come back empty and resync from their shard.
 	ephemeralName = "e2e-ephemeral"
 	writerPod     = "e2e-writer"
+	// rotateName is the Valkey CR whose password is rotated while it runs.
+	rotateName = "e2e-rotate"
 	// maxWriteFailures is how many single writes may fail while the rollout
 	// runs: a graceful failover pauses its shard for well under a second, an
 	// ungraceful one fails writes for the whole cluster-node-timeout.
@@ -1240,6 +1242,105 @@ spec:
 			"--cacert", "/etc/valkey/certs/ca.crt", "-a", string(pw), "--no-auth-warning", "cluster", "info")
 		Expect(err).NotTo(HaveOccurred(), out)
 		Expect(out).To(ContainSubstring("cluster_state:ok"))
+	})
+
+	It("rotates the password on a running cluster", func() {
+		const name = rotateName
+		Expect(apply(fmt.Sprintf(`apiVersion: hyperspike.io/v1
+kind: Valkey
+metadata:
+  name: %s
+  namespace: default
+spec:
+  nodes: 3
+  replicas: 1
+  volumePermissions: true
+`, name))).To(Succeed())
+		DeferCleanup(func() {
+			_, _ = kubectl("delete", "valkey", name, "--ignore-not-found", "--wait=true")
+			_, _ = kubectl("delete", "pvc", "-l", "app.kubernetes.io/instance="+name, "--ignore-not-found")
+		})
+		waitForReady(name, 6)
+		expectNodeStatus(name, 3, 3, false)
+		oldPw := crPassword(name)
+
+		By("writing keys with the old password")
+		var b strings.Builder
+		for i := 1; i <= 200; i++ {
+			fmt.Fprintf(&b, "SET rot:%d %d\n", i, i)
+		}
+		out, err := valkeyCLI(name+"-0", oldPw, b.String())
+		Expect(err).NotTo(HaveOccurred(), out)
+
+		before, err := kubectl("get", "sts", name, "-o", "jsonpath={.status.currentRevision}")
+		Expect(err).NotTo(HaveOccurred())
+		authConf := name + ".auth-conf"
+		revision := func() string {
+			rev, err := kubectl("get", "secret", authConf, "-o",
+				`jsonpath={.metadata.annotations.hyperspike\.io/password-revision}`)
+			Expect(err).NotTo(HaveOccurred())
+			return rev
+		}
+		Expect(revision()).To(BeEmpty(), "no rotation yet")
+
+		By("changing the password in the Valkey's Secret")
+		newPw := "rotated-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+		_, err = kubectl("patch", "secret", name, "--type", "merge",
+			"-p", fmt.Sprintf(`{"stringData":{"password":%q}}`, newPw))
+		Expect(err).NotTo(HaveOccurred())
+
+		By("giving every pod the new password before any restarts")
+		Eventually(revision, 2*time.Minute, time.Second).ShouldNot(BeEmpty())
+		for i := 0; i < 6; i++ {
+			pod := fmt.Sprintf("%s-%d", name, i)
+			Eventually(func(g Gomega) {
+				out, err := valkeyCLI(pod, newPw, "", "ping")
+				g.Expect(err).NotTo(HaveOccurred(), out)
+				g.Expect(out).To(ContainSubstring("PONG"), pod)
+			}, 3*time.Minute, 2*time.Second).Should(Succeed())
+		}
+
+		By("rolling every pod onto the new auth.conf")
+		waitForRollout(name, before, 6)
+		waitForReady(name, 6)
+		expectNodeStatus(name, 3, 3, false)
+		Eventually(func(g Gomega) {
+			prev, err := kubectl("get", "secret", authConf, "-o", `jsonpath={.data.previous-password}`)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(prev).To(BeEmpty(), "the old password is still kept")
+		}, 2*time.Minute, 5*time.Second).Should(Succeed())
+
+		By("refusing the old password and serving every key with the new one")
+		for i := 0; i < 6; i++ {
+			pod := fmt.Sprintf("%s-%d", name, i)
+			out, _ := valkeyCLI(pod, oldPw, "", "ping")
+			Expect(out).NotTo(ContainSubstring("PONG"), "%s still takes the old password", pod)
+			out, err := valkeyCLI(pod, newPw, "", "info", "replication")
+			Expect(err).NotTo(HaveOccurred(), out)
+			if strings.Contains(out, "role:slave") {
+				Expect(out).To(ContainSubstring("master_link_status:up"), pod)
+			}
+		}
+		b.Reset()
+		for i := 1; i <= 200; i++ {
+			fmt.Fprintf(&b, "GET rot:%d\n", i)
+		}
+		out, err = valkeyCLI(name+"-0", newPw, b.String())
+		Expect(err).NotTo(HaveOccurred(), out)
+		got := []string{}
+		for _, l := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
+			if !strings.HasPrefix(l, "-> Redirected") {
+				got = append(got, l)
+			}
+		}
+		Expect(got).To(HaveLen(200))
+		for i, v := range got {
+			Expect(v).To(Equal(strconv.Itoa(i+1)), "rot:%d", i+1)
+		}
+		cond, err := kubectl("get", "valkey", name, "-o",
+			`jsonpath={.status.conditions[?(@.type=="Ready")].status} {.status.conditions[?(@.type=="Degraded")].status}`)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cond).To(Equal("True False"))
 	})
 
 	It("never panics", Label("pr"), func() {
