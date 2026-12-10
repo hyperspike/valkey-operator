@@ -239,6 +239,8 @@ var _ = Describe("Valkey Controller", func() {
 			got := sts.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[corev1.ResourceStorage]
 			Expect(got.Cmp(original)).To(BeZero(), "claim templates are immutable")
 
+			// The steps only change the status in memory; Reconcile writes it.
+			Expect(r.patchStatus(ctx, valkey)).To(Succeed())
 			stored := &hyperspikeiov1.Valkey{}
 			Expect(k8sClient.Get(ctx, nn, stored)).To(Succeed())
 			cond := meta.FindStatusCondition(stored.Status.Conditions, ConditionStorageSynced)

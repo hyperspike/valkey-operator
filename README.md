@@ -371,6 +371,27 @@ edited or deleted. Calico and Cilium policies are only watched if their API
 was served when the operator started; otherwise a hand edit is undone at the
 next reconcile.
 
+### Status conditions
+
+Each Valkey reports `status.observedGeneration`, the generation of the spec
+the rest of the status describes, and four standard conditions:
+
+| Condition | True when |
+|---|---|
+| `Ready` | the cluster serves: every pod is up and the cluster is healthy |
+| `Available` | every node is reachable and the cluster owns every slot |
+| `Progressing` | the operator is changing the cluster: creating, scaling, resharding, rolling the pods, switching persistence, or hibernating |
+| `Degraded` | the last reconcile failed (`ReconcileError`), or the spec cannot be acted on (`InvalidSpec`) |
+
+```shell
+kubectl wait valkey/my-valkey --for=condition=Ready
+```
+
+A GitOps tool should treat the Valkey as current once `observedGeneration`
+equals `metadata.generation` and `Ready` is `True`. `status.ready` mirrors
+`Ready` and is deprecated. The feature conditions (`PersistenceApplied`,
+`Hibernated`, `StorageSynced`, `PVCRetentionPolicyApplied`) are unchanged.
+
 ### Node status
 
 `status.nodes` lists what each Valkey server last reported about itself: its

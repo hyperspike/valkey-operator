@@ -558,10 +558,46 @@ type LoadBalancerSettings struct {
 	Annotations map[string]string `json:"annotations,omitempty"`
 }
 
+// The standard conditions of a Valkey.
+const (
+	// ValkeyConditionReady summarises the others: True while the cluster
+	// serves (every pod is up and the cluster is healthy), False while it
+	// does not, hibernates, or its spec is invalid.
+	ValkeyConditionReady = "Ready"
+	// ValkeyConditionAvailable is True while every node is reachable and the
+	// cluster owns every slot.
+	ValkeyConditionAvailable = "Available"
+	// ValkeyConditionProgressing is True while the operator is changing the
+	// cluster: creating it, scaling, resharding, rolling the pods, or
+	// switching persistence.
+	ValkeyConditionProgressing = "Progressing"
+	// ValkeyConditionDegraded is True when the last reconcile failed, or the
+	// spec cannot be acted on.
+	ValkeyConditionDegraded = "Degraded"
+)
+
 // ValkeyStatus defines the observed state of Valkey
 type ValkeyStatus struct {
+	// ObservedGeneration is the metadata.generation of the spec the operator
+	// last reconciled. Until it equals metadata.generation, the rest of the
+	// status describes an older spec.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// Conditions are the Valkey's standard conditions (Ready, Available,
+	// Progressing, Degraded) and the feature conditions (PersistenceApplied,
+	// Hibernated, StorageSynced, PVCRetentionPolicyApplied).
+	// +optional
+	// +listType=map
+	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type" protobuf:"bytes,1,rep,name=conditions"`
-	Ready      bool               `json:"ready"`
+
+	// Ready mirrors the Ready condition's status.
+	//
+	// Deprecated: read the Ready condition, which also says why. This field
+	// will be removed in a future API version.
+	// +optional
+	Ready bool `json:"ready"`
 
 	// Persistence is the persistence configuration every node has switched
 	// to. valkey.conf is rendered from it, not from spec.persistence, so a
@@ -668,7 +704,8 @@ type PersistenceSnapshotStatus struct {
 // +kubebuilder:resource:shortName=vk
 
 // Valkey is the Schema for the valkeys API
-// +kubebuilder:printcolumn:name="Ready",type="boolean",JSONPath=`.status.ready`
+// +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+// +kubebuilder:printcolumn:name="Reason",type="string",priority=1,JSONPath=`.status.conditions[?(@.type=="Ready")].reason`
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 // +kubebuilder:printcolumn:name="Nodes",type="integer",JSONPath=".spec.nodes"
 // +kubebuilder:printcolumn:name="Replicas",type="integer",JSONPath=".spec.replicas"

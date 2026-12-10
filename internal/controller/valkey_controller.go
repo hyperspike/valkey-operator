@@ -180,18 +180,27 @@ var scripts embed.FS
 // Reconcile drives the Valkey cluster described by the CR towards its desired
 // state: it upserts the supporting Kubernetes resources, then bootstraps and
 // balances the Valkey cluster itself.
-func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) { // nolint:gocyclo
-	var err error
-	_ = log.FromContext(ctx)
-
+//
+// The status is written once, when the reconcile ends (see status.go).
+func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	valkey := &hyperv1.Valkey{}
-	if err = r.Get(ctx, req.NamespacedName, valkey); err != nil {
+	if err := r.Get(ctx, req.NamespacedName, valkey); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	err = r.validateValkeySpec(valkey)
-	if err != nil {
-		return ctrl.Result{}, err
+	ctx, tracker := withStatusTracker(ctx, valkey)
+	if err := r.validateValkeySpec(valkey); err != nil {
+		// Retrying cannot fix a spec: wait for the next edit.
+		tracker.invalid = err.Error()
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "InvalidSpec", "Reconcile", "%s", err.Error())
+		return r.finishStatus(ctx, valkey, ctrl.Result{}, reconcile.TerminalError(err))
 	}
+	res, err := r.reconcileValkey(ctx, valkey)
+	return r.finishStatus(ctx, valkey, res, err)
+}
+
+// reconcileValkey is the body of Reconcile, for a Valkey with a valid spec.
+func (r *ValkeyReconciler) reconcileValkey(ctx context.Context, valkey *hyperv1.Valkey) (ctrl.Result, error) { // nolint:gocyclo
+	var err error
 	// A hibernating Valkey keeps its objects and volumes but runs no pods,
 	// so nothing below (which reads from or starts the nodes) may run.
 	hibernating, err := r.reconcileHibernation(ctx, valkey)
@@ -211,6 +220,7 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err = r.initPersistenceStatus(ctx, valkey); err != nil {
 		if errors.Is(err, errClusterNotReady) {
 			log.FromContext(ctx).Info("waiting to read the nodes' persistence settings, requeueing", "reason", err.Error())
+			markProgressing(ctx, "ReadingPersistence", err.Error())
 			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 		}
 		return ctrl.Result{}, err
@@ -314,11 +324,8 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			}
 			res, err := r.reconcileSurge(ctx, valkey)
 			// Primaries move to the surge pods and back during the rollout.
-			if r.refreshNodeStatus(ctx, valkey, true) {
-				if uerr := r.Client.Status().Update(ctx, valkey); uerr != nil {
-					log.FromContext(ctx).Error(uerr, "failed to update status.nodes")
-				}
-			}
+			r.refreshNodeStatus(ctx, valkey, true)
+			markProgressing(ctx, "RollingOut", "replacing the pods through temporary surge pods")
 			return res, err
 		}
 	}
@@ -358,14 +365,9 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err = r.checkState(ctx, valkey); err != nil {
 		return r.requeueIfNotReady(ctx, valkey, err)
 	}
-	// status.nodes is only a report: failing to write it must not hold up
-	// the rollout and persistence steps below.
-	if r.refreshNodeStatus(ctx, valkey, false) {
-		if uerr := r.Client.Status().Update(ctx, valkey); uerr != nil {
-			log.FromContext(ctx).Error(uerr, "failed to update status.nodes")
-		}
-	}
+	r.refreshNodeStatus(ctx, valkey, false)
 	if !valkey.Status.Ready {
+		markProgressing(ctx, "WaitingForHealthy", "waiting for the cluster to become healthy")
 		return ctrl.Result{RequeueAfter: time.Second * 5}, nil
 	}
 	// A held rollout moves one pod further while the cluster is healthy;
@@ -380,6 +382,7 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		if err := r.setClusterAnnounceIp(ctx, valkey); err != nil {
 			if errors.Is(err, errClusterNotReady) {
 				log.FromContext(ctx).Info("waiting for LoadBalancer IPs, requeueing", "reason", err.Error())
+				markProgressing(ctx, "WaitingForLoadBalancer", err.Error())
 				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 			}
 			return ctrl.Result{}, err
@@ -390,11 +393,13 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err = r.reconcilePersistence(ctx, valkey); err != nil {
 		if errors.Is(err, errClusterNotReady) {
 			log.FromContext(ctx).Info("persistence switch in progress, requeueing", "reason", err.Error())
+			markProgressing(ctx, "SwitchingPersistence", err.Error())
 			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 		}
 		return ctrl.Result{}, err
 	}
 	if rolling {
+		markProgressing(ctx, "RollingOut", "replacing the pods one at a time")
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 
@@ -410,18 +415,13 @@ func (r *ValkeyReconciler) requeueIfNotReady(ctx context.Context, valkey *hyperv
 	if !errors.Is(err, errClusterNotReady) {
 		return ctrl.Result{}, err
 	}
-	logger := log.FromContext(ctx)
-	logger.Info("cluster not ready, requeueing", "reason", err.Error())
+	log.FromContext(ctx).Info("cluster not ready, requeueing", "reason", err.Error())
 	// A cluster that isn't ready is when status.nodes is most useful, so it
 	// is refreshed here as well as on the healthy path, but throttled: this
 	// path requeues every 5s and the probe dials every pod.
-	nodesChanged := r.refreshNodeStatus(ctx, valkey, true)
-	if valkey.Status.Ready || nodesChanged {
-		valkey.Status.Ready = false
-		if uerr := r.Client.Status().Update(ctx, valkey); uerr != nil {
-			logger.Error(uerr, "Valkey status update failed.")
-		}
-	}
+	r.refreshNodeStatus(ctx, valkey, true)
+	valkey.Status.Ready = false
+	markProgressing(ctx, "ClusterChanging", strings.TrimPrefix(err.Error(), errClusterNotReady.Error()+": "))
 	return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 }
 
@@ -436,9 +436,7 @@ func (r *ValkeyReconciler) isShrinking(ctx context.Context, valkey *hyperv1.Valk
 }
 
 // shardCount is the number of primaries the Valkey runs. A standalone server
-// always has exactly one, whatever spec.nodes says: nodes defaults to 3, and
-// pinning it on the in-memory spec doesn't hold, because every
-// Status().Update decodes the stored spec back into the object.
+// always has exactly one, whatever spec.nodes says (which defaults to 3).
 func shardCount(valkey *hyperv1.Valkey) int32 {
 	if valkey.Spec.Standalone {
 		return 1
@@ -673,8 +671,6 @@ func (r *ValkeyReconciler) getCACertificate(ctx context.Context, valkey *hyperv1
 }
 
 func (r *ValkeyReconciler) checkState(ctx context.Context, valkey *hyperv1.Valkey) error {
-	logger := log.FromContext(ctx)
-
 	// Every node must agree: right after a scale-down a removed node can
 	// linger in some nodes' views while others have already forgotten it.
 	expected := int(podCount(valkey))
@@ -746,13 +742,7 @@ func (r *ValkeyReconciler) checkState(ctx context.Context, valkey *hyperv1.Valke
 		}
 		r.globalCondition(ctx, global, cond)
 	}
-	if valkey.Status.Ready != healthy {
-		valkey.Status.Ready = healthy
-		if err := r.Client.Status().Update(ctx, valkey); err != nil {
-			logger.Error(err, "Valkey status update failed.")
-			return err
-		}
-	}
+	valkey.Status.Ready = healthy
 	if !healthy {
 		return notReadyf("%s", reason)
 	}
@@ -3612,9 +3602,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		updateReasons = append(updateReasons, "pvcRetentionPolicy")
 	}
 	if !policyDiffers {
-		if err := r.setRetentionPolicyCondition(ctx, valkey, true); err != nil {
-			return err
-		}
+		r.setRetentionPolicyCondition(valkey, true)
 	}
 	if existingSts.Spec.Template.Spec.Containers[0].Image != image {
 		sts.Spec.Template.Spec.Containers[0].Image = image
@@ -3635,10 +3623,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		// Update fills sts with what the server stored.
 		if policyDiffers {
 			stored := normalizeRetentionPolicy(sts.Spec.PersistentVolumeClaimRetentionPolicy)
-			if err := r.setRetentionPolicyCondition(ctx, valkey,
-				equality.Semantic.DeepEqual(stored, desiredPolicy)); err != nil {
-				return err
-			}
+			r.setRetentionPolicyCondition(valkey, equality.Semantic.DeepEqual(stored, desiredPolicy))
 		}
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Update", "%s",
 			fmt.Sprintf("StatefulSet %s/%s is updated (%s)",
@@ -3764,7 +3749,8 @@ func (r *ValkeyReconciler) checkStorageSpec(ctx context.Context, valkey *hyperv1
 	// ones (copied onto the desired StatefulSet) and carry on, so the rest of
 	// the spec and cluster initialization still go through; report the
 	// difference in a status condition instead of failing the reconcile.
-	return r.setStorageCondition(ctx, valkey, currentPVCSpec, definedPVCSpec)
+	r.setStorageCondition(ctx, valkey, currentPVCSpec, definedPVCSpec)
+	return nil
 }
 
 // volumeClaimTemplates returns the StatefulSet's claim templates: the data
@@ -3881,10 +3867,10 @@ func retentionPolicyDropped(valkey *hyperv1.Valkey) bool {
 // setRetentionPolicyCondition records whether the retention policy took
 // effect. A True condition is only written to clear an earlier False one, so
 // Valkeys that never hit the problem don't gain a condition.
-func (r *ValkeyReconciler) setRetentionPolicyCondition(ctx context.Context, valkey *hyperv1.Valkey, applied bool) error {
+func (r *ValkeyReconciler) setRetentionPolicyCondition(valkey *hyperv1.Valkey, applied bool) {
 	existing := meta.FindStatusCondition(valkey.Status.Conditions, ConditionPVCRetentionPolicyApplied)
 	if applied && existing == nil {
-		return nil
+		return
 	}
 	cond := metav1.Condition{
 		Type:               ConditionPVCRetentionPolicyApplied,
@@ -3900,16 +3886,11 @@ func (r *ValkeyReconciler) setRetentionPolicyCondition(ctx context.Context, valk
 			"(is the StatefulSetAutoDeletePVC feature gate off?); volume claims are retained"
 	}
 	if !meta.SetStatusCondition(&valkey.Status.Conditions, cond) {
-		return nil
+		return
 	}
 	if !applied {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "PVCRetentionPolicyIgnored", "Reconcile", "%s", cond.Message)
 	}
-	if err := r.Client.Status().Update(ctx, valkey); err != nil {
-		log.FromContext(ctx).Error(err, "Valkey status update failed.")
-		return err
-	}
-	return nil
 }
 
 // ConditionStorageSynced reports whether spec.storage matches the
@@ -3919,7 +3900,7 @@ const ConditionStorageSynced = "StorageSynced"
 // setStorageCondition records whether spec.storage matches the StatefulSet's
 // (immutable) volume claim template. The event and log line are emitted only
 // when the condition changes, not on every reconcile.
-func (r *ValkeyReconciler) setStorageCondition(ctx context.Context, valkey *hyperv1.Valkey, current, defined corev1.PersistentVolumeClaimSpec) error {
+func (r *ValkeyReconciler) setStorageCondition(ctx context.Context, valkey *hyperv1.Valkey, current, defined corev1.PersistentVolumeClaimSpec) {
 	logger := log.FromContext(ctx)
 
 	cond := metav1.Condition{
@@ -3936,7 +3917,7 @@ func (r *ValkeyReconciler) setStorageCondition(ctx context.Context, valkey *hype
 		cond.Message = "spec.storage differs from the StatefulSet's volume claim template, which cannot be changed; the existing storage is kept"
 	}
 	if !meta.SetStatusCondition(&valkey.Status.Conditions, cond) {
-		return nil
+		return
 	}
 	if !inSync {
 		logger.Info("storage spec differs from the statefulset's volume claim template, which cannot be changed; keeping the existing storage",
@@ -3945,11 +3926,6 @@ func (r *ValkeyReconciler) setStorageCondition(ctx context.Context, valkey *hype
 			fmt.Sprintf("spec.storage differs from StatefulSet %s/%s; volume claim templates are immutable, so the existing storage is kept (see operator logs for the diff)",
 				valkey.Namespace, valkey.Name))
 	}
-	if err := r.Client.Status().Update(ctx, valkey); err != nil {
-		logger.Error(err, "Valkey status update failed.")
-		return err
-	}
-	return nil
 }
 
 // UncachedObjects are the types the reconciler reads but never watches. The

@@ -268,6 +268,10 @@ func TestReconcileNetworkPolicy(t *testing.T) {
 		if err := r.reconcileNetworkPolicy(ctx, v, nil); err != nil {
 			t.Fatal(err)
 		}
+		// The step only changes the status in memory; Reconcile writes it.
+		if err := r.patchStatus(ctx, v); err != nil {
+			t.Fatal(err)
+		}
 		return get()
 	}
 

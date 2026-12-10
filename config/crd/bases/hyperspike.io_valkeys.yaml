@@ -17,9 +17,13 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .status.ready
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
       name: Ready
-      type: boolean
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].reason
+      name: Reason
+      priority: 1
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -2675,6 +2679,10 @@ spec:
             description: ValkeyStatus defines the observed state of Valkey
             properties:
               conditions:
+                description: |-
+                  Conditions are the Valkey's standard conditions (Ready, Available,
+                  Progressing, Degraded) and the feature conditions (PersistenceApplied,
+                  Hibernated, StorageSynced, PVCRetentionPolicyApplied).
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -2730,6 +2738,9 @@ spec:
                   - type
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               networkPolicy:
                 description: |-
                   NetworkPolicy is the type of the network policy the operator last
@@ -2799,6 +2810,13 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              observedGeneration:
+                description: |-
+                  ObservedGeneration is the metadata.generation of the spec the operator
+                  last reconciled. Until it equals metadata.generation, the rest of the
+                  status describes an older spec.
+                format: int64
+                type: integer
               persistence:
                 description: |-
                   Persistence is the persistence configuration every node has switched
@@ -2954,9 +2972,12 @@ spec:
                       rule: '!has(self.aof) || self.mode in [''aof'', ''rdb+aof'']'
                 type: object
               ready:
+                description: |-
+                  Ready mirrors the Ready condition's status.
+
+                  Deprecated: read the Ready condition, which also says why. This field
+                  will be removed in a future API version.
                 type: boolean
-            required:
-            - ready
             type: object
         type: object
     served: true

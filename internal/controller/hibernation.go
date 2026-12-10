@@ -51,7 +51,8 @@ func hibernationBlocked(valkey *hyperv1.Valkey) string {
 // rest of the reconcile must not run: it would start the pods again.
 func (r *ValkeyReconciler) reconcileHibernation(ctx context.Context, valkey *hyperv1.Valkey) (bool, error) {
 	if !hibernationRequested(valkey) {
-		return false, r.wake(ctx, valkey)
+		r.wake(valkey)
+		return false, nil
 	}
 	if reason := hibernationBlocked(valkey); reason != "" {
 		cond := metav1.Condition{
@@ -63,9 +64,6 @@ func (r *ValkeyReconciler) reconcileHibernation(ctx context.Context, valkey *hyp
 		}
 		if changed := meta.SetStatusCondition(&valkey.Status.Conditions, cond); changed {
 			r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "HibernationRefused", "Hibernate", "%s", cond.Message)
-			if err := r.Status().Update(ctx, valkey); err != nil {
-				return false, err
-			}
 		}
 		// Keep serving: the reconcile goes on as if not annotated.
 		return false, nil
@@ -86,11 +84,7 @@ func (r *ValkeyReconciler) reconcileHibernation(ctx context.Context, valkey *hyp
 				Message:            "hibernating once the surge rollout finishes",
 				ObservedGeneration: valkey.Generation,
 			}
-			if meta.SetStatusCondition(&valkey.Status.Conditions, cond) {
-				if err := r.Status().Update(ctx, valkey); err != nil {
-					return true, err
-				}
-			}
+			meta.SetStatusCondition(&valkey.Status.Conditions, cond)
 			return false, nil
 		}
 	}
@@ -102,7 +96,8 @@ func (r *ValkeyReconciler) reconcileHibernation(ctx context.Context, valkey *hyp
 		}
 		// Never created: there is nothing to stop, and nothing is created
 		// until the Valkey wakes.
-		return true, r.setHibernated(ctx, valkey, metav1.ConditionTrue, "Hibernated", "no pods are running")
+		r.setHibernated(valkey, metav1.ConditionTrue, "Hibernated", "no pods are running")
+		return true, nil
 	}
 	if sts.Spec.Replicas == nil || *sts.Spec.Replicas != 0 {
 		running := int32(0)
@@ -123,32 +118,33 @@ func (r *ValkeyReconciler) reconcileHibernation(ctx context.Context, valkey *hyp
 			fmt.Sprintf("Stopping %d pods; their volumes are kept", running))
 	}
 	if sts.Status.Replicas > 0 {
-		return true, r.setHibernated(ctx, valkey, metav1.ConditionFalse, "Hibernating",
+		r.setHibernated(valkey, metav1.ConditionFalse, "Hibernating",
 			fmt.Sprintf("waiting for %d pods to stop", sts.Status.Replicas))
+		return true, nil
 	}
-	return true, r.setHibernated(ctx, valkey, metav1.ConditionTrue, "Hibernated",
+	r.setHibernated(valkey, metav1.ConditionTrue, "Hibernated",
 		"every pod is stopped; the data volumes are kept")
+	return true, nil
 }
 
 // wake clears the hibernation condition once the annotation is gone. The
 // reconcile that follows scales the StatefulSet back up, and the cluster
 // re-forms from the nodes' saved state.
-func (r *ValkeyReconciler) wake(ctx context.Context, valkey *hyperv1.Valkey) error {
+func (r *ValkeyReconciler) wake(valkey *hyperv1.Valkey) {
 	c := meta.FindStatusCondition(valkey.Status.Conditions, ConditionHibernated)
 	if c == nil {
-		return nil
+		return
 	}
 	if c.Status == metav1.ConditionTrue || c.Reason == "Hibernating" {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Waking", "Hibernate", "%s",
 			"Starting the pods again on their volumes")
 	}
 	meta.RemoveStatusCondition(&valkey.Status.Conditions, ConditionHibernated)
-	return r.Status().Update(ctx, valkey)
 }
 
 // setHibernated records the hibernation condition, and clears Ready: no pod
 // serves while the Valkey hibernates.
-func (r *ValkeyReconciler) setHibernated(ctx context.Context, valkey *hyperv1.Valkey, status metav1.ConditionStatus, reason, msg string) error {
+func (r *ValkeyReconciler) setHibernated(valkey *hyperv1.Valkey, status metav1.ConditionStatus, reason, msg string) {
 	changed := meta.SetStatusCondition(&valkey.Status.Conditions, metav1.Condition{
 		Type:               ConditionHibernated,
 		Status:             status,
@@ -166,11 +162,7 @@ func (r *ValkeyReconciler) setHibernated(ctx context.Context, valkey *hyperv1.Va
 		valkey.Status.Nodes = nil
 		changed = true
 	}
-	if !changed {
-		return nil
-	}
-	if status == metav1.ConditionTrue {
+	if changed && status == metav1.ConditionTrue {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Hibernated", "Hibernate", "%s", msg)
 	}
-	return r.Status().Update(ctx, valkey)
 }

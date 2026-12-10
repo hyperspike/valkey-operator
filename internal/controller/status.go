@@ -1,0 +1,176 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+)
+
+// A Valkey's status is written once per reconcile, by a deferred patch, and
+// only when it changed. The steps of the reconcile only change it in memory.
+// The exceptions are checkpoints: a step that must have the status stored
+// before it acts (persistence, which renders valkey.conf from it) calls
+// patchStatus itself.
+//
+// Every patch carries the resourceVersion it was computed from, so a status
+// built from a stale read fails with a conflict (and the reconcile is
+// retried) instead of overwriting a newer one. It patches a copy: the
+// response never overwrites the in-memory spec, which the reconcile defaults.
+
+type statusTrackerKey struct{}
+
+// statusTracker holds what the API server last stored, and how the
+// reconcile went, for the deferred patch.
+type statusTracker struct {
+	base *hyperv1.Valkey
+
+	// progressing is set by a step that requeues because it is still
+	// changing the cluster.
+	progressing *metav1.Condition
+	// invalid is set when the spec cannot be acted on.
+	invalid string
+}
+
+// withStatusTracker starts tracking valkey's status for this reconcile.
+func withStatusTracker(ctx context.Context, valkey *hyperv1.Valkey) (context.Context, *statusTracker) {
+	t := &statusTracker{base: valkey.DeepCopy()}
+	return context.WithValue(ctx, statusTrackerKey{}, t), t
+}
+
+func trackerFrom(ctx context.Context) *statusTracker {
+	t, _ := ctx.Value(statusTrackerKey{}).(*statusTracker)
+	return t
+}
+
+// markProgressing records that the reconcile is requeueing because the
+// cluster is still changing. The first reason recorded wins.
+func markProgressing(ctx context.Context, reason, message string) {
+	t := trackerFrom(ctx)
+	if t == nil || t.progressing != nil {
+		return
+	}
+	t.progressing = &metav1.Condition{
+		Type:    hyperv1.ValkeyConditionProgressing,
+		Status:  metav1.ConditionTrue,
+		Reason:  reason,
+		Message: message,
+	}
+}
+
+// patchStatus writes valkey.Status if it differs from what was last stored.
+// Without a tracker (a step called on its own, as in tests) it diffs against
+// the stored object.
+func (r *ValkeyReconciler) patchStatus(ctx context.Context, valkey *hyperv1.Valkey) error {
+	t := trackerFrom(ctx)
+	if t == nil {
+		live := &hyperv1.Valkey{}
+		if err := r.Get(ctx, client.ObjectKeyFromObject(valkey), live); err != nil {
+			return err
+		}
+		t = &statusTracker{base: live}
+	}
+	if equality.Semantic.DeepEqual(t.base.Status, valkey.Status) {
+		return nil
+	}
+	obj := t.base.DeepCopy()
+	obj.Status = *valkey.Status.DeepCopy()
+	if err := r.Status().Patch(ctx, obj, client.MergeFromWithOptions(t.base, client.MergeFromWithOptimisticLock{})); err != nil {
+		return err
+	}
+	t.base = obj
+	valkey.ResourceVersion = obj.ResourceVersion
+	return nil
+}
+
+// finishStatus sets observedGeneration and the standard conditions from how
+// the reconcile went, then writes the status. It returns the reconcile's
+// error, or the patch's when the reconcile had none.
+func (r *ValkeyReconciler) finishStatus(ctx context.Context, valkey *hyperv1.Valkey, result reconcile.Result, rerr error) (reconcile.Result, error) {
+	t := trackerFrom(ctx)
+	if t != nil {
+		setStandardConditions(valkey, t, rerr)
+	}
+	if err := r.patchStatus(ctx, valkey); err != nil {
+		if apierrors.IsNotFound(err) {
+			return result, rerr
+		}
+		if rerr == nil {
+			// A conflict means the status was computed from a stale read:
+			// the next reconcile reads it again.
+			return result, fmt.Errorf("updating status: %w", err)
+		}
+	}
+	return result, rerr
+}
+
+// setStandardConditions derives Ready, Available, Progressing and Degraded,
+// and observedGeneration, from the reconcile's outcome and status.ready
+// (which the health check sets).
+func setStandardConditions(valkey *hyperv1.Valkey, t *statusTracker, rerr error) {
+	gen := valkey.Generation
+	set := func(typ string, status metav1.ConditionStatus, reason, msg string) {
+		meta.SetStatusCondition(&valkey.Status.Conditions, metav1.Condition{
+			Type: typ, Status: status, Reason: reason, Message: msg, ObservedGeneration: gen,
+		})
+	}
+	valkey.Status.ObservedGeneration = gen
+
+	if t.invalid != "" {
+		valkey.Status.Ready = false
+		set(hyperv1.ValkeyConditionDegraded, metav1.ConditionTrue, "InvalidSpec", t.invalid)
+		set(hyperv1.ValkeyConditionReady, metav1.ConditionFalse, "InvalidSpec", t.invalid)
+		return
+	}
+
+	// Degraded: the reconcile failed. Transient states requeue without an
+	// error and are Progressing instead.
+	if rerr != nil && !errors.Is(rerr, errClusterNotReady) {
+		set(hyperv1.ValkeyConditionDegraded, metav1.ConditionTrue, "ReconcileError", rerr.Error())
+	} else {
+		set(hyperv1.ValkeyConditionDegraded, metav1.ConditionFalse, "AsExpected", "the last reconcile succeeded")
+	}
+
+	hib := meta.FindStatusCondition(valkey.Status.Conditions, ConditionHibernated)
+	hibernating := hib != nil && hib.Reason != "Refused" && hib.Reason != "WaitingForRollout"
+
+	switch {
+	case hibernating && hib.Status == metav1.ConditionTrue:
+		set(hyperv1.ValkeyConditionProgressing, metav1.ConditionFalse, "Hibernated", hib.Message)
+	case hibernating:
+		set(hyperv1.ValkeyConditionProgressing, metav1.ConditionTrue, "Hibernating", hib.Message)
+	case t.progressing != nil:
+		set(hyperv1.ValkeyConditionProgressing, metav1.ConditionTrue, t.progressing.Reason, t.progressing.Message)
+	case rerr == nil:
+		set(hyperv1.ValkeyConditionProgressing, metav1.ConditionFalse, "Complete", "the cluster matches the spec")
+	}
+	// After an error Progressing keeps its last value: the error says
+	// nothing about whether the cluster is still changing.
+
+	switch {
+	case hibernating:
+		set(hyperv1.ValkeyConditionAvailable, metav1.ConditionFalse, "Hibernated", hib.Message)
+		set(hyperv1.ValkeyConditionReady, metav1.ConditionFalse, "Hibernated", hib.Message)
+	case valkey.Status.Ready:
+		set(hyperv1.ValkeyConditionAvailable, metav1.ConditionTrue, "ClusterHealthy",
+			"every node is reachable and the cluster owns every slot")
+		set(hyperv1.ValkeyConditionReady, metav1.ConditionTrue, "Ready", "the cluster is serving")
+	default:
+		msg := "the cluster is not healthy yet"
+		if t.progressing != nil {
+			msg = t.progressing.Message
+		} else if rerr != nil {
+			msg = rerr.Error()
+		}
+		set(hyperv1.ValkeyConditionAvailable, metav1.ConditionFalse, "ClusterUnhealthy", msg)
+		set(hyperv1.ValkeyConditionReady, metav1.ConditionFalse, "NotReady", msg)
+	}
+}

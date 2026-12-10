@@ -533,9 +533,6 @@ func (r *ValkeyReconciler) reconcileNetworkPolicy(ctx context.Context, valkey *h
 		}
 	}
 
-	if applied == want {
-		return nil
-	}
 	valkey.Status.NetworkPolicy = want
-	return r.Status().Update(ctx, valkey)
+	return nil
 }
