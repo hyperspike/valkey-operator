@@ -244,3 +244,39 @@ func TestFinishStatusRetriesAFailedPatchAfterATerminalError(t *testing.T) {
 		t.Fatalf("err = %v, want it to wrap the conflict", err)
 	}
 }
+
+// A reconcile that fails before acting on a new generation must not mark it
+// observed, nor leave Ready=True standing for it.
+func TestFailedReconcileDoesNotObserveANewGeneration(t *testing.T) {
+	v := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Generation: 4}}
+	v.Status.Ready = true
+	setStandardConditions(v, &statusTracker{}, nil)
+	if c := condition(t, v, hyperv1.ValkeyConditionReady); c.Status != metav1.ConditionTrue || v.Status.ObservedGeneration != 4 {
+		t.Fatalf("settled: Ready = %+v, observedGeneration %d", c, v.Status.ObservedGeneration)
+	}
+
+	// The spec is edited, and its first reconcile fails.
+	v.Generation = 5
+	setStandardConditions(v, &statusTracker{}, errors.New("services is forbidden"))
+	if v.Status.ObservedGeneration != 4 {
+		t.Errorf("observedGeneration = %d, want 4: nothing of generation 5 was applied", v.Status.ObservedGeneration)
+	}
+	if c := condition(t, v, hyperv1.ValkeyConditionReady); c.Status != metav1.ConditionFalse || c.Reason != "ReconcileError" {
+		t.Errorf("Ready = %+v", c)
+	}
+	if c := condition(t, v, hyperv1.ValkeyConditionAvailable); c.Status != metav1.ConditionTrue {
+		t.Errorf("Available = %+v: the old spec still serves", c)
+	}
+
+	// The next one succeeds: generation 5 is observed, and Ready again.
+	setStandardConditions(v, &statusTracker{}, nil)
+	if c := condition(t, v, hyperv1.ValkeyConditionReady); c.Status != metav1.ConditionTrue || v.Status.ObservedGeneration != 5 {
+		t.Errorf("after success: Ready = %+v, observedGeneration %d", c, v.Status.ObservedGeneration)
+	}
+
+	// Once generation 5 was acted on, a later error doesn't take it back.
+	setStandardConditions(v, &statusTracker{}, errors.New("dial timeout"))
+	if v.Status.ObservedGeneration != 5 {
+		t.Errorf("observedGeneration = %d after a later error, want 5", v.Status.ObservedGeneration)
+	}
+}

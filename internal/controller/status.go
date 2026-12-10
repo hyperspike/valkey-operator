@@ -130,7 +130,17 @@ func setStandardConditions(valkey *hyperv1.Valkey, t *statusTracker, rerr error)
 			Type: typ, Status: status, Reason: reason, Message: msg, ObservedGeneration: gen,
 		})
 	}
-	valkey.Status.ObservedGeneration = gen
+	failed := rerr != nil && !errors.Is(rerr, errClusterNotReady)
+	// A failed reconcile of a generation the operator has not acted on yet
+	// changed nothing for it: observedGeneration stays on the last one it
+	// did act on, and Ready says the new spec is not served yet (below).
+	// Otherwise a healthy cluster would read Ready=True with the new
+	// generation observed, which is how a GitOps tool recognises a spec
+	// that is live.
+	unobserved := failed && t.invalid == "" && valkey.Status.ObservedGeneration < gen
+	if !unobserved {
+		valkey.Status.ObservedGeneration = gen
+	}
 
 	if t.invalid != "" {
 		valkey.Status.Ready = false
@@ -146,7 +156,7 @@ func setStandardConditions(valkey *hyperv1.Valkey, t *statusTracker, rerr error)
 
 	// Degraded: the reconcile failed. Transient states requeue without an
 	// error and are Progressing instead.
-	if rerr != nil && !errors.Is(rerr, errClusterNotReady) {
+	if failed {
 		set(hyperv1.ValkeyConditionDegraded, metav1.ConditionTrue, "ReconcileError", rerr.Error())
 	} else {
 		set(hyperv1.ValkeyConditionDegraded, metav1.ConditionFalse, "AsExpected", "the last reconcile succeeded")
@@ -180,6 +190,11 @@ func setStandardConditions(valkey *hyperv1.Valkey, t *statusTracker, rerr error)
 	case hibernating:
 		set(hyperv1.ValkeyConditionAvailable, metav1.ConditionFalse, "Hibernated", hib.Message)
 		set(hyperv1.ValkeyConditionReady, metav1.ConditionFalse, "Hibernated", hib.Message)
+	case valkey.Status.Ready && unobserved:
+		set(hyperv1.ValkeyConditionAvailable, metav1.ConditionTrue, "ClusterHealthy",
+			"every node is reachable and the cluster owns every slot")
+		set(hyperv1.ValkeyConditionReady, metav1.ConditionFalse, "ReconcileError",
+			"the spec could not be applied yet: "+rerr.Error())
 	case valkey.Status.Ready && stillProgressing:
 		set(hyperv1.ValkeyConditionAvailable, metav1.ConditionTrue, "ClusterHealthy",
 			"every node is reachable and the cluster owns every slot")
