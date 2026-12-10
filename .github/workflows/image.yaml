@@ -115,7 +115,7 @@ jobs:
         outputs: type=image,"name=${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey",push-by-digest=true,name-canonical=true,push=true
 
     - name: Set up Cosign
-      uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
     - name: Sign Controller image with GitHub OIDC Token
       run: |
@@ -294,7 +294,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Set up Cosign
-        uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign the multi-platform images with GitHub OIDC Token
         run: |

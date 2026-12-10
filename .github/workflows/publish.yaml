@@ -169,7 +169,7 @@ jobs:
     # The .prov is what Helm and Argo CD verify; the cosign signature and the
     # build attestation let the same tools that check the images check the chart.
     - name: Set up Cosign
-      uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
     - name: Sign the OCI chart with GitHub OIDC Token
       run: cosign sign --yes ghcr.io/${{ github.repository_owner }}/charts/valkey-operator@${{ steps.push.outputs.digest }}
     - name: Attest the OCI chart
@@ -244,7 +244,7 @@ jobs:
         case "$digest" in sha256:*) ;; *) echo "::error::no digest for the pushed bundle image"; exit 1 ;; esac
         echo "digest=$digest" >> "$GITHUB_OUTPUT"
     - name: Set up Cosign
-      uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
     - name: Sign the bundle image with GitHub OIDC Token
       run: cosign sign --yes ghcr.io/${{ github.repository_owner }}/valkey-operator-bundle@${{ steps.push.outputs.digest }}
     - name: Attest the bundle image
