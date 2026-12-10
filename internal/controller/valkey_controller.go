@@ -37,6 +37,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"text/template"
 	"time"
 
@@ -1610,13 +1611,34 @@ func (r *ValkeyReconciler) announceIP(ctx context.Context, valkey *hyperv1.Valke
 	return nil
 }
 
-// unreachable marks err as transient (errClusterNotReady) unless the server
-// answered it, which a retry won't change.
+// unreachable marks err as transient (errClusterNotReady) when it is a
+// network failure a restarting pod causes: no DNS entry yet, a refused or
+// timed out connection, a connection closed under the client. Anything else
+// (an error the server answered, a missing password Secret or CA, a
+// certificate that doesn't verify, a cancelled reconcile) a retry won't fix,
+// so it is returned as it is and reaches the Degraded condition.
 func unreachable(podName string, err error) error {
-	if _, ok := valkeyClient.IsValkeyErr(err); ok {
-		return err
+	if transientNetErr(err) {
+		return notReadyf("pod %s is not reachable yet: %v", podName, err)
 	}
-	return notReadyf("pod %s is not reachable yet: %v", podName, err)
+	return err
+}
+
+// transientNetErr reports whether err is a network failure that goes away
+// once the pod it was dialling is back.
+func transientNetErr(err error) bool {
+	var certErr *tls.CertificateVerificationError
+	var authorityErr x509.UnknownAuthorityError
+	var hostErr x509.HostnameError
+	var invalidErr x509.CertificateInvalidError
+	if errors.As(err, &certErr) || errors.As(err, &authorityErr) ||
+		errors.As(err, &hostErr) || errors.As(err, &invalidErr) ||
+		errors.Is(err, context.Canceled) {
+		return false
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) || errors.Is(err, valkeyClient.ErrClosing) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNREFUSED)
 }
 
 func (r *ValkeyReconciler) fetchExternalIPs(ctx context.Context, valkey *hyperv1.Valkey) (map[string]string, error) {
