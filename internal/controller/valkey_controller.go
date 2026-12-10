@@ -375,8 +375,14 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 	if !standalone && externalAccess && externalType == LoadBalancer {
+		// The cluster already serves on its pod addresses, so waiting for
+		// the LoadBalancer IPs requeues without clearing Ready.
 		if err := r.setClusterAnnounceIp(ctx, valkey); err != nil {
-			return ctrl.Result{RequeueAfter: time.Second * 5}, nil
+			if errors.Is(err, errClusterNotReady) {
+				log.FromContext(ctx).Info("waiting for LoadBalancer IPs, requeueing", "reason", err.Error())
+				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+			}
+			return ctrl.Result{}, err
 		}
 	}
 	// A persistence switch runs on a healthy cluster and does not clear
@@ -942,27 +948,24 @@ func (r *ValkeyReconciler) GetPassword(ctx context.Context, valkey *hyperv1.Valk
 }
 
 func (r *ValkeyReconciler) buildCluster(ctx context.Context, valkey *hyperv1.Valkey) (*valkeyCluster, func(), error) {
-
 	nodes, closeNodes, err := r.getClusterNodes(ctx, valkey, selectorLabels(valkey))
-	shards := make([]*valkeyShard, shardCount(valkey))
-	for i := 0; i < int(shardCount(valkey)); i++ {
+	if err != nil {
+		return nil, closeNodes, err
+	}
+	n := int(shardCount(valkey))
+	shards := make([]*valkeyShard, n)
+	for i := 0; i < n; i++ {
 		shards[i] = &valkeyShard{
 			id:      i,
-			slotMin: i * 16384 / int(shardCount(valkey)),
-			slotMax: (i+1)*16384/int(shardCount(valkey)) - 1,
+			slotMin: i * clusterSlots / n,
+			slotMax: (i+1)*clusterSlots/n - 1,
 			nodes:   make([]*valkeyNode, 0),
 		}
 	}
 	for _, node := range nodes {
 		shards[node.shard].nodes = append(shards[node.shard].nodes, node)
-
 	}
-
-	cluster := &valkeyCluster{
-		shards: shards,
-	}
-
-	return cluster, closeNodes, err
+	return &valkeyCluster{shards: shards}, closeNodes, nil
 }
 
 func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valkey) error { // nolint:gocyclo
@@ -980,10 +983,6 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	if err != nil {
 		logger.Error(err, "failed to build cluster")
 		return err
-	}
-	if cluster == nil {
-		logger.Info("cluster is nil")
-		return nil
 	}
 
 	// get all connected nodes
@@ -1537,66 +1536,56 @@ func (r *ValkeyReconciler) clientOption(ctx context.Context, valkey *hyperv1.Val
 	return opt, nil
 }
 
+// setClusterAnnounceIp makes every node announce its LoadBalancer IP. A node
+// that already does is left alone, so a settled cluster costs one CONFIG GET
+// per node and raises no events. Services still waiting for an address are a
+// transient state (errClusterNotReady); anything else is a real error.
 func (r *ValkeyReconciler) setClusterAnnounceIp(ctx context.Context, valkey *hyperv1.Valkey) error {
 	logger := log.FromContext(ctx)
-
-	logger.Info("setting cluster announce ip")
 
 	ips, err := r.fetchExternalIPs(ctx, valkey)
 	if err != nil {
 		return err
 	}
 	if len(ips) == 0 {
-		return apierrors.NewBadRequest("external ip is empty")
+		return notReadyf("the LoadBalancer Services have no external IP yet")
 	}
-	clients := map[string]valkeyClient.Client{}
-	for podName, ip := range ips {
-		host := fmt.Sprintf("%s.%s-headless.%s.svc", podName, valkey.Name, valkey.Namespace)
-		address := fmt.Sprintf("%s:%d", host, ValkeyPort)
-		logger.Info("working on node", "ip", ip, "pod", podName, "address", address)
-		clients[podName], err = r.getClient(ctx, valkey, address)
-		if err != nil {
-			logger.Error(err, "failed to create valkey client")
+	pods := make([]string, 0, len(ips))
+	for pod := range ips {
+		pods = append(pods, pod)
+	}
+	sort.Strings(pods)
+	for _, podName := range pods {
+		if err := r.announceIP(ctx, valkey, podName, ips[podName]); err != nil {
+			logger.Error(err, "failed to set cluster announce ip", "pod", podName)
 			return err
 		}
-		defer clients[podName].Close()
-		logger.Info("setting cluster announce ip", "ip", ip, "pod", podName)
-		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Setting", "Configure", "%s",
-			fmt.Sprintf("Setting cluster announce ip %s on pod %s for %s/%s", ip, podName, valkey.Namespace, valkey.Name))
+	}
+	return nil
+}
 
-		out, err := clients[podName].Do(ctx, clients[podName].B().ConfigSet().ParameterValue().ParameterValue("cluster-announce-ip", ip).Build()).ToString()
-		if err != nil {
-			logger.Error(err, "failed to set cluster announce ip "+out)
-			return err
-		}
-		cfgs, err := clients[podName].Do(ctx, clients[podName].B().ConfigGet().Parameter("cluster-announce-ip").Build()).ToMap()
-		if err != nil {
-			logger.Error(err, "failed to get cluster announce ip")
-		}
-		for k, v := range cfgs {
-			str, _ := v.ToString()
-			if str != ip {
-				logger.Error(err, "failed to set cluster announce ip ", k, str)
-			}
-		}
-		time.Sleep(time.Second * 1)
+// announceIP sets cluster-announce-ip on one pod, unless it already holds ip.
+func (r *ValkeyReconciler) announceIP(ctx context.Context, valkey *hyperv1.Valkey, podName, ip string) error {
+	address := net.JoinHostPort(fmt.Sprintf("%s.%s-headless.%s.svc", podName, valkey.Name, valkey.Namespace),
+		strconv.Itoa(ValkeyPort))
+	vc, err := r.getClient(ctx, valkey, address)
+	if err != nil {
+		return err
 	}
-	/* this might be useful in the future
-	for podName, _ := range ips {
-		for shard, shardIp := range ips {
-			if shard == podName {
-				continue
-			}
-			time.Sleep(time.Second * 1)
-			logger.Info("node meeting peer", "peer", shardIp, "pod", podName)
-			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Setting", "Configure", "%s",
-				fmt.Sprintf("Node meeting peer %s on pod %s for %s/%s", shardIp, podName, valkey.Namespace, valkey.Name))
-			if err := clients[podName].Do(ctx, clients[podName].B().ClusterMeet().Ip(shardIp).Port(6379).Build()).Error(); err != nil {
-				logger.Error(err, "failed to cluster meet", "shard", shard, "ip", shardIp, "pod", podName)
-			}
-		}
+	defer vc.Close()
+
+	current, err := vc.Do(ctx, vc.B().ConfigGet().Parameter("cluster-announce-ip").Build()).AsStrMap()
+	if err != nil {
+		return fmt.Errorf("reading cluster-announce-ip on %s: %w", podName, err)
 	}
-	*/
+	if current["cluster-announce-ip"] == ip {
+		return nil
+	}
+	if err := vc.Do(ctx, vc.B().ConfigSet().ParameterValue().ParameterValue("cluster-announce-ip", ip).Build()).Error(); err != nil {
+		return fmt.Errorf("setting cluster-announce-ip on %s: %w", podName, err)
+	}
+	r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Setting", "Configure", "%s",
+		fmt.Sprintf("Set cluster announce ip %s on pod %s for %s/%s", ip, podName, valkey.Namespace, valkey.Name))
 	return nil
 }
 
