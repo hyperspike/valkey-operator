@@ -1391,8 +1391,39 @@ spec:
                         type: string
                       type: array
                       x-kubernetes-list-type: atomic
+                    image:
+                      description: |-
+                        Image holds the module, so it need not be built into the Valkey
+                        image. It is mounted read-only into the Valkey container as an image
+                        volume, which needs Kubernetes 1.35 or later (1.33 with the
+                        ImageVolume feature gate). The module must be built for the Valkey
+                        version and CPU architecture the pods run. Changing it rolls the pods.
+                      properties:
+                        pullPolicy:
+                          description: |-
+                            PullPolicy is Always, Never or IfNotPresent. Defaults to Always for
+                            a :latest tag and IfNotPresent otherwise.
+                          enum:
+                          - Always
+                          - Never
+                          - IfNotPresent
+                          type: string
+                        reference:
+                          description: |-
+                            Reference is the image reference, such as
+                            registry.example.com/valkey-bloom:1.0.0. Pin a tag or digest:
+                            pods pull it when they start, so a moving tag can leave pods on
+                            different builds of the module. imagePullSecrets apply.
+                          minLength: 1
+                          pattern: ^[^\s]+$
+                          type: string
+                      required:
+                      - reference
+                      type: object
                     path:
-                      description: Path to the module shared library.
+                      description: |-
+                        Path to the module shared library. Without image, it is a path in
+                        the Valkey image. With image, it is a path inside that image.
                       minLength: 1
                       pattern: ^[^\s]+$
                       type: string

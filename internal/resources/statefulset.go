@@ -300,6 +300,7 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 			})
 		}
 	}
+	addModuleVolumes(&sts.Spec.Template.Spec, valkey)
 	if valkey.Spec.EmptyDir != nil {
 		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, corev1.Volume{
 			Name:         DataVolumeName,
@@ -512,6 +513,11 @@ func userConfigHash(valkey *hyperv1.Valkey, extra string) string {
 	var b strings.Builder
 	for _, m := range valkey.Spec.Modules {
 		b.WriteString("module\x00" + m.Path + "\x00" + strings.Join(m.Args, "\x00") + "\x00")
+		// Only modules with an image add to the hash, so modules without
+		// one keep the hash they had before images were supported.
+		if m.Image != nil {
+			b.WriteString("image\x00" + m.Image.Reference + "\x00" + string(m.Image.PullPolicy) + "\x00")
+		}
 	}
 	b.WriteString("extra\x00" + extra)
 	sum := sha256.Sum256([]byte(b.String()))

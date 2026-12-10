@@ -453,7 +453,8 @@ const (
 
 // ModuleConfig defines a Valkey module to load at startup.
 type ModuleConfig struct {
-	// Path to the module shared library.
+	// Path to the module shared library. Without image, it is a path in
+	// the Valkey image. With image, it is a path inside that image.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:Pattern=`^[^\s]+$`
 	// +required
@@ -462,6 +463,29 @@ type ModuleConfig struct {
 	// +optional
 	// +listType=atomic
 	Args []string `json:"args,omitempty"`
+	// Image holds the module, so it need not be built into the Valkey
+	// image. It is mounted read-only into the Valkey container as an image
+	// volume, which needs Kubernetes 1.35 or later (1.33 with the
+	// ImageVolume feature gate). The module must be built for the Valkey
+	// version and CPU architecture the pods run. Changing it rolls the pods.
+	// +optional
+	Image *ModuleImage `json:"image,omitempty"`
+}
+
+// ModuleImage is an OCI image or artifact that holds a Valkey module.
+type ModuleImage struct {
+	// Reference is the image reference, such as
+	// registry.example.com/valkey-bloom:1.0.0. Pin a tag or digest:
+	// pods pull it when they start, so a moving tag can leave pods on
+	// different builds of the module. imagePullSecrets apply.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:Pattern=`^[^\s]+$`
+	Reference string `json:"reference"`
+	// PullPolicy is Always, Never or IfNotPresent. Defaults to Always for
+	// a :latest tag and IfNotPresent otherwise.
+	// +kubebuilder:validation:Enum=Always;Never;IfNotPresent
+	// +optional
+	PullPolicy corev1.PullPolicy `json:"pullPolicy,omitempty"`
 }
 
 // IssuerRef references a cert-manager issuer. It mirrors the issuerRef of a

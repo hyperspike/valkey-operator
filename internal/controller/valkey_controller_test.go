@@ -504,7 +504,56 @@ var _ = Describe("Valkey Controller", func() {
 			Entry("tlsClientAuth with an unknown field", "vk-val-15", hyperspikeiov1.ValkeySpec{
 				TLS: true, TLSClientAuth: &hyperspikeiov1.TLSClientAuthSpec{Mode: "Required", UserFrom: "SAN"},
 			}, "Unsupported value"),
+			Entry("module image", "vk-val-16", hyperspikeiov1.ValkeySpec{
+				Modules: []hyperspikeiov1.ModuleConfig{{
+					Path:  "/lib/bloom.so",
+					Image: &hyperspikeiov1.ModuleImage{Reference: "example.com/bloom:1", PullPolicy: corev1.PullIfNotPresent},
+				}},
+			}, ""),
+			Entry("module image without a reference", "vk-val-17", hyperspikeiov1.ValkeySpec{
+				Modules: []hyperspikeiov1.ModuleConfig{{Path: "bloom.so", Image: &hyperspikeiov1.ModuleImage{}}},
+			}, "spec.modules[0].image.reference"),
+			Entry("unknown module pull policy", "vk-val-18", hyperspikeiov1.ValkeySpec{
+				Modules: []hyperspikeiov1.ModuleConfig{{
+					Path:  "bloom.so",
+					Image: &hyperspikeiov1.ModuleImage{Reference: "example.com/bloom:1", PullPolicy: "Sometimes"},
+				}},
+			}, "Unsupported value"),
 		)
+
+		It("mounts module images and rolls the pods when one changes", func() {
+			nn := createValkey("vk-module-image", hyperspikeiov1.ValkeySpec{
+				Modules: []hyperspikeiov1.ModuleConfig{
+					{Path: "/usr/lib/valkey/libjson.so"},
+					{Path: "lib/bloom.so", Image: &hyperspikeiov1.ModuleImage{Reference: "example.com/bloom:1"}},
+				},
+			})
+			r := newReconciler()
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			sts := upsert(r, valkey)
+
+			var vol *corev1.Volume
+			for i := range sts.Spec.Template.Spec.Volumes {
+				if sts.Spec.Template.Spec.Volumes[i].Name == "module-1" {
+					vol = &sts.Spec.Template.Spec.Volumes[i]
+				}
+			}
+			Expect(vol).NotTo(BeNil(), "image volume for the module with an image")
+			Expect(vol.Image).NotTo(BeNil())
+			Expect(vol.Image.Reference).To(Equal("example.com/bloom:1"))
+			Expect(sts.Spec.Template.Spec.Containers[0].VolumeMounts).To(ContainElement(corev1.VolumeMount{
+				Name: "module-1", MountPath: "/valkey/modules/1", ReadOnly: true,
+			}))
+			generation := sts.Generation
+			Expect(upsert(r, valkey).Generation).To(Equal(generation), "idempotent")
+
+			hash := sts.Spec.Template.Annotations[resources.UserConfigHashAnnotation]
+			edit(valkey, func(s *hyperspikeiov1.ValkeySpec) { s.Modules[1].Image.Reference = "example.com/bloom:2" })
+			sts = upsert(r, valkey)
+			Expect(sts.Spec.Template.Annotations[resources.UserConfigHashAnnotation]).NotTo(Equal(hash))
+			Expect(sts.Spec.Template.Spec.Volumes).To(ContainElement(HaveField("VolumeSource.Image.Reference", "example.com/bloom:2")))
+		})
 
 		It("refuses to change standalone after creation", func() {
 			nn := createValkey("vk-standalone-switch", hyperspikeiov1.ValkeySpec{})

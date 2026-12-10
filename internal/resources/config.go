@@ -67,6 +67,7 @@ func ValkeyConf(valkey *hyperv1.Valkey, p PersistenceConf) (string, error) {
 		"confSave":        func() string { return p.Save },
 		"confAppendOnly":  func() string { return p.AppendOnly },
 		"confAppendFsync": func() string { return p.AppendFsync },
+		"modulePath":      modulePath,
 	}).Parse(string(tmpl))
 	if err != nil {
 		return "", fmt.Errorf("parsing valkey.conf: %w", err)
