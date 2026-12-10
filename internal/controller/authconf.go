@@ -73,6 +73,12 @@ func quoteConfValue(s string) string {
 func (r *ValkeyReconciler) upsertAuthConf(ctx context.Context, valkey *hyperv1.Valkey, password string) error {
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: authConfSecretName(valkey), Namespace: valkey.Namespace}}
 	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, secret, func() error {
+		// A Secret of this name that this Valkey doesn't control is someone
+		// else's: overwriting it, and making the Valkey its owner, would
+		// lose its data and have it deleted with the Valkey.
+		if secret.ResourceVersion != "" && !metav1.IsControlledBy(secret, valkey) {
+			return fmt.Errorf("secret %s exists and is not controlled by Valkey %s", secret.Name, valkey.Name)
+		}
 		secret.Labels = mergeLabels(secret.Labels, labels(valkey))
 		secret.Type = corev1.SecretTypeOpaque
 		secret.Data = map[string][]byte{
