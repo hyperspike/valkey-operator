@@ -327,7 +327,7 @@ func TestGlobalLBCommand(t *testing.T) {
 	for _, want := range []string{
 		globalLBMountPath + `/$POD_NAME`,
 		`--cluster-announce-ip "$ip" --replica-announce-ip "$ip"`,
-		`--requirepass "$VALKEY_PASSWORD"`,
+		`--include ` + authConfPath,
 		`--cluster-announce-hostname "$POD_NAME.east.cache-headless.cache.svc.clusterset.local"`,
 		`exec valkey-server "$@"`,
 	} {
@@ -335,7 +335,10 @@ func TestGlobalLBCommand(t *testing.T) {
 			t.Errorf("script %q lacks %q", script, want)
 		}
 	}
-	// kubelet expands $(VAR) in a command: the password must not be.
+	if strings.Contains(script, "PASSWORD") {
+		t.Errorf("script %q puts the password on the command line", script)
+	}
+	// kubelet expands $(VAR) in a command.
 	if strings.Contains(script, "$(") {
 		t.Errorf("script %q uses $(...), which kubelet would expand", script)
 	}

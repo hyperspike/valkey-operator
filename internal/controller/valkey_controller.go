@@ -271,8 +271,11 @@ func (r *ValkeyReconciler) reconcileValkey(ctx context.Context, valkey *hyperv1.
 	// Before external access: the proxy config embeds the password, so a
 	// new CR whose Secret came after it never got past the proxy.
 	if !valkey.Spec.AnonymousAuth {
-		_, err = r.upsertSecret(ctx, valkey, true)
+		password, err := r.upsertSecret(ctx, valkey, true)
 		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.upsertAuthConf(ctx, valkey, password); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -520,9 +523,8 @@ func resolveEndpointType(valkey *hyperv1.Valkey) string {
 // DNS name, which kubelet expands from POD_NAME; without it valkey reports
 // "?" as the endpoint and clients can't reach the node.
 //
-// The auth and anonymous command lines are kept exactly as they were before
-// the announce flag was added, so clusters on ip endpoints don't restart on
-// upgrade.
+// With a password, valkey-server includes it from auth.conf (see authconf.go)
+// rather than taking it on its command line.
 func valkeyCommand(valkey *hyperv1.Valkey) []string {
 	return valkeyCommandFor(valkey, nil)
 }
@@ -542,8 +544,7 @@ func valkeyCommandFor(valkey *hyperv1.Valkey, global *globalContext) []string {
 		cmd = []string{
 			"valkey-server",
 			valkeyConfPath,
-			"--requirepass", "$(VALKEY_PASSWORD)",
-			"--primaryauth", "$(VALKEY_PASSWORD)",
+			"--include", authConfPath,
 		}
 	}
 	if global.loadBalancer() {
@@ -563,12 +564,12 @@ func valkeyCommandFor(valkey *hyperv1.Valkey, global *globalContext) []string {
 // shell that reads the pod's LoadBalancer IP from the ConfigMap the operator
 // writes (absent until its Service has an address) and announces it from the
 // start, so that a restarted node never gossips its pod IP, which the other
-// members can't reach. The password is expanded by the shell, quoted, never
-// spliced into the script.
+// members can't reach. The password comes from auth.conf, as for every other
+// Valkey.
 func globalLBCommand(valkey *hyperv1.Valkey, global *globalContext) []string {
 	auth := `--protected-mode no`
 	if !valkey.Spec.AnonymousAuth {
-		auth = `--requirepass "$VALKEY_PASSWORD" --primaryauth "$VALKEY_PASSWORD"`
+		auth = `--include ` + authConfPath
 	}
 	script := `ip=""; f="` + globalLBMountPath + `/$POD_NAME"; if [ -r "$f" ]; then read -r ip < "$f" || true; fi; ` +
 		`set -- ` + valkeyConfPath + ` ` + auth + ` --cluster-announce-hostname "$POD_NAME.` + global.localDomain(valkey) + `"; ` +
@@ -3485,6 +3486,9 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		})
 	}
 	if !valkey.Spec.AnonymousAuth {
+		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, authConfVolume(valkey))
+		sts.Spec.Template.Spec.Containers[0].VolumeMounts = append(sts.Spec.Template.Spec.Containers[0].VolumeMounts,
+			corev1.VolumeMount{Name: authConfVolumeName, MountPath: authConfMountPath, ReadOnly: true})
 		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{
 			Name: "REDISCLI_AUTH",
 			ValueFrom: &corev1.EnvVarSource{
