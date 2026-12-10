@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -33,8 +34,9 @@ const servicePasswordIndex = "spec.servicePassword.name"
 //
 // The manager's Secret informer only lists the operator's own (labelled)
 // Secrets, and the user's carries no such label. So this watch has its own
-// cache: metadata only, without managed fields. A metadata watch still sees
-// every change, because each one moves the resourceVersion.
+// cache of every Secret's metadata, cut down to what names it (see
+// stripSecretMetadata). A metadata watch still sees every change, because
+// each one moves the resourceVersion.
 func watchServicePasswords(b *builder.Builder, mgr ctrl.Manager) (*builder.Builder, error) {
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &hyperv1.Valkey{}, servicePasswordIndex,
 		func(o client.Object) []string {
@@ -50,7 +52,7 @@ func watchServicePasswords(b *builder.Builder, mgr ctrl.Manager) (*builder.Build
 		HTTPClient:       mgr.GetHTTPClient(),
 		Scheme:           mgr.GetScheme(),
 		Mapper:           mgr.GetRESTMapper(),
-		DefaultTransform: cache.TransformStripManagedFields(),
+		DefaultTransform: stripSecretMetadata,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("creating the password Secret cache: %w", err)
@@ -84,4 +86,19 @@ func valkeysUsingPassword(ctx context.Context, c client.Reader, s client.Object)
 		reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&valkeys.Items[i])})
 	}
 	return reqs
+}
+
+// stripSecretMetadata keeps only what the password watch reads (the name,
+// the namespace and the resourceVersion) of each Secret in its cache. The
+// rest can be large, and can hold the Secret itself: kubectl apply's
+// last-applied-configuration annotation is the whole Secret, data and all.
+func stripSecretMetadata(in any) (any, error) {
+	if obj, err := meta.Accessor(in); err == nil {
+		obj.SetAnnotations(nil)
+		obj.SetLabels(nil)
+		obj.SetManagedFields(nil)
+		obj.SetOwnerReferences(nil)
+		obj.SetFinalizers(nil)
+	}
+	return in, nil
 }

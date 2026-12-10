@@ -55,3 +55,24 @@ func TestValkeysUsingPassword(t *testing.T) {
 		t.Fatalf("requests = %v, want ns/a and ns/b", got)
 	}
 }
+
+func TestStripSecretMetadata(t *testing.T) {
+	s := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{
+		Name: "pw", Namespace: "ns", ResourceVersion: "7",
+		Annotations:   map[string]string{"kubectl.kubernetes.io/last-applied-configuration": `{"data":{"pw":"aHVudGVyMg=="}}`},
+		Labels:        map[string]string{"a": "b"},
+		ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kubectl"}},
+		Finalizers:    []string{"f"},
+	}}
+	out, err := stripSecretMetadata(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := out.(*metav1.PartialObjectMetadata)
+	if got.Name != "pw" || got.Namespace != "ns" || got.ResourceVersion != "7" {
+		t.Fatalf("lost what the watch reads: %+v", got.ObjectMeta)
+	}
+	if got.Annotations != nil || got.Labels != nil || got.ManagedFields != nil || got.Finalizers != nil {
+		t.Fatalf("kept more than the watch reads: %+v", got.ObjectMeta)
+	}
+}
