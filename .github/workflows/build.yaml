@@ -44,7 +44,7 @@ jobs:
       run: make V=1
     - name: Extract metadata (Operator tags, labels) for Docker
       id: meta_operator
-      uses: docker/metadata-action@369eb591f429131d6889c46b94e711f089e6ca96
+      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302
       with:
         images: ${{ env.REGISTRY }}/hyperspike/valkey-operator
         tags: |

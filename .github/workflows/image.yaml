@@ -54,19 +54,19 @@ jobs:
 
     - name: Extract metadata (Controller tags, labels) for Docker
       id: meta_controller
-      uses: docker/metadata-action@369eb591f429131d6889c46b94e711f089e6ca96
+      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302
       with:
         images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
         tags: ${{ env.RELEASE_VERSION }}
     - name: Extract metadata (Sidecar tags, labels) for Docker
       id: meta_sidecar
-      uses: docker/metadata-action@369eb591f429131d6889c46b94e711f089e6ca96
+      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302
       with:
         images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey-sidecar
         tags: ${{ env.RELEASE_VERSION }}
     - name: Extract metadata (Valkey tags, labels) for Docker
       id: meta_valkey
-      uses: docker/metadata-action@369eb591f429131d6889c46b94e711f089e6ca96
+      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302
       with:
         images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey
         tags: ${{ env.VALKEY_VERSION }}
@@ -196,7 +196,7 @@ jobs:
 
       - name: Docker meta
         id: meta_controller
-        uses: docker/metadata-action@369eb591f429131d6889c46b94e711f089e6ca96
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302
         env:
           DOCKER_METADATA_ANNOTATIONS_LEVELS: index
         with:
@@ -212,7 +212,7 @@ jobs:
             $(printf '${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@sha256:%s ' *)
       - name: Docker meta
         id: meta_sidecar
-        uses: docker/metadata-action@369eb591f429131d6889c46b94e711f089e6ca96
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302
         env:
           DOCKER_METADATA_ANNOTATIONS_LEVELS: index
         with:
@@ -228,7 +228,7 @@ jobs:
             $(printf '${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey-sidecar@sha256:%s ' *)
       - name: Docker meta
         id: meta_valkey
-        uses: docker/metadata-action@369eb591f429131d6889c46b94e711f089e6ca96
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302
         env:
           DOCKER_METADATA_ANNOTATIONS_LEVELS: index
         with:
