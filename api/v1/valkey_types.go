@@ -37,9 +37,6 @@ import (
 // +kubebuilder:validation:XValidation:rule="has(self.global) == has(oldSelf.global)",message="global cannot be added or removed after creation"
 // +kubebuilder:validation:XValidation:rule="!has(self.global) || !has(self.standalone) || !self.standalone",message="global does not apply to a standalone server"
 type ValkeySpec struct {
-	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-
 	// Image to use
 	Image string `json:"image,omitempty"`
 
@@ -563,7 +560,6 @@ type LoadBalancerSettings struct {
 
 // ValkeyStatus defines the observed state of Valkey
 type ValkeyStatus struct {
-	// Important: Run "make" to regenerate code after modifying this file
 	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type" protobuf:"bytes,1,rep,name=conditions"`
 	Ready      bool               `json:"ready"`
 
@@ -676,7 +672,7 @@ type PersistenceSnapshotStatus struct {
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 // +kubebuilder:printcolumn:name="Nodes",type="integer",JSONPath=".spec.nodes"
 // +kubebuilder:printcolumn:name="Replicas",type="integer",JSONPath=".spec.replicas"
-// +kubebuilder:printcolumn:name="Volumme Permissions",type="boolean",priority=1,JSONPath=".spec.volumePermissions"
+// +kubebuilder:printcolumn:name="Volume Permissions",type="boolean",priority=1,JSONPath=".spec.volumePermissions"
 // +kubebuilder:printcolumn:name="Image",type="string",priority=1,JSONPath=".spec.image"
 type Valkey struct {
 	metav1.TypeMeta   `json:",inline"`

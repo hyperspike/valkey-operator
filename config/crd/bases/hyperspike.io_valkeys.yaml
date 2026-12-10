@@ -30,7 +30,7 @@ spec:
       name: Replicas
       type: integer
     - jsonPath: .spec.volumePermissions
-      name: Volumme Permissions
+      name: Volume Permissions
       priority: 1
       type: boolean
     - jsonPath: .spec.image
@@ -2675,8 +2675,6 @@ spec:
             description: ValkeyStatus defines the observed state of Valkey
             properties:
               conditions:
-                description: 'Important: Run "make" to regenerate code after modifying
-                  this file'
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.

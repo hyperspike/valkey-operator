@@ -2749,55 +2749,6 @@ func clusterDomain(valkey *hyperv1.Valkey) string {
 	return "cluster.local"
 }
 
-/*
-func (r *ValkeyReconciler) getPodIp(ctx context.Context, name, namespace string) (string, error) {
-	logger := log.FromContext(ctx)
-
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-		},
-	}
-	if err := r.waitForPod(ctx, name, namespace); err != nil {
-		return "", err
-	}
-
-	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, pod); err != nil {
-		logger.Error(err, "failed fetching pod", "name", name, "namespace", namespace)
-		return "", err
-	}
-	return pod.Status.PodIP, nil
-}
-
-func (r *ValkeyReconciler) waitForPod(ctx context.Context, name, namespace string) error {
-	logger := log.FromContext(ctx)
-
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-		},
-	}
-	var tries int
-	for {
-		if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, pod); err != nil {
-			logger.Error(err, "failed fetching pod", "name", name, "namespace", namespace)
-			continue
-		}
-		if pod.Status.Phase == corev1.PodRunning {
-			break
-		}
-		time.Sleep(time.Second * 3)
-		tries++
-		if tries > 15 {
-			return fmt.Errorf("pod %s/%s is not running", namespace, name)
-		}
-	}
-	return nil
-}
-*/
-
 // preserveNodesEnv copies VALKEY_NODES from existing into desired when both
 // describe a multi-node cluster.
 func preserveNodesEnv(existing, desired []corev1.EnvVar) {
