@@ -21,7 +21,7 @@ func TestUpsertAuthConfLeavesSomeoneElsesSecret(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(vk, theirs).Build()
 	r := &ValkeyReconciler{Client: c, Scheme: s, Recorder: events.NewFakeRecorder(5)}
 
-	if err := r.upsertAuthConf(context.Background(), vk, "hunter2"); err == nil {
+	if err := r.upsertAuthConf(context.Background(), vk, authConfState{password: "hunter2"}); err == nil {
 		t.Fatal("upsertAuthConf overwrote a Secret the Valkey doesn't control")
 	}
 	got := &corev1.Secret{}
@@ -37,7 +37,7 @@ func TestUpsertAuthConfLeavesSomeoneElsesSecret(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, pw := range []string{"one", "two"} {
-		if err := r.upsertAuthConf(context.Background(), vk, pw); err != nil {
+		if err := r.upsertAuthConf(context.Background(), vk, authConfState{password: pw}); err != nil {
 			t.Fatalf("upsertAuthConf(%s): %v", pw, err)
 		}
 	}

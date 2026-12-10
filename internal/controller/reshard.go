@@ -668,7 +668,7 @@ func (r *ValkeyReconciler) applyReshard(ctx context.Context, valkey *hyperv1.Val
 	password := ""
 	if !valkey.Spec.AnonymousAuth {
 		var err error
-		if password, err = r.GetPassword(ctx, valkey); err != nil {
+		if password, err = r.clusterPassword(ctx, valkey); err != nil {
 			return err
 		}
 	}

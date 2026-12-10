@@ -67,10 +67,11 @@ func quoteConfValue(s string) string {
 	return b.String()
 }
 
-// upsertAuthConf writes the Secret holding auth.conf, from the Valkey's
-// password. The pods read it when valkey-server starts, as they read the
-// password from the environment before.
-func (r *ValkeyReconciler) upsertAuthConf(ctx context.Context, valkey *hyperv1.Valkey, password string) error {
+// upsertAuthConf writes the Secret holding auth.conf: the password, the one
+// a rotation replaced (if it is still in use) and the rotation's revision
+// (see passwordrotation.go). The pods read it when valkey-server starts, as
+// they read the password from the environment before.
+func (r *ValkeyReconciler) upsertAuthConf(ctx context.Context, valkey *hyperv1.Valkey, st authConfState) error {
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: authConfSecretName(valkey), Namespace: valkey.Namespace}}
 	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, secret, func() error {
 		// A Secret of this name that this Valkey doesn't control is someone
@@ -82,8 +83,19 @@ func (r *ValkeyReconciler) upsertAuthConf(ctx context.Context, valkey *hyperv1.V
 		secret.Labels = mergeLabels(secret.Labels, labels(valkey))
 		secret.Type = corev1.SecretTypeOpaque
 		secret.Data = map[string][]byte{
-			authConfFile:        []byte(renderAuthConf(password)),
-			authConfPasswordKey: []byte(password),
+			authConfFile:        []byte(renderAuthConf(st.password)),
+			authConfPasswordKey: []byte(st.password),
+		}
+		if st.previous != "" {
+			secret.Data[authConfPreviousKey] = []byte(st.previous)
+		}
+		if st.revision != "" {
+			if secret.Annotations == nil {
+				secret.Annotations = map[string]string{}
+			}
+			secret.Annotations[passwordRevisionAnnotation] = st.revision
+		} else {
+			delete(secret.Annotations, passwordRevisionAnnotation)
 		}
 		return controllerutil.SetControllerReference(valkey, secret, r.Scheme)
 	})

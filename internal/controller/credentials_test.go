@@ -16,7 +16,8 @@ import (
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 )
 
-// The password Secret is read once per reconcile, however many pods are
+// The password Secret (counted here; auth.conf is read with it) is read once
+// per reconcile, however many pods are
 // dialed, and a failed read is not kept.
 func TestCachedClientOption(t *testing.T) {
 	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"}}
@@ -24,7 +25,7 @@ func TestCachedClientOption(t *testing.T) {
 	reads := 0
 	r.Client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
 		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, o ...client.GetOption) error {
-			if _, ok := obj.(*corev1.Secret); ok {
+			if _, ok := obj.(*corev1.Secret); ok && key.Name == vk.Name {
 				reads++
 			}
 			return cl.Get(ctx, key, obj, o...)
@@ -67,7 +68,7 @@ func TestCachedClientOptionConcurrent(t *testing.T) {
 	var reads atomic.Int32
 	r.Client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
 		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, o ...client.GetOption) error {
-			if _, ok := obj.(*corev1.Secret); ok {
+			if _, ok := obj.(*corev1.Secret); ok && key.Name == vk.Name {
 				reads.Add(1)
 			}
 			return cl.Get(ctx, key, obj, o...)

@@ -226,6 +226,21 @@ func (r *ValkeyReconciler) reconcileValkey(ctx context.Context, valkey *hyperv1.
 		return r.requeueIfNotReady(ctx, valkey, err)
 	}
 
+	// The password, before anything dials the pods or the proxy config,
+	// which embeds it, is written: a new CR whose Secret came after the
+	// proxy never got past it. A rotation the pods can't all take yet waits
+	// (see passwordrotation.go) while the rest of the reconcile goes on.
+	rotating := false
+	if !valkey.Spec.AnonymousAuth {
+		password, err := r.upsertSecret(ctx, valkey, true)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if rotating, err = r.reconcileAuth(ctx, valkey, password); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
 	// status.persistence must hold the mode the nodes' files are in before
 	// valkey.conf is rendered from it or the pods are rolled.
 	if err = r.initPersistenceStatus(ctx, valkey); err != nil {
@@ -272,18 +287,6 @@ func (r *ValkeyReconciler) reconcileValkey(ctx context.Context, valkey *hyperv1.
 
 	if valkey.Spec.TLS {
 		if err = r.upsertCertificate(ctx, valkey); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-
-	// Before external access: the proxy config embeds the password, so a
-	// new CR whose Secret came after it never got past the proxy.
-	if !valkey.Spec.AnonymousAuth {
-		password, err := r.upsertSecret(ctx, valkey, true)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if err := r.upsertAuthConf(ctx, valkey, password); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -415,6 +418,9 @@ func (r *ValkeyReconciler) reconcileValkey(ctx context.Context, valkey *hyperv1.
 	}
 	if rolling {
 		markProgressing(ctx, "RollingOut", "replacing the pods one at a time")
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	}
+	if rotating {
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 
@@ -1529,7 +1535,7 @@ func (r *ValkeyReconciler) clientOption(ctx context.Context, valkey *hyperv1.Val
 	}
 	if !valkey.Spec.AnonymousAuth {
 		var err error
-		opt.Password, err = r.GetPassword(ctx, valkey)
+		opt.Password, err = r.clusterPassword(ctx, valkey)
 		if err != nil {
 			logger.Error(err, "failed to get password")
 			return opt, err
@@ -1978,14 +1984,21 @@ func (r *ValkeyReconciler) upsertExternalAccessProxySecret(ctx context.Context, 
 	upstreamPassword := ""
 	downstreamPassword := ""
 	if !valkey.Spec.AnonymousAuth {
+		// Clients use the Valkey's password; the proxy reaches the pods
+		// with the one they run with, which differs during a rotation.
 		password, err := r.GetPassword(ctx, valkey)
+		if err != nil {
+			logger.Error(err, "failed to get password")
+			return err
+		}
+		upstream, err := r.clusterPassword(ctx, valkey)
 		if err != nil {
 			logger.Error(err, "failed to get password")
 			return err
 		}
 		downstreamPassword = `          downstream_auth_passwords:
           - inline_string: "` + password + `"`
-		upstreamPassword = `            inline_string: "` + password + `"`
+		upstreamPassword = `            inline_string: "` + upstream + `"`
 	}
 	// envoy.clusters.redis discovers the topology with CLUSTER SLOTS, which a
 	// standalone server rejects; it is reached as a plain DNS upstream instead.
@@ -3513,6 +3526,17 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		})
 	}
 	if !valkey.Spec.AnonymousAuth {
+		// A rotation's revision restarts the pods on the new auth.conf.
+		st, err := r.readAuthConf(ctx, valkey)
+		if err != nil {
+			return err
+		}
+		if st.revision != "" {
+			if sts.Spec.Template.Annotations == nil {
+				sts.Spec.Template.Annotations = map[string]string{}
+			}
+			sts.Spec.Template.Annotations[passwordRevisionAnnotation] = st.revision
+		}
 		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, authConfVolume(valkey))
 		sts.Spec.Template.Spec.Containers[0].VolumeMounts = append(sts.Spec.Template.Spec.Containers[0].VolumeMounts,
 			corev1.VolumeMount{Name: authConfVolumeName, MountPath: authConfMountPath, ReadOnly: true})
@@ -3593,6 +3617,9 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	}
 	if existingSts.Spec.Template.Annotations[userConfigHashAnnotation] != sts.Spec.Template.Annotations[userConfigHashAnnotation] {
 		updateReasons = append(updateReasons, "config")
+	}
+	if existingSts.Spec.Template.Annotations[passwordRevisionAnnotation] != sts.Spec.Template.Annotations[passwordRevisionAnnotation] {
+		updateReasons = append(updateReasons, "password")
 	}
 
 	desiredReplicas := podCount(valkey)

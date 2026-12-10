@@ -1,0 +1,267 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+
+	valkeyClient "github.com/valkey-io/valkey-go"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+)
+
+// Rotating the password.
+//
+// valkey-server reads auth.conf only when it starts, so a new password in the
+// Valkey's password Secret reaches no running pod by itself. Rewriting
+// auth.conf at once would leave every pod on the old password while the
+// operator, the probes of restarted pods and the clients moved to the new one.
+// So a rotation goes:
+//
+//  1. Every pod is given the new password next to the old one (ACL SETUSER
+//     default >new: the default user may have several), and authenticates to
+//     its primary with it (primaryauth). Both passwords now work everywhere.
+//  2. auth.conf is rewritten with the new password, and keeps the old one as
+//     previous-password. A new revision of it is stamped on the pod template
+//     (passwordRevisionAnnotation), which rolls the pods the usual way, one
+//     at a time. Each comes back with the new password only.
+//  3. A pod that restarts before the kubelet has refreshed its copy of
+//     auth.conf comes back with the old password only: until every pod
+//     carries the new revision, each reconcile gives the new password to any
+//     pod that still lacks it. Then previous-password is dropped.
+//
+// Until step 1 has reached every pod, auth.conf keeps the old password, and
+// the operator, which dials with whatever auth.conf holds (clusterPassword),
+// keeps working on it.
+
+const (
+	// authConfPreviousKey holds the password a rotation replaced, until
+	// every pod has restarted with the new one.
+	authConfPreviousKey = "previous-password"
+	// passwordRevisionAnnotation names the rotation auth.conf is at, on its
+	// Secret and on the pod template. Absent until the first rotation, so an
+	// operator upgrade restarts nothing.
+	passwordRevisionAnnotation = "hyperspike.io/password-revision"
+)
+
+// authConfState is what the auth.conf Secret holds.
+type authConfState struct {
+	found    bool
+	password string
+	previous string
+	revision string
+}
+
+// readAuthConf reads the Valkey's auth.conf Secret. A Secret of that name the
+// Valkey doesn't control counts as none: upsertAuthConf reports it.
+func (r *ValkeyReconciler) readAuthConf(ctx context.Context, valkey *hyperv1.Valkey) (authConfState, error) {
+	secret := &corev1.Secret{}
+	err := r.Get(ctx, client.ObjectKey{Namespace: valkey.Namespace, Name: authConfSecretName(valkey)}, secret)
+	if apierrors.IsNotFound(err) {
+		return authConfState{}, nil
+	}
+	if err != nil {
+		return authConfState{}, err
+	}
+	if !metav1.IsControlledBy(secret, valkey) {
+		return authConfState{}, nil
+	}
+	return authConfState{
+		found:    true,
+		password: string(secret.Data[authConfPasswordKey]),
+		previous: string(secret.Data[authConfPreviousKey]),
+		revision: secret.Annotations[passwordRevisionAnnotation],
+	}, nil
+}
+
+// clusterPassword is the password the pods run with: auth.conf's, or the
+// Valkey's own before there is an auth.conf.
+func (r *ValkeyReconciler) clusterPassword(ctx context.Context, valkey *hyperv1.Valkey) (string, error) {
+	st, err := r.readAuthConf(ctx, valkey)
+	if err != nil {
+		return "", err
+	}
+	if st.password != "" {
+		return st.password, nil
+	}
+	return r.GetPassword(ctx, valkey)
+}
+
+// reconcileAuth brings auth.conf, and the running pods, to the password in
+// the Valkey's password Secret. It reports whether a rotation is waiting on
+// pods it could not reach yet, which the caller requeues.
+func (r *ValkeyReconciler) reconcileAuth(ctx context.Context, valkey *hyperv1.Valkey, password string) (bool, error) {
+	st, err := r.readAuthConf(ctx, valkey)
+	if err != nil {
+		return false, err
+	}
+	switch {
+	case !st.found || st.password == "":
+		return false, r.upsertAuthConf(ctx, valkey, authConfState{password: password})
+
+	case st.password != password:
+		if err := r.acceptPassword(ctx, valkey, password, st.password, st.previous); err != nil {
+			return r.rotationWaits(ctx, err)
+		}
+		rev, err := randString(12)
+		if err != nil {
+			return false, err
+		}
+		if err := r.upsertAuthConf(ctx, valkey, authConfState{
+			password: password, previous: st.password, revision: rev,
+		}); err != nil {
+			return false, err
+		}
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "PasswordRotated", "Rotate", "%s",
+			"Every pod accepts the new password; rolling the pods to drop the old one")
+		return false, nil
+
+	case st.previous != "":
+		// Rotated: heal any pod that restarted from a stale auth.conf, until
+		// every pod has started from the new one.
+		if err := r.acceptPassword(ctx, valkey, password, st.previous); err != nil {
+			return r.rotationWaits(ctx, err)
+		}
+		done, err := r.podsOnPasswordRevision(ctx, valkey, st.revision)
+		if err != nil || !done {
+			return false, err
+		}
+		return false, r.upsertAuthConf(ctx, valkey, authConfState{password: password, revision: st.revision})
+
+	default:
+		return false, r.upsertAuthConf(ctx, valkey, st)
+	}
+}
+
+// rotationWaits turns a pod that can't be reached yet into a requeue: the
+// cluster keeps running on the password auth.conf holds meanwhile.
+func (r *ValkeyReconciler) rotationWaits(ctx context.Context, err error) (bool, error) {
+	if !errors.Is(err, errClusterNotReady) {
+		return false, err
+	}
+	log.FromContext(ctx).Info("password rotation waiting for the pods", "reason", err.Error())
+	markProgressing(ctx, "RotatingPassword", err.Error())
+	return true, nil
+}
+
+// valkeyPods are the Valkey's server pods, the surge pods of a rollout
+// included, that are not being deleted.
+func (r *ValkeyReconciler) valkeyPods(ctx context.Context, valkey *hyperv1.Valkey) ([]corev1.Pod, error) {
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(instanceLabels(valkey))); err != nil {
+		return nil, fmt.Errorf("listing the pods: %w", err)
+	}
+	out := make([]corev1.Pod, 0, len(pods.Items))
+	for _, p := range pods.Items {
+		c := p.Labels["app.kubernetes.io/component"]
+		if (c != Valkey && c != ValkeySurge) || p.DeletionTimestamp != nil {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// acceptPassword makes every pod accept password, dialling each with
+// whichever of password and others it takes, and has each authenticate to
+// its primary with it. A pod that can't be reached yet is errClusterNotReady.
+//
+// Every pod is given the password before any authenticates with it: a
+// replica that reconnects in between must find its primary taking it.
+func (r *ValkeyReconciler) acceptPassword(ctx context.Context, valkey *hyperv1.Valkey, password string, others ...string) error {
+	pods, err := r.valkeyPods(ctx, valkey)
+	if err != nil {
+		return err
+	}
+	clients := make([]valkeyClient.Client, 0, len(pods))
+	defer func() {
+		for _, vc := range clients {
+			vc.Close()
+		}
+	}()
+	for _, pod := range pods {
+		if pod.Status.PodIP == "" {
+			return notReadyf("pod %s has no IP yet", pod.Name)
+		}
+		addr := net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(ValkeyPort))
+		vc, err := r.dialWithAny(ctx, valkey, addr, append([]string{password}, others...))
+		if err != nil {
+			return unreachable(pod.Name, fmt.Errorf("dialling %s: %w", pod.Name, err))
+		}
+		clients = append(clients, vc)
+		if err := vc.Do(ctx, vc.B().AclSetuser().Username("default").Rule(">"+password).Build()).Error(); err != nil {
+			return unreachable(pod.Name, fmt.Errorf("adding the new password on %s: %w", pod.Name, err))
+		}
+	}
+	for i, vc := range clients {
+		if err := vc.Do(ctx, vc.B().ConfigSet().ParameterValue().ParameterValue("primaryauth", password).Build()).Error(); err != nil {
+			return unreachable(pods[i].Name, fmt.Errorf("setting primaryauth on %s: %w", pods[i].Name, err))
+		}
+	}
+	return nil
+}
+
+// dialWithAny connects to addr with the first of passwords the server
+// takes.
+func (r *ValkeyReconciler) dialWithAny(ctx context.Context, valkey *hyperv1.Valkey, addr string, passwords []string) (valkeyClient.Client, error) {
+	base, err := r.cachedClientOption(ctx, valkey)
+	if err != nil {
+		return nil, err
+	}
+	var lastErr error
+	tried := map[string]bool{}
+	for _, pw := range passwords {
+		if pw == "" || tried[pw] {
+			continue
+		}
+		tried[pw] = true
+		opt := copyClientOption(base)
+		opt.Password = pw
+		opt.InitAddress = []string{addr}
+		opt.ForceSingleClient = true
+		vc, err := valkeyClient.NewClient(opt)
+		if err == nil {
+			err = vc.Do(ctx, vc.B().Ping().Build()).Error()
+			if err == nil {
+				return vc, nil
+			}
+			vc.Close()
+		}
+		if !wrongPassword(err) {
+			return nil, err
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no password to dial with")
+	}
+	return nil, lastErr
+}
+
+// wrongPassword reports whether the server refused the password.
+func wrongPassword(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "WRONGPASS")
+}
+
+// podsOnPasswordRevision reports whether every pod started from the pod
+// template of the given auth.conf revision.
+func (r *ValkeyReconciler) podsOnPasswordRevision(ctx context.Context, valkey *hyperv1.Valkey, revision string) (bool, error) {
+	pods, err := r.valkeyPods(ctx, valkey)
+	if err != nil {
+		return false, err
+	}
+	for _, p := range pods {
+		if p.Annotations[passwordRevisionAnnotation] != revision {
+			return false, nil
+		}
+	}
+	return true, nil
+}
