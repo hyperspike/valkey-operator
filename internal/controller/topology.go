@@ -303,6 +303,9 @@ func (r *ValkeyReconciler) requireConverged(_ context.Context, t *topology) erro
 // member's primary already owns some: the cluster exists. A home that knows
 // of no slot at all first asks the other members, so that one that lost its
 // nodes.conf joins them instead of creating a second cluster.
+//
+// A member that doesn't go on may have started a slot migration while it was
+// the home. It is seen to its end here, or status would report it for good.
 func (r *ValkeyReconciler) placeMembers(ctx context.Context, t *topology) error {
 	g := t.global
 	if g == nil {
@@ -320,6 +323,9 @@ func (r *ValkeyReconciler) placeMembers(ctx context.Context, t *topology) error 
 		promotion.Message = "primaries are spread over the members: Valkey's own election replaces a lost member's"
 		r.globalCondition(ctx, g, promotion)
 		t.done = true
+		if err := r.checkMigration(ctx, t); err != nil {
+			return err
+		}
 		return r.reconcileSpread(ctx, t.valkey, g, t.nodes, t.foreign, t.claims)
 	case !g.home():
 		promotion.Reason = "NotHome"
@@ -329,6 +335,9 @@ func (r *ValkeyReconciler) placeMembers(ctx context.Context, t *topology) error 
 		}
 		r.globalCondition(ctx, g, promotion)
 		t.done = true
+		if err := r.checkMigration(ctx, t); err != nil {
+			return err
+		}
 		return r.reconcileSatellite(ctx, t.valkey, g, t.nodes, t.foreign)
 	case !g.spread():
 		return r.reconcileHomeForeign(ctx, t.valkey, g, t.nodes, t.foreign, t.claims)

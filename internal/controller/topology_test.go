@@ -15,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/cluster"
 	"hyperspike.io/valkey-operator/internal/cluster/clustertest"
 	"hyperspike.io/valkey-operator/internal/resources"
 )
@@ -291,5 +292,51 @@ func TestReshardReportsAFailedMigration(t *testing.T) {
 	f.want("vk-0 0-8191 +0", "vk-1 8192-16383 +0")
 	if n := f.sim.Keys(); n != 16384 {
 		t.Errorf("%d keys, want 16384", n)
+	}
+}
+
+// A home that stops being one while it migrates slots never gets to the
+// reshard step again, and still reports the migration until it ends, not for
+// good.
+func TestMigrationOfAFormerHomeEnds(t *testing.T) {
+	_, _, satellite := testGlobal("west")
+	for name, g := range map[string]*globalContext{"satellite": satellite, "spread": spreadGlobal("west")} {
+		t.Run(name, func(t *testing.T) {
+			f := newTopology(t, "9.0.1", 1, 0)
+			f.settle()
+			f.sim.Fill()
+			f.sim.MigrationPolls = 3
+			f.scale(2)
+			for range 20 {
+				if _ = f.pass(); f.vk.Status.SlotMigration != nil {
+					break
+				}
+			}
+			if f.vk.Status.SlotMigration == nil {
+				t.Fatal("no migration started")
+			}
+
+			place := func() error {
+				ctx, done := withSession(context.Background())
+				defer done()
+				snap, err := f.r.observe(ctx, f.vk)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return f.r.placeMembers(ctx, &topology{valkey: f.vk, global: g, snap: snap, nodes: snap.Connected(),
+					foreign: map[string]*cluster.Peer{"e0": primaryPeer("e0", 0)}})
+			}
+			if err := place(); !errors.Is(err, errClusterNotReady) || f.vk.Status.SlotMigration == nil {
+				t.Errorf("while it runs: %v, status.slotMigration = %+v", err, f.vk.Status.SlotMigration)
+			}
+			for range 10 {
+				if err := place(); err != nil && !errors.Is(err, errClusterNotReady) {
+					t.Fatal(err)
+				}
+			}
+			if m := f.vk.Status.SlotMigration; m != nil {
+				t.Errorf("status.slotMigration stays after the migration: %+v", m)
+			}
+		})
 	}
 }
