@@ -1,10 +1,12 @@
 // Command namespaced-rbac writes the Role of a namespace-scoped operator from
 // the ClusterRole controller-gen generates: the same rules, without the
-// cluster-scoped resources, which a Role can't grant. make manifests runs it.
+// cluster-scoped resources, which a Role can't grant. It reads the one and
+// writes the other; make manifests runs it.
 package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"slices"
 
@@ -18,10 +20,7 @@ import (
 var clusterScoped = []string{"nodes", "storageclasses", "clusterissuers", "customresourcedefinitions"}
 
 func main() {
-	if len(os.Args) != 3 {
-		fail(fmt.Errorf("usage: %s <ClusterRole file> <Role file>", os.Args[0]))
-	}
-	in, err := os.ReadFile(os.Args[1])
+	in, err := io.ReadAll(os.Stdin)
 	if err != nil {
 		fail(err)
 	}
@@ -29,7 +28,7 @@ func main() {
 	if err != nil {
 		fail(err)
 	}
-	if err := os.WriteFile(os.Args[2], out, 0o600); err != nil {
+	if _, err := os.Stdout.Write(out); err != nil {
 		fail(err)
 	}
 }

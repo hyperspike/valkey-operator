@@ -78,7 +78,7 @@ help: ## Display this help.
 .PHONY: manifests
 manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and CustomResourceDefinition objects.
 	$Q$(CONTROLLER_GEN) rbac:roleName=manager-role crd webhook paths="./..." output:crd:artifacts:config=config/crd/bases
-	$Q$(GO) run ./hack/namespaced-rbac config/rbac/role.yaml config/namespaced/rbac/role.yaml
+	$Q$(GO) run ./hack/namespaced-rbac < config/rbac/role.yaml > config/namespaced/rbac/role.yaml.tmp && mv config/namespaced/rbac/role.yaml.tmp config/namespaced/rbac/role.yaml
 
 .PHONY: generate
 generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.
