@@ -148,11 +148,17 @@ func (r *ValkeyReconciler) startSurge(ctx context.Context, valkey *hyperv1.Valke
 const surgeRevisionAnnotation = "hyperspike.io/surge-revision"
 
 // surgeSuperseded reports whether the surge pods can't start and never will:
-// one of them doesn't answer, and the template they were made from is no
-// longer the main StatefulSet's. Nothing updates them (see
+// one of them doesn't answer and has been stuck for stuckFor (see
+// surgePodsStuck), and the template they were made from is no longer the
+// main StatefulSet's. One that only misses a probe, restarting or syncing,
+// isn't: in a surge with replicas none of them owns a slot, so nothing else
+// would keep the rollout from starting over. Nothing updates them (see
 // SurgeStatefulSet), so they have to go for the rollout to start again with
 // the new one. They may, as the main pods own every slot.
-func surgeSuperseded(valkey *hyperv1.Valkey, sts, surgeSts *appsv1.StatefulSet, mainSnap, surgeSnap *cluster.Snapshot) bool {
+func surgeSuperseded(valkey *hyperv1.Valkey, sts, surgeSts *appsv1.StatefulSet, mainSnap, surgeSnap *cluster.Snapshot, stuck bool) bool {
+	if !stuck {
+		return false
+	}
 	switch surgeSts.Annotations[surgeRevisionAnnotation] {
 	case sts.Status.UpdateRevision:
 		return false
@@ -169,6 +175,17 @@ func surgeSuperseded(valkey *hyperv1.Valkey, sts, surgeSts *appsv1.StatefulSet, 
 	return len(answering) < int(ptr.Deref(surgeSts.Spec.Replicas, 0)) &&
 		!slices.ContainsFunc(answering, (*cluster.Node).OwnsSlots) &&
 		cluster.CoversAllSlots(mainSnap.Connected())
+}
+
+// surgePodsStuck reports whether a surge pod has not been able to start its
+// server for stuckFor (see podStuck).
+func (r *ValkeyReconciler) surgePodsStuck(ctx context.Context, valkey *hyperv1.Valkey) (bool, error) {
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace),
+		client.MatchingLabels(resources.ComponentSelector(valkey, resources.ValkeySurge))); err != nil {
+		return false, fmt.Errorf("listing the surge pods: %w", err)
+	}
+	return slices.ContainsFunc(pods.Items, func(p corev1.Pod) bool { return stuckLong(&p) }), nil
 }
 
 // surgeServing reports whether the main and the surge pods together serve
@@ -404,7 +421,11 @@ func (r *ValkeyReconciler) reconcileSurge(ctx context.Context, valkey *hyperv1.V
 		return requeue, nil
 	}
 
-	if surgeSuperseded(valkey, sts, surgeSts, mainSnap, surgeSnap) {
+	stuck, err := r.surgePodsStuck(ctx, valkey)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if surgeSuperseded(valkey, sts, surgeSts, mainSnap, surgeSnap, stuck) {
 		if err := r.deleteSurge(ctx, valkey, surgeSts); err != nil {
 			return ctrl.Result{}, err
 		}

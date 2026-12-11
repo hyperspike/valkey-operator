@@ -322,13 +322,20 @@ func (r *ValkeyReconciler) stuckPods(ctx context.Context, valkey *hyperv1.Valkey
 		pod := &pods.Items[i]
 		// A pod counts toward all only once stuck for stuckFor too: a pull
 		// that failed once on every pod is no reason to skip the places.
-		if running, _ := serverState(pod); running || !podStuck(pod) || time.Since(stuckSince(pod)) < stuckFor {
+		if !stuckLong(pod) {
 			all = false
 		} else {
 			anyStuck = true
 		}
 	}
 	return anyStuck, all, nil
+}
+
+// stuckLong reports whether the pod has not been able to start its server
+// for stuckFor.
+func stuckLong(pod *corev1.Pod) bool {
+	running, _ := serverState(pod)
+	return !running && podStuck(pod) && time.Since(stuckSince(pod)) >= stuckFor
 }
 
 // stuckSince is when a pod that podStuck reports was last fine, as far as can
@@ -367,7 +374,7 @@ func pullSecretTwice(t *corev1.PodTemplateSpec) bool {
 // operator does nothing with it, so its rollout is held where it is, and it
 // is the spec, not the upgrade, that keeps it from being healthy. A paused
 // one does count, unless it was done: it may well be paused because the
-// upgrade broke it.
+// upgrade broke it. Nor does one that is done (see placeFreed).
 //
 // It reads the StatefulSets from the cache, not live as other reads of them
 // are: every waiting Valkey does this every upgradePoll, and a list of all of
@@ -411,14 +418,18 @@ func (r *ValkeyReconciler) upgrading(ctx context.Context, self *hyperv1.Valkey) 
 			if specInvalid(other) {
 				continue
 			}
+			// One whose rollout is done and that serves doesn't hold it,
+			// though it may not have given it back: only the workload
+			// phase does that, and a reconcile that halts before it (a
+			// member waiting for its ValkeyGlobal, a Service for its
+			// address) or a paused one never gets there.
+			if done, err := r.placeFreed(ctx, other, sts); err != nil {
+				return nil, err
+			} else if done {
+				continue
+			}
 			name := key.String()
 			if paused(other) {
-				// Nothing takes its place away while it is paused.
-				if done, err := r.upgradeDone(ctx, other, sts); err != nil {
-					return nil, err
-				} else if done {
-					continue
-				}
 				name += pausedSuffix
 			}
 			out.held[key] = name
@@ -497,7 +508,26 @@ func (r *ValkeyReconciler) settledAnnotations(ctx context.Context, valkey *hyper
 // upgradeDone reports whether the Valkey runs on its StatefulSet's template
 // alone, and is healthy on it.
 func (r *ValkeyReconciler) upgradeDone(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet) (bool, error) {
-	if !valkey.Status.Ready || rolloutHeld(sts) || statefulSetRolling(sts) ||
+	if !valkey.Status.Ready {
+		return false, nil
+	}
+	return r.rolloutDone(ctx, valkey, sts)
+}
+
+// placeFreed is upgradeDone for another Valkey's place, as upgrading sees
+// it: a Valkey whose reconcile halts before the workload phase is not Ready,
+// but if it serves on its new pods the upgrade didn't break it.
+func (r *ValkeyReconciler) placeFreed(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet) (bool, error) {
+	if !valkey.Status.Ready && !meta.IsStatusConditionTrue(valkey.Status.Conditions, hyperv1.ValkeyConditionAvailable) {
+		return false, nil
+	}
+	return r.rolloutDone(ctx, valkey, sts)
+}
+
+// rolloutDone reports whether the Valkey runs on its StatefulSet's template
+// alone, with every pod Ready.
+func (r *ValkeyReconciler) rolloutDone(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet) (bool, error) {
+	if rolloutHeld(sts) || statefulSetRolling(sts) ||
 		sts.Status.ReadyReplicas < ptr.Deref(sts.Spec.Replicas, 1) {
 		return false, nil
 	}

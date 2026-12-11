@@ -187,16 +187,22 @@ func TestSurgeSuperseded(t *testing.T) {
 		if tc.from != "" {
 			surge.Annotations = map[string]string{surgeRevisionAnnotation: tc.from}
 		}
-		if got := surgeSuperseded(vk, sts, surge, tc.main, tc.surge); got != tc.want {
+		if got := surgeSuperseded(vk, sts, surge, tc.main, tc.surge, true); got != tc.want {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 		}
 	}
+	// A surge pod that only missed a probe (restarting, or syncing) is kept.
+	notStuck := resources.SurgeStatefulSet(vk, sts, 1)
+	notStuck.Annotations = map[string]string{surgeRevisionAnnotation: "old"}
+	if surgeSuperseded(vk, sts, notStuck, node(true, all), node(false, nil), false) {
+		t.Error("surge pods that aren't stuck are removed")
+	}
 	// v0.4.0 left no annotation.
 	old := resources.SurgeStatefulSet(vk, template("valkey:bad"), 1)
-	if !surgeSuperseded(vk, sts, old, node(true, all), node(false, nil)) {
+	if !surgeSuperseded(vk, sts, old, node(true, all), node(false, nil), true) {
 		t.Error("surge pods on an older template without an annotation are kept")
 	}
-	if surgeSuperseded(vk, sts, old, node(true, nil), node(false, nil)) {
+	if surgeSuperseded(vk, sts, old, node(true, nil), node(false, nil), true) {
 		t.Error("surge pods are removed while the main pods don't own every slot")
 	}
 	// As the API server stores it, with its defaults.
@@ -205,7 +211,7 @@ func TestSurgeSuperseded(t *testing.T) {
 	stored.Spec.Template.Spec.TerminationGracePeriodSeconds = ptr.To(int64(30))
 	stored.Spec.Template.Spec.Containers[0].TerminationMessagePath = corev1.TerminationMessagePathDefault
 	stored.Spec.Template.Spec.Containers[0].ImagePullPolicy = corev1.PullIfNotPresent
-	if surgeSuperseded(vk, sts, stored, node(true, all), node(false, nil)) {
+	if surgeSuperseded(vk, sts, stored, node(true, all), node(false, nil), true) {
 		t.Error("surge pods without an annotation are removed for the API server's defaults")
 	}
 }

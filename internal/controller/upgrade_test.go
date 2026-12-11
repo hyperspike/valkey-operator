@@ -8,8 +8,10 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -151,6 +153,58 @@ func TestUpgradingCountsClaims(t *testing.T) {
 	r.places.release(client.ObjectKeyFromObject(b))
 	if len(r.places.taken) != 0 {
 		t.Errorf("claims left: %v", r.places.taken)
+	}
+}
+
+// A Valkey whose rollout is done and that serves doesn't hold its place,
+// though its reconcile halts before the workload phase gives it back.
+func TestUpgradingSkipsAFinishedHolder(t *testing.T) {
+	ctx := context.Background()
+	s := reviewScheme(t)
+	if err := appsv1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := corev1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	a := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "ns"}}
+	b := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "b", Namespace: "ns"}}
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "ns",
+			Labels:      map[string]string{resources.LabelName: resources.Valkey},
+			Annotations: map[string]string{upgradingAnnotation: annotationTrue}},
+		Spec: appsv1.StatefulSetSpec{Replicas: ptr.To(int32(3))},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(a, b, sts).WithStatusSubresource(a, sts).Build()
+	r := &ValkeyReconciler{Client: c, Scheme: s, GlobalConfig: &globalcfg.Config{OperatorVersion: "v0.5.0"}}
+	held := func() []string {
+		t.Helper()
+		out, err := r.placesHeld(ctx, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	if got := held(); !slices.Equal(got, []string{"ns/a"}) {
+		t.Errorf("while it rolls: %v", got)
+	}
+	// Every pod runs the new template and is Ready.
+	sts.Status = appsv1.StatefulSetStatus{Replicas: 3, ReadyReplicas: 3, UpdatedReplicas: 3,
+		CurrentRevision: "r2", UpdateRevision: "r2"}
+	if err := c.Status().Update(ctx, sts); err != nil {
+		t.Fatal(err)
+	}
+	if got := held(); !slices.Equal(got, []string{"ns/a"}) {
+		t.Errorf("rolled, but not serving: %v", got)
+	}
+	// Not Ready, as membership waits for its ValkeyGlobal, but serving.
+	meta.SetStatusCondition(&a.Status.Conditions, metav1.Condition{Type: hyperv1.ValkeyConditionAvailable,
+		Status: metav1.ConditionTrue, Reason: "ClusterServing"})
+	if err := c.Status().Update(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	if got := held(); len(got) != 0 {
+		t.Errorf("done and serving: %v", got)
 	}
 }
 

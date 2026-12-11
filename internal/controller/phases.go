@@ -148,7 +148,13 @@ func (r *ValkeyReconciler) waitUnready(ctx context.Context, valkey *hyperv1.Valk
 		// before no longer holds, but still: a reshard changes it on every
 		// pass and requeues every second.
 		every := nodeProbeInterval
-		if changed {
+		switch {
+		case valkey.Status.Ready:
+			// The first pass that isn't Ready probes whatever the last
+			// probe was: Available is kept from here on while the probes
+			// are throttled, so what it keeps has to have been seen.
+			every = 0
+		case changed:
 			every = nodeProbeChangedInterval
 		}
 		r.refreshNodeStatus(ctx, valkey, every)
@@ -158,7 +164,9 @@ func (r *ValkeyReconciler) waitUnready(ctx context.Context, valkey *hyperv1.Valk
 	// reconcile already saw, the probe above included, as asking would dial
 	// every pod each time. Without that, Available keeps what it said last,
 	// unless this reconcile changed the cluster since or failed: then it
-	// can't be vouched for.
+	// can't be vouched for. What it said last was seen by a probe: the
+	// first pass that isn't Ready always probes, and later ones at least
+	// every nodeProbeInterval.
 	if t := trackerFrom(ctx); t != nil && (notReady || !valkey.Status.Ready) {
 		switch snap := sessionFrom(ctx).snapshot(resources.Valkey); {
 		case snap != nil:

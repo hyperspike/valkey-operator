@@ -308,14 +308,16 @@ func TestUnreadyClusterIsNotServing(t *testing.T) {
 }
 
 // A reconcile that changed the cluster doesn't vouch for it from what an
-// earlier one said, though the throttled probe isn't due.
+// earlier one said, though the throttled probe isn't due. Nor does the first
+// that isn't Ready: it probes, as what later ones keep has to have been seen.
 func TestChangedClusterIsNotServingFromStaleStatus(t *testing.T) {
 	f := newTopology(t, "9.0.1", 3, 0)
 	f.settle()
 	f.sim.Stop(f.pod("vk-1").Status.PodIP)
 
-	run := func(change bool) bool {
+	run := func(change, wasReady bool) bool {
 		vk := f.vk.DeepCopy()
+		vk.Status.Ready = wasReady
 		meta.SetStatusCondition(&vk.Status.Conditions, metav1.Condition{Type: hyperv1.ValkeyConditionAvailable,
 			Status: metav1.ConditionTrue, Reason: "ClusterServing"})
 		ctx, done := withSession(context.Background())
@@ -332,11 +334,14 @@ func TestChangedClusterIsNotServingFromStaleStatus(t *testing.T) {
 		setStandardConditions(vk, tr, nil)
 		return condition(t, vk, hyperv1.ValkeyConditionAvailable).Status == metav1.ConditionTrue
 	}
-	if !run(false) {
+	if !run(false, false) {
 		t.Error("an unchanged cluster between probes lost the Available it had")
 	}
-	if run(true) {
+	if run(true, false) {
 		t.Error("Available with a primary down, after the reconcile changed the cluster")
+	}
+	if run(false, true) {
+		t.Error("Available with a primary down, on the first pass that isn't Ready")
 	}
 }
 
