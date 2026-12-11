@@ -217,7 +217,7 @@ func (r *ValkeyReconciler) reconcileValkey(ctx context.Context, valkey *hyperv1.
 		if errors.Is(err, errClusterNotReady) {
 			log.FromContext(ctx).Info("waiting to read the nodes' persistence settings, requeueing", "reason", err.Error())
 			markProgressing(ctx, "ReadingPersistence", err.Error())
-			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+			return requeueFor(err), nil
 		}
 		return ctrl.Result{}, err
 	}
@@ -362,7 +362,7 @@ func (r *ValkeyReconciler) reconcileValkey(ctx context.Context, valkey *hyperv1.
 			if errors.Is(err, errClusterNotReady) {
 				log.FromContext(ctx).Info("LoadBalancer IPs not announced yet, requeueing", "reason", err.Error())
 				markProgressing(ctx, "AnnouncingLoadBalancerIPs", err.Error())
-				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+				return requeueFor(err), nil
 			}
 			return ctrl.Result{}, err
 		}
@@ -373,7 +373,7 @@ func (r *ValkeyReconciler) reconcileValkey(ctx context.Context, valkey *hyperv1.
 		if errors.Is(err, errClusterNotReady) {
 			log.FromContext(ctx).Info("persistence switch in progress, requeueing", "reason", err.Error())
 			markProgressing(ctx, "SwitchingPersistence", err.Error())
-			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+			return requeueFor(err), nil
 		}
 		return ctrl.Result{}, err
 	}
@@ -404,7 +404,14 @@ func (r *ValkeyReconciler) requeueIfNotReady(ctx context.Context, valkey *hyperv
 	r.refreshNodeStatus(ctx, valkey, true)
 	valkey.Status.Ready = false
 	markProgressing(ctx, "ClusterChanging", strings.TrimPrefix(err.Error(), errClusterNotReady.Error()+": "))
-	return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	return requeueFor(err), nil
+}
+
+// requeueFor returns when to come back for a transient state: when it says,
+// or after 5 seconds.
+func requeueFor(err error) ctrl.Result {
+	// 0 would mean not to come back at all.
+	return ctrl.Result{RequeueAfter: max(cluster.RetryAfter(err, 5*time.Second), time.Millisecond)}
 }
 
 // isShrinking reports whether the desired pod count is below the current one.

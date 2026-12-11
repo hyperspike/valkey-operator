@@ -19,12 +19,37 @@ package cluster
 import (
 	"errors"
 	"fmt"
+	"time"
 )
 
 // ErrNotReady signals a transient state (pods starting, gossip not yet
 // converged, a migration or failover in flight). Callers requeue rather than
 // fail.
 var ErrNotReady = errors.New("valkey cluster not ready")
+
+// notReady is an ErrNotReady that knows when to look again.
+type notReady struct {
+	error
+	after time.Duration
+}
+
+func (e notReady) Unwrap() error { return e.error }
+
+// NotReadyIn is NotReadyf for a state worth looking at again after d, rather
+// than after the caller's default.
+func NotReadyIn(d time.Duration, format string, args ...any) error {
+	return notReady{error: NotReadyf(format, args...), after: d}
+}
+
+// RetryAfter returns when the state err reports is worth looking at again, or
+// otherwise if it doesn't say.
+func RetryAfter(err error, otherwise time.Duration) time.Duration {
+	var n notReady
+	if errors.As(err, &n) {
+		return n.after
+	}
+	return otherwise
+}
 
 // NotReadyf returns an ErrNotReady that says what it is waiting for.
 func NotReadyf(format string, args ...any) error {

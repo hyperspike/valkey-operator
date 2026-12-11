@@ -614,6 +614,12 @@ type ValkeyStatus struct {
 	// +optional
 	PersistenceSwitch *PersistenceSwitchStatus `json:"persistenceSwitch,omitempty"`
 
+	// SlotMigration is the slot migration the nodes are running for the
+	// operator, until it has seen it end (Valkey 9 and later, which migrate
+	// slots in the background).
+	// +optional
+	SlotMigration *SlotMigrationStatus `json:"slotMigration,omitempty"`
+
 	// NetworkPolicy is the type of the network policy the operator last
 	// applied, so it can delete it when the type changes or the policy is
 	// turned off.
@@ -671,6 +677,19 @@ type NodeStatus struct {
 	// Zone is the host's topology.kubernetes.io/zone label.
 	// +optional
 	Zone string `json:"zone,omitempty"`
+}
+
+// SlotMigrationStatus is a running slot migration.
+type SlotMigrationStatus struct {
+	// Name is the migration's name in the source's CLUSTER
+	// GETSLOTMIGRATIONS.
+	Name string `json:"name"`
+	// Source is the pod the slots move from.
+	Source string `json:"source"`
+	// Target is the pod the slots move to.
+	Target string `json:"target"`
+	// Slots is how many slots move.
+	Slots int32 `json:"slots"`
 }
 
 // PersistenceSwitchStatus tracks a persistence change across reconciles.

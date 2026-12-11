@@ -27,13 +27,13 @@ const (
 	// atomicMigrationMajor is the first Valkey major version with
 	// CLUSTER MIGRATESLOTS (atomic slot migration).
 	atomicMigrationMajor = 9
-	// atomicMigrationWait bounds how long one reconcile waits for an atomic
-	// migration. The job keeps running server side; the next reconcile picks it up.
-	atomicMigrationWait = 15 * time.Second
 	// LegacyMigrationBudget bounds how long one reconcile spends moving keys
-	// with the classic protocol, so a large reshard does not hold a worker.
-	// The slots stay MIGRATING/IMPORTING and the next reconcile resumes them.
-	LegacyMigrationBudget = 30 * time.Second
+	// with the classic protocol, which the operator drives itself, so a large
+	// reshard does not hold a worker. The slots stay MIGRATING/IMPORTING and
+	// the next reconcile, right after, resumes them.
+	LegacyMigrationBudget = 10 * time.Second
+	// MigrationPoll is how soon a migration is worth looking at again.
+	MigrationPoll = 2 * time.Second
 	// legacyBatchSize is how many slots the classic protocol moves per pipelined round.
 	legacyBatchSize = 256
 	// migrateKeysPerCall bounds the number of keys fetched and moved per MIGRATE.
@@ -56,11 +56,15 @@ func (m Migration) Terminal() bool {
 	return false
 }
 
+// Succeeded reports whether the migration moved its slots.
+func (m Migration) Succeeded() bool { return strings.EqualFold(m.State, "success") }
+
 // MigrationsInFlight returns a not-ready error when any 9.x primary is still
-// running a slot migration, so a new plan is never started on top of one.
-func MigrationsInFlight(ctx context.Context, primaries []*Node) error {
-	for _, p := range primaries {
-		if p.MajorVersion < atomicMigrationMajor {
+// running a slot migration, so a new plan is never started on top of one,
+// whoever started it.
+func MigrationsInFlight(ctx context.Context, nodes []*Node) error {
+	for _, p := range nodes {
+		if !p.IsPrimary() || p.MajorVersion < atomicMigrationMajor {
 			continue
 		}
 		jobs, err := p.Migrations(ctx)
@@ -69,7 +73,7 @@ func MigrationsInFlight(ctx context.Context, primaries []*Node) error {
 		}
 		for _, j := range jobs {
 			if !j.Terminal() {
-				return NotReadyf("slot migration %s on %s is %s", j.Name, p.Name, j.State)
+				return NotReadyIn(MigrationPoll, "slot migration %s on %s is %s", j.Name, p.Name, j.State)
 			}
 		}
 	}
@@ -81,77 +85,71 @@ func (m Move) Atomic() bool {
 	return m.Src.MajorVersion >= atomicMigrationMajor && m.Dst.MajorVersion >= atomicMigrationMajor
 }
 
-// Run carries out the move. It is safe to run again after an interruption.
-func (m Move) Run(ctx context.Context, password string, primaries []*Node, deadline time.Time) error {
-	// A slot Dst already claims was handed over by an interrupted earlier
-	// run: its keys are on Dst, and both IMPORTING and MIGRATESLOTS refuse a
-	// slot the target owns, so only finish the handoff for those.
-	finish, todo := splitOwned(m.Dst, m.Slots)
-	if len(finish) > 0 {
-		if err := setSlotOwner(ctx, m.Src, m.Dst, finish, primaries); err != nil {
-			return fmt.Errorf("finishing handoff from %s to %s: %w", m.Src.Name, m.Dst.Name, err)
+// FindMigration returns the migration called name that n is the source of.
+func FindMigration(ctx context.Context, n *Node, name string) (Migration, bool, error) {
+	jobs, err := n.Migrations(ctx)
+	if err != nil {
+		return Migration{}, false, fmt.Errorf("%s: %w", n.Name, err)
+	}
+	for _, j := range jobs {
+		if j.Name == name {
+			return j, true, nil
 		}
 	}
-	if len(todo) == 0 {
-		return nil
-	}
-	var err error
-	if m.Atomic() {
-		err = migrateSlotsAtomic(ctx, m.Src, m.Dst, CompactSlots(todo))
-	} else {
-		err = migrateSlotsLegacy(ctx, m.Src, m.Dst, todo, password, primaries, deadline)
-	}
-	if err != nil {
-		return fmt.Errorf("migrating slots from %s to %s: %w", m.Src.Name, m.Dst.Name, err)
-	}
-	return nil
+	return Migration{}, false, nil
 }
 
-// migrateSlotsAtomic uses CLUSTER MIGRATESLOTS (Valkey 9+): the source streams
-// the slots to the target and ownership flips atomically once it has caught up.
-func migrateSlotsAtomic(ctx context.Context, src, dst *Node, ranges []SlotRange) error {
-	before, err := src.Migrations(ctx)
+// Finish completes the part of the move an interrupted classic migration
+// left behind, and returns the move still to do. A slot Dst already claims
+// was handed over by that run: its keys are on Dst, and both IMPORTING and
+// MIGRATESLOTS refuse a slot the target owns.
+func (m Move) Finish(ctx context.Context, primaries []*Node) (Move, error) {
+	owned, rest := splitOwned(m.Dst, m.Slots)
+	if len(owned) > 0 {
+		if err := setSlotOwner(ctx, m.Src, m.Dst, owned, primaries); err != nil {
+			return m, fmt.Errorf("finishing handoff from %s to %s: %w", m.Src.Name, m.Dst.Name, err)
+		}
+	}
+	m.Slots = rest
+	return m, nil
+}
+
+// Start starts an atomic move with CLUSTER MIGRATESLOTS (Valkey 9+) and
+// returns the job's name: the source streams the slots to the target, in the
+// background, and ownership flips atomically once it has caught up. The name
+// is "" if the source doesn't list the job.
+func (m Move) Start(ctx context.Context) (string, error) {
+	before, err := m.Src.Migrations(ctx)
 	if err != nil {
-		return fmt.Errorf("%s: %w", src.Name, err)
+		return "", fmt.Errorf("%s: %w", m.Src.Name, err)
 	}
 	seen := map[string]bool{}
 	for _, j := range before {
 		seen[j.Name] = true
 	}
-	if err := src.MigrateSlots(ctx, ranges, dst.ID); err != nil {
-		return fmt.Errorf("%s: migrateslots: %w", src.Name, err)
+	if err := m.Src.MigrateSlots(ctx, CompactSlots(m.Slots), m.Dst.ID); err != nil {
+		return "", fmt.Errorf("%s: migrateslots to %s: %w", m.Src.Name, m.Dst.Name, err)
 	}
+	jobs, err := m.Src.Migrations(ctx)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", m.Src.Name, err)
+	}
+	for _, j := range jobs {
+		if !seen[j.Name] && j.Target == m.Dst.ID && strings.EqualFold(j.Operation, "EXPORT") {
+			return j.Name, nil
+		}
+	}
+	return "", nil
+}
 
-	deadline := time.Now().Add(atomicMigrationWait)
-	for {
-		owned, err := dst.AskSlots(ctx)
-		if err != nil {
-			return fmt.Errorf("%s: %w", dst.Name, err)
-		}
-		if OwnsAll(owned, ranges) {
-			return nil
-		}
-		jobs, err := src.Migrations(ctx)
-		if err != nil {
-			return fmt.Errorf("%s: %w", src.Name, err)
-		}
-		for _, j := range jobs {
-			if seen[j.Name] || j.Target != dst.ID || !strings.EqualFold(j.Operation, "EXPORT") {
-				continue
-			}
-			if j.Terminal() && !strings.EqualFold(j.State, "success") {
-				return fmt.Errorf("slot migration %s %s: %s", j.Name, j.State, j.Message)
-			}
-		}
-		if time.Now().After(deadline) {
-			return NotReadyf("slot migration from %s to %s still running", src.Name, dst.Name)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(500 * time.Millisecond):
-		}
+// Drive moves the slots with the classic protocol until it is done or
+// deadline passes, which is a not-ready error. It is safe to run again after
+// an interruption.
+func (m Move) Drive(ctx context.Context, password string, primaries []*Node, deadline time.Time) error {
+	if err := migrateSlotsLegacy(ctx, m.Src, m.Dst, m.Slots, password, primaries, deadline); err != nil {
+		return fmt.Errorf("migrating slots from %s to %s: %w", m.Src.Name, m.Dst.Name, err)
 	}
+	return nil
 }
 
 // migrateSlotsLegacy is the pre-9.0 live-migration protocol: IMPORTING on the
@@ -163,7 +161,7 @@ func migrateSlotsLegacy(ctx context.Context, src, dst *Node, slots []int, passwo
 		batch := slots[i:min(i+legacyBatchSize, len(slots))]
 		paused := func() error {
 			if time.Now().After(deadline) {
-				return NotReadyf("migration paused, %d slots left", len(slots)-i)
+				return NotReadyIn(0, "migration paused, %d slots left", len(slots)-i)
 			}
 			return nil
 		}

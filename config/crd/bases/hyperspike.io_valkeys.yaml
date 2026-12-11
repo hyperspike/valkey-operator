@@ -2980,6 +2980,33 @@ spec:
                   says why; this field is kept for compatibility and will be removed in
                   a future API version.
                 type: boolean
+              slotMigration:
+                description: |-
+                  SlotMigration is the slot migration the nodes are running for the
+                  operator, until it has seen it end (Valkey 9 and later, which migrate
+                  slots in the background).
+                properties:
+                  name:
+                    description: |-
+                      Name is the migration's name in the source's CLUSTER
+                      GETSLOTMIGRATIONS.
+                    type: string
+                  slots:
+                    description: Slots is how many slots move.
+                    format: int32
+                    type: integer
+                  source:
+                    description: Source is the pod the slots move from.
+                    type: string
+                  target:
+                    description: Target is the pod the slots move to.
+                    type: string
+                required:
+                - name
+                - slots
+                - source
+                - target
+                type: object
             type: object
         type: object
     served: true

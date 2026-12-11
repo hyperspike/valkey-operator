@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -224,4 +225,71 @@ func TestTopologyMeetsMovedPods(t *testing.T) {
 	}
 	f.settle()
 	f.want("vk-0 0-5460 +0", "vk-1 5461-10921 +0", "vk-2 10922-16383 +0")
+}
+
+// A migration is started by one reconcile and looked at by later ones: none
+// waits for it, and an operator that restarts in between finds it in status.
+func TestReshardDoesNotWait(t *testing.T) {
+	f := newTopology(t, "9.0.1", 1, 0)
+	f.settle()
+	f.sim.Fill()
+	f.sim.MigrationPolls = 3
+	f.scale(2)
+	var migration *hyperv1.SlotMigrationStatus
+	for range 20 {
+		err := f.pass()
+		if m := f.vk.Status.SlotMigration; m != nil {
+			migration = m.DeepCopy()
+			if d := requeueFor(err).RequeueAfter; d > 2*time.Second {
+				t.Errorf("comes back in %s while migrating (%v)", d, err)
+			}
+		}
+		if err == nil {
+			break
+		}
+	}
+	if migration == nil || migration.Source != "vk-0" || migration.Target != "vk-1" || migration.Slots != 8192 {
+		t.Errorf("status.slotMigration = %+v", migration)
+	}
+	if f.vk.Status.SlotMigration != nil {
+		t.Errorf("status.slotMigration stays after the migration: %+v", f.vk.Status.SlotMigration)
+	}
+	f.want("vk-0 0-8191 +0", "vk-1 8192-16383 +0")
+	started := 0
+	for _, c := range f.sim.Commands {
+		if strings.Contains(c, "migrateslots") {
+			started++
+		}
+	}
+	if started != 1 {
+		t.Errorf("%d migrations started, want 1: %v", started, f.sim.Commands)
+	}
+}
+
+// A failed migration is an error, so the Valkey is Degraded and the retry
+// backs off, and it is tried again.
+func TestReshardReportsAFailedMigration(t *testing.T) {
+	f := newTopology(t, "9.0.1", 1, 0)
+	f.settle()
+	f.sim.Fill()
+	f.sim.FailMigrations = 1
+	f.scale(2)
+	var failed error
+	for range 20 {
+		if err := f.pass(); err != nil && !errors.Is(err, errClusterNotReady) {
+			failed = err
+			break
+		}
+	}
+	if failed == nil || !strings.Contains(failed.Error(), "the target went away") {
+		t.Fatalf("got %v, want the migration's failure", failed)
+	}
+	if f.vk.Status.SlotMigration != nil {
+		t.Error("the failed migration stays in status")
+	}
+	f.settle()
+	f.want("vk-0 0-8191 +0", "vk-1 8192-16383 +0")
+	if n := f.sim.Keys(); n != 16384 {
+		t.Errorf("%d keys, want 16384", n)
+	}
 }

@@ -21,6 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/cluster"
 	"hyperspike.io/valkey-operator/internal/resources"
 )
 
@@ -59,10 +60,9 @@ var defaultSaveRules = []string{"900 1", "300 10", "60 10000"}
 
 const defaultFsync = "everysec"
 
-// snapshotTimeout bounds how long one reconcile waits for the snapshots that
-// finish a mode change, so a large cluster does not hold the worker. A larger
-// dataset finishes on a later reconcile.
-const snapshotTimeout = 30 * time.Second
+// persistencePoll is how soon a node still writing its AOF or a snapshot is
+// asked again.
+const persistencePoll = 2 * time.Second
 
 // configPropagationDelay is how long phase two waits after valkey.conf
 // changes. valkey.conf is mounted with subPath: a running container never
@@ -317,11 +317,10 @@ func rdbSaves(ctx context.Context, vc valkeyClient.Client) (int64, string, map[s
 // snapshot makes sure every node completes an RDB snapshot that started
 // after the switch began waiting for it, so the dump.rdb it loads after the
 // switch is not an old one. Progress is kept in tracked, which the caller
-// stores in status: a save that outlasts one call, or ends between two,
-// counts on the next call instead of a new save being started. A node whose
-// run ID changed has restarted since and is waited for again. It reports
-// false if the snapshots did not finish in time.
-func snapshot(ctx context.Context, clients map[string]valkeyClient.Client, tracked map[string]hyperv1.PersistenceSnapshotStatus, timeout time.Duration) (bool, error) {
+// stores in status: it starts the saves, and the call that finds them done
+// reports true. A node whose run ID changed has restarted since and is waited
+// for again.
+func snapshot(ctx context.Context, clients map[string]valkeyClient.Client, tracked map[string]hyperv1.PersistenceSnapshotStatus) (bool, error) {
 	for name := range tracked {
 		if _, ok := clients[name]; !ok {
 			delete(tracked, name)
@@ -368,30 +367,15 @@ func snapshot(ctx context.Context, clients map[string]valkeyClient.Client, track
 		}
 		return false, nil
 	}
-	deadline := time.Now().Add(timeout)
-	for {
-		pending := 0
-		for name := range clients {
-			done, err := step(name)
-			if err != nil {
-				return false, err
-			}
-			if !done {
-				pending++
-			}
+	finished := true
+	for name := range clients {
+		done, err := step(name)
+		if err != nil {
+			return false, err
 		}
-		if pending == 0 {
-			return true, nil
-		}
-		if time.Now().After(deadline) {
-			return false, nil
-		}
-		select {
-		case <-ctx.Done():
-			return false, ctx.Err()
-		case <-time.After(200 * time.Millisecond):
-		}
+		finished = finished && done
 	}
+	return finished, nil
 }
 
 // prepareNodes runs phase one on every node: it turns on what desired adds,
@@ -420,7 +404,7 @@ func prepareNodes(ctx context.Context, clients map[string]valkeyClient.Client, d
 	if sw.Snapshots == nil {
 		sw.Snapshots = map[string]hyperv1.PersistenceSnapshotStatus{}
 	}
-	done, err := snapshot(ctx, clients, sw.Snapshots, snapshotTimeout)
+	done, err := snapshot(ctx, clients, sw.Snapshots)
 	if err != nil {
 		return "", err
 	}
@@ -666,7 +650,7 @@ func (r *ValkeyReconciler) reconcilePersistence(ctx context.Context, valkey *hyp
 	if waiting != "" {
 		setPersistenceCondition(valkey, metav1.ConditionFalse, "Applying",
 			"switching persistence to "+modeName(desiredSpec)+": waiting for "+waiting)
-		return notReadyf("persistence: waiting for %s", waiting)
+		return cluster.NotReadyIn(persistencePoll, "persistence: waiting for %s", waiting)
 	}
 
 	if switching {

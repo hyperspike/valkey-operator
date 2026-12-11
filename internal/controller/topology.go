@@ -367,11 +367,14 @@ func (r *ValkeyReconciler) choosePrimaries(ctx context.Context, t *topology) err
 }
 
 // reshard gives every shard its slots: unowned ones are assigned, owned ones
-// migrated with their keys. It is safe to re-run after an interruption: the
-// next plan is computed from what each node actually owns.
+// migrated with their keys, one move at a time. It is safe to re-run after an
+// interruption: the next plan is computed from what each node actually owns.
 func (r *ValkeyReconciler) reshard(ctx context.Context, t *topology) error {
 	logger := log.FromContext(ctx)
-	if err := cluster.MigrationsInFlight(ctx, t.primaries); err != nil {
+	if err := r.checkMigration(ctx, t); err != nil {
+		return err
+	}
+	if err := cluster.MigrationsInFlight(ctx, t.nodes); err != nil {
 		return err
 	}
 	plan, err := cluster.PlanReshard(t.nodes, t.primaries)
@@ -395,13 +398,89 @@ func (r *ValkeyReconciler) reshard(ctx context.Context, t *topology) error {
 	}
 	deadline := time.Now().Add(cluster.LegacyMigrationBudget)
 	for _, mv := range plan.Moves {
-		logger.Info("migrating slots", "from", mv.Src.Name, "to", mv.Dst.Name, "slots", len(mv.Slots), "atomic", mv.Atomic())
-		if err := mv.Run(ctx, password, t.primaries, deadline); err != nil {
+		slots := len(mv.Slots)
+		if mv, err = mv.Finish(ctx, t.primaries); err != nil {
 			return err
 		}
-		r.Recorder.Eventf(t.valkey, nil, corev1.EventTypeNormal, "Resharding", "Reshard", "%s",
-			fmt.Sprintf("Migrated %d slots from %s to %s", len(mv.Slots), mv.Src.Name, mv.Dst.Name))
+		if len(mv.Slots) > 0 {
+			logger.Info("migrating slots", "from", mv.Src.Name, "to", mv.Dst.Name, "slots", len(mv.Slots), "atomic", mv.Atomic())
+			if mv.Atomic() {
+				return r.startMigration(ctx, t.valkey, mv)
+			}
+			if err := mv.Drive(ctx, password, t.primaries, deadline); err != nil {
+				return err
+			}
+		}
+		r.migrated(t.valkey, slots, mv.Src.Name, mv.Dst.Name)
 	}
+	return nil
+}
+
+func (r *ValkeyReconciler) migrated(valkey *hyperv1.Valkey, slots int, from, to string) {
+	r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Resharding", "Reshard", "%s",
+		fmt.Sprintf("Migrated %d slots from %s to %s", slots, from, to))
+}
+
+// startMigration starts a migration that the servers run on their own, and
+// records it in status for checkMigration. It always returns an error,
+// not-ready unless the command failed.
+func (r *ValkeyReconciler) startMigration(ctx context.Context, valkey *hyperv1.Valkey, mv cluster.Move) error {
+	name, err := mv.Start(ctx)
+	if err != nil {
+		return err
+	}
+	if name != "" {
+		// Should this not reach the API server, MigrationsInFlight still
+		// finds the job on its source; only its outcome goes unreported.
+		valkey.Status.SlotMigration = &hyperv1.SlotMigrationStatus{
+			Name: name, Source: mv.Src.Name, Target: mv.Dst.Name, Slots: int32(len(mv.Slots)), // #nosec G115 -- at most 16384
+		}
+	}
+	return cluster.NotReadyIn(migrationStarted, "migrating %d slots from %s to %s", len(mv.Slots), mv.Src.Name, mv.Dst.Name)
+}
+
+// migrationStarted is how soon a migration is looked at after it started, or
+// the cluster after one ended: slots without keys move in milliseconds.
+const migrationStarted = time.Second
+
+// checkMigration looks at the migration an earlier reconcile started. The
+// source is asked, not the clock: it survives an operator restart, and a slow
+// migration of a big shard is left to run for as long as it takes.
+func (r *ValkeyReconciler) checkMigration(ctx context.Context, t *topology) error {
+	m := t.valkey.Status.SlotMigration
+	if m == nil {
+		return nil
+	}
+	for _, n := range t.nodes {
+		if n.Name != m.Source {
+			continue
+		}
+		job, found, err := cluster.FindMigration(ctx, n, m.Name)
+		switch {
+		case err != nil:
+			return err
+		case !found:
+			// The source restarted and its list with it.
+		case !job.Terminal():
+			// Not left to MigrationsInFlight: it could end before that looks,
+			// and the plan would then be made from nodes asked before it did.
+			return cluster.NotReadyIn(cluster.MigrationPoll, "migrating %d slots from %s to %s (%s)",
+				m.Slots, m.Source, m.Target, job.State)
+		case job.Succeeded():
+			t.valkey.Status.SlotMigration = nil
+			r.migrated(t.valkey, int(m.Slots), m.Source, m.Target)
+			// The nodes were asked before it ended, maybe: plan the rest
+			// from a fresh look.
+			sessionFrom(ctx).changed()
+			return cluster.NotReadyIn(migrationStarted, "migrated %d slots from %s to %s", m.Slots, m.Source, m.Target)
+		default:
+			t.valkey.Status.SlotMigration = nil
+			err := fmt.Errorf("migrating %d slots from %s to %s: %s: %s", m.Slots, m.Source, m.Target, job.State, job.Message)
+			r.Recorder.Eventf(t.valkey, nil, corev1.EventTypeWarning, "ReshardFailed", "Reshard", "%s", err.Error())
+			return err
+		}
+	}
+	t.valkey.Status.SlotMigration = nil
 	return nil
 }
 
