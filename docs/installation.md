@@ -53,6 +53,41 @@ The bundle installs the operator for all namespaces and runs it with
 `--install-crds=false`, since OLM manages the CRDs. `make bundle` generates
 and validates a bundle locally, in `bundle/`.
 
+## In some namespaces only
+
+> Needs a release newer than v0.4.0.
+
+By default the operator manages Valkeys in every namespace. Set
+`watchNamespaces` to have it work in a few:
+
+```sh
+helm install valkey-operator oci://ghcr.io/hyperspike/charts/valkey-operator \
+  --namespace valkey-operator-system --create-namespace \
+  --set 'watchNamespaces={team-a,team-b}'
+```
+
+It then gets a Role in each of them, which must exist, instead of a
+ClusterRole. The operator sees no other namespace, and can't read or write
+anything in one. Some things differ:
+
+- The operator doesn't install or upgrade the CRDs, since they belong to the
+  whole cluster. Helm installs them the first time and never again, so apply
+  the new ones yourself when you upgrade:
+  `helm show crds oci://ghcr.io/hyperspike/charts/valkey-operator | kubectl apply --server-side -f -`
+- It can't read nodes or StorageClasses. `status.nodes` has no zones,
+  replicas aren't placed by zone, and a volume that can't be expanded is only
+  found out when Kubernetes refuses it.
+
+Installing still takes the rights of a cluster admin: the CRDs, and the
+ClusterRole that lets the operator check who reads its metrics, are
+cluster-scoped. Don't run two operators on the same namespace.
+
+Without the chart, set the operator's `WATCH_NAMESPACE` environment variable to
+the namespaces, separated by commas, and grant it the Role in
+[`config/namespaced/rbac`](../config/namespaced/rbac/role.yaml) in each.
+`config/namespaced` is a kustomize overlay that does it for the operator's own
+namespace.
+
 ## CRDs
 
 The operator installs and upgrades its CustomResourceDefinitions itself at

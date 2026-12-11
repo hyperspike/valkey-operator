@@ -29,3 +29,24 @@ healthy and every replica is in sync:
   deleted or evicted outside a rollout (a node drain, say).
   `spec.terminationGracePeriodSeconds` (default 60) bounds the handoff and
   the shutdown save.
+
+## Operator upgrades
+
+> Needs a release newer than v0.4.0. Upgrading *to* the first such release is
+> already paced.
+
+A new operator version may bring new default images, or another pod template.
+That would roll every Valkey it manages at once, so the operator takes them
+one at a time: the others keep their pods, with the `UpgradePending`
+condition, until the one before is healthy on its new pods. A Valkey that
+doesn't get healthy keeps its turn, so a bad upgrade stops at the first one.
+
+Only the pod template waits. The operator goes on repairing, scaling and
+failing over a Valkey that does, and a change to its spec that needs new pods
+is never held back: it takes the upgrade along. Paused and hibernating
+Valkeys don't take a turn.
+
+Set `maxConcurrentUpgrades` in the operator's config ConfigMap (the chart's
+`config.maxConcurrentUpgrades`) to upgrade more at a time, or to `0` for no
+limit. To keep an operator upgrade from changing the images of a Valkey at
+all, set its `spec.image` and `spec.exporterImage`.
