@@ -13,6 +13,7 @@ import (
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
@@ -139,6 +140,21 @@ var _ = Describe("An operator upgrade that changes the pod template", func() {
 		Expect(cond).NotTo(BeNil())
 		Expect(cond.Message).To(ContainSubstring("default/vk-rescale-a"))
 		Expect(image(b.Name)).To(Equal("valkey:1"))
+	})
+
+	It("stops waiting when its StatefulSet is created anew", func() {
+		a, b := running("vk-recreate-a", hyperv1.ValkeySpec{Shards: 3}), running("vk-recreate-b", hyperv1.ValkeySpec{Shards: 3})
+		next := operator("v2", "valkey:2")
+		Expect(reconcile(next, a)).To(BeNil())
+		Expect(reconcile(next, b)).NotTo(BeNil())
+
+		// Deleted to change what can't be changed, say.
+		Expect(k8sClient.Delete(ctx, get(b.Name))).To(Succeed())
+		Eventually(func() error {
+			return k8sClient.Get(ctx, client.ObjectKey{Namespace: "default", Name: b.Name}, &appsv1.StatefulSet{})
+		}).Should(Satisfy(apierrors.IsNotFound))
+		Expect(reconcile(next, b)).To(BeNil())
+		Expect(image(b.Name)).To(Equal("valkey:2"))
 	})
 
 	It("never holds back a change of the user's", func() {

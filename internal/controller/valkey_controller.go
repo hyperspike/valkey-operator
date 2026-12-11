@@ -104,6 +104,10 @@ type ValkeyReconciler struct {
 	// still hold an object the reconcile has already moved past. Unset (in
 	// tests), the Client is used.
 	APIReader client.Reader
+	// StatefulSets reads the StatefulSets of every Valkey from the manager's
+	// cache, which Owns fills anyway (see upgrading). Unset (in tests), the
+	// Client is used.
+	StatefulSets client.Reader
 
 	// zones caches each Kubernetes node's zone label (see hostZones).
 	zones zoneCache
@@ -603,6 +607,9 @@ func (r *ValkeyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// Create, Update and Patch name the same field manager as Apply does,
 	// instead of the binary's name.
 	r.Client = client.WithFieldOwner(r.Client, fieldManager)
+	if r.StatefulSets == nil {
+		r.StatefulSets = mgr.GetCache()
+	}
 	// Only spec (generation), label and annotation changes of the Valkey
 	// itself trigger a reconcile. Its status, which the reconcile writes,
 	// does not: reacting to that would reconcile again after every write.

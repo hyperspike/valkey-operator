@@ -80,8 +80,9 @@ const placeClaimTTL = time.Minute
 
 // placeClaims are the places this operator took whose apply a list of the
 // StatefulSets may not show yet: between taking a place and applying it, a
-// reconcile reads and writes other things, and the list another reconcile
-// made before the apply doesn't show it at all. Until a list shows the
+// reconcile reads and writes other things, the list another reconcile made
+// before the apply doesn't show it at all, and the cache the lists come from
+// shows it only once its watch event is in. Until a list shows the
 // StatefulSet with this operator's template, the claim counts the place. Only
 // the leader takes places, so its own are all there is to make up for.
 //
@@ -360,8 +361,13 @@ func pullSecretTwice(t *corev1.PodTemplateSpec) bool {
 // one does count, unless it was done: it may well be paused because the
 // upgrade broke it.
 //
-// It reads the StatefulSets live (they are in UncachedObjects), without
-// r.places.mu: placeClaims.count adds the places taken that it doesn't show.
+// It reads the StatefulSets from the cache, not live as other reads of them
+// are: every waiting Valkey does this every upgradePoll, and a list of all of
+// them from the API server each time would be a lot. It needs no fresher
+// view. A place taken that the cache doesn't show yet is a claim that
+// placeClaims.count adds (only the leader takes places, so they are all
+// claims of its own); a place given back that it still shows only makes one
+// wait a little longer. It is read without r.places.mu for the same reason.
 func (r *ValkeyReconciler) upgrading(ctx context.Context, self *hyperv1.Valkey) (*listedPlaces, error) {
 	namespaces := r.GlobalConfig.WatchNamespaces
 	if len(namespaces) == 0 {
@@ -371,7 +377,7 @@ func (r *ValkeyReconciler) upgrading(ctx context.Context, self *hyperv1.Valkey) 
 	id := r.operatorID()
 	for _, ns := range namespaces {
 		list := &appsv1.StatefulSetList{}
-		if err := r.List(ctx, list, client.InNamespace(ns), client.MatchingLabelsSelector{Selector: managedByLabel}); err != nil {
+		if err := r.statefulSets().List(ctx, list, client.InNamespace(ns), client.MatchingLabelsSelector{Selector: managedByLabel}); err != nil {
 			return nil, fmt.Errorf("listing the StatefulSets that are being upgraded: %w", err)
 		}
 		for i := range list.Items {
@@ -411,6 +417,14 @@ func (r *ValkeyReconciler) upgrading(ctx context.Context, self *hyperv1.Valkey) 
 		}
 	}
 	return out, nil
+}
+
+// statefulSets is where upgrading lists the StatefulSets.
+func (r *ValkeyReconciler) statefulSets() client.Reader {
+	if r.StatefulSets != nil {
+		return r.StatefulSets
+	}
+	return r.Client
 }
 
 // listedPlaces is what upgrading found.

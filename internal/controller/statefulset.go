@@ -69,6 +69,9 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 			t.rolloutPods = ptr.To(int32(0))
 		}
 		recordWorkload(valkey, sts)
+		// Created on this operator's template: nothing of its waits, also
+		// if the StatefulSet it replaces did.
+		r.setUpgradePending(valkey, "")
 		return nil
 	} else if err != nil {
 		return err
