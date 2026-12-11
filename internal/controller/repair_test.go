@@ -250,8 +250,12 @@ func TestSurgeReportsAnOutage(t *testing.T) {
 		setStandardConditions(vk, tr, nil)
 		return condition(t, vk, hyperv1.ValkeyConditionAvailable).Status == metav1.ConditionTrue
 	}
+	f.vk.Status.Ready = false
 	if !available() {
 		t.Error("not Available while the main pods serve every slot")
+	}
+	if f.vk.Status.Ready {
+		t.Error("Ready while the rollout runs: only the health check sets it")
 	}
 	f.sim.Stop(f.pod("vk-1").Status.PodIP)
 	if available() {
@@ -303,5 +307,81 @@ func TestRepairRolloutLeavesAPrimaryItCantReplace(t *testing.T) {
 	}
 	if f.pod("vk-0") == nil {
 		t.Error("the pod is deleted")
+	}
+}
+
+// Without replicas, a primary whose exporter can't start is left to the surge
+// rollout, which starts although the pod isn't Ready: deleting it would take
+// its shard down. Without surge pods it is replaced as any rollout of such a
+// Valkey replaces it.
+func TestRepairRolloutLeavesAnUnreplicatedPrimaryToTheSurge(t *testing.T) {
+	f := newTopology(t, "9.0.1", 2, 0)
+	f.settle()
+	ctx := context.Background()
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"},
+		Status: appsv1.StatefulSetStatus{CurrentRevision: "a", UpdateRevision: "b", ObservedGeneration: 100}}
+	sts.Spec.Replicas = ptr.To(int32(2))
+	sts.Spec.UpdateStrategy = partitioned(2)
+	status := sts.Status
+	if err := f.c.Create(ctx, sts); err != nil {
+		t.Fatal(err)
+	}
+	sts.Status = status
+	if err := f.c.Status().Update(ctx, sts); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"vk-0", "vk-1"} {
+		pod := f.pod(name)
+		pod.Labels[appsv1.ControllerRevisionHashLabelKey] = "a"
+		if err := f.c.Update(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{Name: resources.Valkey, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+		if name == "vk-1" {
+			pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{Name: resources.Metrics,
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}})
+		} else {
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		}
+		if err := f.c.Status().Update(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repair := func() {
+		t.Helper()
+		if err := f.r.repairRollout(ctx, f.vk); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.c.Get(ctx, client.ObjectKeyFromObject(sts), sts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	blocked := func() string {
+		t.Helper()
+		reason, err := f.r.rolloutBlocked(ctx, f.vk, sts, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reason
+	}
+
+	repair()
+	repair()
+	if f.pod("vk-1") == nil || *sts.Spec.UpdateStrategy.RollingUpdate.Partition != 2 {
+		t.Fatal("the primary was let go with nothing to take its shard over")
+	}
+	if reason := blocked(); reason != "" {
+		t.Errorf("the surge rollout can't start: %s", reason)
+	}
+
+	f.vk.Spec.Rollout = &hyperv1.RolloutSpec{Surge: ptr.To(false)}
+	if blocked() == "" {
+		t.Error("a rollout without surge pods would start with a pod that isn't Ready")
+	}
+	repair()
+	repair()
+	if f.pod("vk-1") != nil {
+		t.Error("without surge pods the pod is never replaced")
 	}
 }

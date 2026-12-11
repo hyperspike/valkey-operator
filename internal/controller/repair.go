@@ -191,7 +191,7 @@ func (r *ValkeyReconciler) losesNothing(ctx context.Context, valkey *hyperv1.Val
 // mayStop reports whether a pod can be deleted whose server runs: it is
 // another container that can't start. That takes what a rollout asks for (see
 // rolloutBlocked), other than that every pod is Ready; a primary is handed
-// over first.
+// over first, or, without replicas, taken over by a surge pod.
 func (r *ValkeyReconciler) mayStop(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet, idx int) (bool, error) {
 	snap, err := r.observe(ctx, valkey)
 	if err != nil {
@@ -203,10 +203,15 @@ func (r *ValkeyReconciler) mayStop(ctx context.Context, valkey *hyperv1.Valkey, 
 	}
 	if resources.ReplicaCount(valkey) == 0 && snap.Nodes[i].OwnsSlots() {
 		// There is nothing to hand over to but a surge pod, which is
-		// reconcileSurge's to do. Without one the shard is down while the
-		// pod restarts.
+		// reconcileSurge's to do: it starts one although this pod isn't
+		// Ready (see surgeTakesOver). Without surge pods the shard is down
+		// while the pod restarts, as in any rollout of such a Valkey (see
+		// stepRollout); on emptyDir its data would be lost too.
+		if surgeEligible(valkey) || valkey.Spec.EmptyDir != nil {
+			return false, nil
+		}
 		surging, err := r.surgeInProgress(ctx, valkey)
-		return err == nil && !surging && valkey.Spec.EmptyDir == nil, err
+		return err == nil && !surging, err
 	}
 	shards := int(resources.ShardCount(valkey))
 	if valkey.Spec.Global != nil || resources.ReplicaCount(valkey) == 0 {

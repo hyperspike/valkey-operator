@@ -65,6 +65,9 @@ kubectl annotate statefulset my-cluster hyperspike.io/upgrading-
 A hibernating Valkey takes no turn: its pods start on the new template when it
 wakes. Nor does one whose pods all fail to start (a default image that doesn't
 exist, say): it gets the new template at once, which may be what it needs.
+A Valkey with only some pods that can't start, or one that is already rolling,
+doesn't wait either. It takes a turn if one is free, and otherwise goes ahead
+without one.
 
 Set `maxConcurrentUpgrades` in the operator's config ConfigMap (the chart's
 `config.maxConcurrentUpgrades`) to upgrade more at a time, or to `0` for no

@@ -347,7 +347,7 @@ func (r *ValkeyReconciler) rolloutBlocked(ctx context.Context, valkey *hyperv1.V
 			continue
 		}
 		seen++
-		if pod.DeletionTimestamp != nil || !podReady(pod) {
+		if pod.DeletionTimestamp != nil || !podReady(pod) && !surgeTakesOver(valkey, sts, pod) {
 			return pod.Name + " is not Ready", nil
 		}
 		if idx >= int(partition) && pod.Labels[appsv1.ControllerRevisionHashLabelKey] != sts.Status.UpdateRevision {
@@ -372,6 +372,21 @@ func (r *ValkeyReconciler) rolloutBlocked(ctx context.Context, valkey *hyperv1.V
 		shards = -1
 	}
 	return snap.Unreplicated(shards), nil
+}
+
+// surgeTakesOver reports whether a pod that isn't Ready may still let a surge
+// rollout start: its server runs, another container can't start on the
+// template the rollout replaces, and there are no replicas. Its shard is
+// handed to a surge pod before it is replaced, as for any other pod.
+// Waiting until it is Ready would be for good, and replacing it without the
+// surge pod would take its shard down (see mayStop).
+func surgeTakesOver(valkey *hyperv1.Valkey, sts *appsv1.StatefulSet, pod *corev1.Pod) bool {
+	if !surgeEligible(valkey) || resources.ReplicaCount(valkey) > 0 ||
+		podRevision(pod) == sts.Status.UpdateRevision || !podStuck(pod) {
+		return false
+	}
+	running, _ := serverState(pod)
+	return running
 }
 
 // setPartition sets the StatefulSet's RollingUpdate partition.

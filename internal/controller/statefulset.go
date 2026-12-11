@@ -70,7 +70,6 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	} else if err != nil {
 		return err
 	}
-	valkeyRolloutPods.WithLabelValues(valkey.Namespace, valkey.Name).Set(float64(podsToRoll(existing)))
 	if err := r.checkStorageSpec(ctx, valkey, existing); err != nil {
 		return err
 	}

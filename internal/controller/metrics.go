@@ -1,13 +1,17 @@
 package controller
 
 import (
+	"context"
 	"slices"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	appsv1 "k8s.io/api/apps/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
@@ -140,7 +144,20 @@ func recordValkeyMetrics(valkey *hyperv1.Valkey) {
 	if hibernating(hib) {
 		// No server is left to ask.
 		valkeySlotsAssigned.DeleteLabelValues(ns, name)
-		valkeyRolloutPods.WithLabelValues(ns, name).Set(0)
+	}
+}
+
+// recordRolloutPods sets the rollout gauge from the StatefulSet as the
+// reconcile left it, whichever step it ended at. A StatefulSet that can't be
+// read keeps the last value.
+func (r *ValkeyReconciler) recordRolloutPods(ctx context.Context, valkey *hyperv1.Valkey) {
+	sts := &appsv1.StatefulSet{}
+	err := r.Get(ctx, client.ObjectKeyFromObject(valkey), sts)
+	switch {
+	case apierrors.IsNotFound(err):
+		valkeyRolloutPods.WithLabelValues(valkey.Namespace, valkey.Name).Set(0)
+	case err == nil:
+		valkeyRolloutPods.WithLabelValues(valkey.Namespace, valkey.Name).Set(float64(podsToRoll(sts)))
 	}
 }
 

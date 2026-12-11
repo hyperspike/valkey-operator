@@ -118,9 +118,11 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 		return now, "", nil
 	}
 
-	if down, err := r.allPodsStuck(ctx, valkey); err != nil {
+	stuck, all, err := r.stuckPods(ctx, valkey)
+	if err != nil {
 		return nil, "", err
-	} else if down {
+	}
+	if all {
 		// Waiting until it is healthy would be for good, as the new template
 		// may be what it needs (see repairRollout). No server is replaced, so
 		// it takes no place: if the new template doesn't help, it was not the
@@ -129,12 +131,6 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 	}
 
 	place := existing.Annotations[upgradingAnnotation]
-	now[upgradingAnnotation] = annotationTrue
-	if rolloutHeld(existing) || existing.Status.UpdateRevision != existing.Status.CurrentRevision {
-		// Its pods are being replaced as it is. (A scale replaces none, so
-		// statefulSetRolling would say too much here.)
-		return now, "", nil
-	}
 	later := map[string]string{pendingUpgradeAnnotation: pending}
 	if from, ok := existing.Annotations[operatorAnnotation]; ok {
 		later[operatorAnnotation] = from
@@ -144,17 +140,28 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 		// last one's template: it is still the one the upgrade stops at.
 		later[upgradingAnnotation] = place
 	}
-	if !valkey.Status.Ready && !pullSecretTwice(&existing.Spec.Template) {
-		if !gatedRollout(valkey) {
-			// Nothing to lose, and the new template may be what it needs.
-			return now, "", nil
-		}
+
+	// Whether it may go ahead without a free place, and why.
+	var anyway bool
+	switch {
+	case rolloutHeld(existing) || existing.Status.UpdateRevision != existing.Status.CurrentRevision:
+		// Its pods are being replaced as it is. (A scale replaces none, so
+		// statefulSetRolling would say too much here.)
+		anyway = true
+	case pullSecretTwice(&existing.Spec.Template):
+		// The template it has can't be applied again as it is.
+		anyway = true
+	case valkey.Status.Ready:
+	case !gatedRollout(valkey):
+		// Nothing to lose, and the new template may be what it needs.
+		anyway = true
+	case stuck:
+		// A pod that can't start on the template it has keeps the cluster
+		// from being healthy for good: the new one may be what it needs.
+		anyway = true
+	default:
 		// Its rollout could not start before it is healthy.
 		return later, "waiting until the cluster is healthy", nil
-	}
-	if pullSecretTwice(&existing.Spec.Template) {
-		// The template it has can't be applied again as it is.
-		return now, "", nil
 	}
 	if place != "" {
 		// It needs no other place than the one it has. Two that hold one
@@ -165,25 +172,34 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 	if err != nil {
 		return nil, "", err
 	}
-	if len(busy) >= r.GlobalConfig.MaxConcurrentUpgrades {
-		return later, "waiting for " + strings.Join(busy, ", "), nil
+	if len(busy) < r.GlobalConfig.MaxConcurrentUpgrades {
+		now[upgradingAnnotation] = annotationTrue
+		return now, "", nil
 	}
-	return now, "", nil
+	if anyway {
+		// Without a place: holding it back would not help it, and it must
+		// not take more places than the limit allows.
+		return now, "", nil
+	}
+	return later, "waiting for " + strings.Join(busy, ", "), nil
 }
 
-// allPodsStuck reports whether the Valkey has pods, and none of them can
-// start its server.
-func (r *ValkeyReconciler) allPodsStuck(ctx context.Context, valkey *hyperv1.Valkey) (bool, error) {
+// stuckPods reports whether any pod of the Valkey can't start its server (see
+// podStuck), and whether it has pods and all of them are so.
+func (r *ValkeyReconciler) stuckPods(ctx context.Context, valkey *hyperv1.Valkey) (anyStuck, all bool, err error) {
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(resources.SelectorLabels(valkey))); err != nil {
-		return false, fmt.Errorf("listing the pods: %w", err)
+		return false, false, fmt.Errorf("listing the pods: %w", err)
 	}
+	all = len(pods.Items) > 0
 	for i := range pods.Items {
 		if running, _ := serverState(&pods.Items[i]); running || !podStuck(&pods.Items[i]) {
-			return false, nil
+			all = false
+		} else {
+			anyStuck = true
 		}
 	}
-	return len(pods.Items) > 0, nil
+	return anyStuck, all, nil
 }
 
 // pullSecretTwice reports whether a template lists an image pull secret more
@@ -211,8 +227,9 @@ func (r *ValkeyReconciler) upgrading(ctx context.Context, self *hyperv1.Valkey) 
 	var out []string
 	for _, ns := range namespaces {
 		list := &appsv1.StatefulSetList{}
-		// Read live: it has to show what another reconcile just applied.
-		if err := r.List(ctx, list, client.InNamespace(ns), client.MatchingLabelsSelector{Selector: managedByLabel}); err != nil {
+		// Read live: it has to show what another reconcile just applied, which
+		// the cache may not have yet.
+		if err := r.apiReader().List(ctx, list, client.InNamespace(ns), client.MatchingLabelsSelector{Selector: managedByLabel}); err != nil {
 			return nil, fmt.Errorf("listing the StatefulSets that are being upgraded: %w", err)
 		}
 		for i := range list.Items {

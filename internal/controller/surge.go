@@ -366,8 +366,15 @@ func (r *ValkeyReconciler) reconcileSurge(ctx context.Context, valkey *hyperv1.V
 		return ctrl.Result{}, err
 	}
 	// No health check runs during a surge rollout, and Available must not
-	// outlive a shard that goes down in one.
-	valkey.Status.Ready = surgeServing(mainSnap, surgeSnap)
+	// outlive a shard that goes down in one. Ready is the health check's
+	// to set: it is only taken away here.
+	serving := surgeServing(mainSnap, surgeSnap)
+	if t := trackerFrom(ctx); t != nil {
+		t.serving = serving
+	}
+	if !serving {
+		valkey.Status.Ready = false
+	}
 	byOrdinal := func(nodes []*cluster.Node, count int32) []*cluster.Node {
 		out := make([]*cluster.Node, count)
 		for _, n := range nodes {

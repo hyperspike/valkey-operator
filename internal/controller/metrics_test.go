@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -94,6 +95,36 @@ func TestPodsToRoll(t *testing.T) {
 	sts.Status = appsv1.StatefulSetStatus{CurrentRevision: "a", UpdateRevision: "a", UpdatedReplicas: 2}
 	if got := podsToRoll(sts); got != 0 {
 		t.Errorf("settled: %d", got)
+	}
+}
+
+// The rollout gauge follows the StatefulSet however the reconcile ended, and
+// goes to 0 without one.
+func TestRecordRolloutPods(t *testing.T) {
+	f := newTopology(t, "9.0.1", 1, 0)
+	ctx := context.Background()
+	gauge := func() float64 {
+		t.Helper()
+		f.r.recordRolloutPods(ctx, f.vk)
+		return testutil.ToFloat64(valkeyRolloutPods.WithLabelValues(f.vk.Namespace, f.vk.Name))
+	}
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: f.vk.Name, Namespace: f.vk.Namespace}}
+	sts.Spec.Replicas = ptr.To(int32(3))
+	if err := f.c.Create(ctx, sts); err != nil {
+		t.Fatal(err)
+	}
+	sts.Status = appsv1.StatefulSetStatus{CurrentRevision: "a", UpdateRevision: "b", UpdatedReplicas: 1}
+	if err := f.c.Status().Update(ctx, sts); err != nil {
+		t.Fatal(err)
+	}
+	if got := gauge(); got != 2 {
+		t.Errorf("rolling: %v", got)
+	}
+	if err := f.c.Delete(ctx, sts); err != nil {
+		t.Fatal(err)
+	}
+	if got := gauge(); got != 0 {
+		t.Errorf("without a StatefulSet: %v", got)
 	}
 }
 

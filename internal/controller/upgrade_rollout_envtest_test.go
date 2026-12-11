@@ -263,6 +263,18 @@ var _ = Describe("An operator upgrade that changes the pod template", func() {
 		Expect(image(lone.Name)).To(Equal("valkey:2"))
 	})
 
+	It("lets an unhealthy lone server through without a place when none is free", func() {
+		busy := running("vk-full-busy", hyperv1.ValkeySpec{Shards: 3})
+		lone := running("vk-full-lone", hyperv1.ValkeySpec{Shards: 1, Standalone: true})
+		lone.Status.Ready = false
+		next := operator("v2", "valkey:2")
+		Expect(reconcile(next, busy)).To(BeNil())
+		Expect(get(busy.Name).Annotations).To(HaveKey(upgradingAnnotation))
+		Expect(reconcile(next, lone)).To(BeNil())
+		Expect(image(lone.Name)).To(Equal("valkey:2"))
+		Expect(get(lone.Name).Annotations).NotTo(HaveKey(upgradingAnnotation), "the limit is 1")
+	})
+
 	// Only the new template can make it healthy, so waiting for that would be
 	// for good.
 	It("doesn't hold back what may start pods that can't", func() {
@@ -289,20 +301,26 @@ var _ = Describe("An operator upgrade that changes the pod template", func() {
 		state(2, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}})
 		next := operator("v2", "valkey:2")
 		Expect(reconcile(next, busy)).To(BeNil())
-		Expect(reconcile(next, a).Message).To(ContainSubstring("healthy"), "a server runs")
-
-		state(2, stuck)
-		Expect(reconcile(next, a)).To(BeNil())
+		// Some pods can't start: the cluster won't be healthy before they
+		// get the new template. busy holds the only place.
+		Expect(reconcile(next, a)).To(BeNil(), "two pods can't start")
 		Expect(image(a.Name)).To(Equal("valkey:2"))
+		Expect(get(a.Name).Annotations).NotTo(HaveKey(upgradingAnnotation), "the limit is 1")
+
+		settle(a.Name)
+		state(2, stuck)
+		Expect(reconcile(operator("v3", "valkey:3"), a)).To(BeNil())
+		Expect(image(a.Name)).To(Equal("valkey:3"))
 		// It was broken before the upgrade, and must not stop it.
 		Expect(get(a.Name).Annotations).NotTo(HaveKey(upgradingAnnotation))
 
 		// One that the upgrade broke keeps its place.
+		settle(a.Name)
 		sts := get(a.Name)
 		sts.Annotations[upgradingAnnotation] = annotationTrue
 		Expect(k8sClient.Update(ctx, sts)).To(Succeed())
-		Expect(reconcile(operator("v3", "valkey:3"), a)).To(BeNil())
-		Expect(image(a.Name)).To(Equal("valkey:3"))
+		Expect(reconcile(operator("v4", "valkey:4"), a)).To(BeNil())
+		Expect(image(a.Name)).To(Equal("valkey:4"))
 		Expect(get(a.Name).Annotations).To(HaveKey(upgradingAnnotation))
 	})
 

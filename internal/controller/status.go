@@ -156,6 +156,7 @@ func (r *ValkeyReconciler) finishStatus(ctx context.Context, valkey *hyperv1.Val
 		setStandardConditions(valkey, t, rerr)
 	}
 	recordValkeyMetrics(valkey)
+	r.recordRolloutPods(ctx, valkey)
 	if err := r.patchStatus(ctx, valkey); err != nil {
 		if apierrors.IsNotFound(err) {
 			return result, rerr
