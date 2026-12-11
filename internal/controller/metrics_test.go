@@ -25,6 +25,28 @@ import (
 	"hyperspike.io/valkey-operator/internal/cluster"
 )
 
+// A migration whose end the status write didn't record is found ended again
+// by the next reconcile: it is counted once.
+func TestMigrationEndedOnce(t *testing.T) {
+	key := types.NamespacedName{Namespace: "metrics", Name: "once"}
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}
+	t.Cleanup(func() { deleteValkeyMetrics(key) })
+	m1 := &hyperv1.SlotMigrationStatus{Name: "m1"}
+	if !migrationEnded(vk, m1) {
+		t.Error("the first end of m1 isn't counted")
+	}
+	if migrationEnded(vk, m1) {
+		t.Error("m1 is counted twice")
+	}
+	if !migrationEnded(vk, &hyperv1.SlotMigrationStatus{Name: "m2"}) {
+		t.Error("the next migration isn't counted")
+	}
+	deleteValkeyMetrics(key)
+	if !migrationEnded(vk, &hyperv1.SlotMigrationStatus{Name: "m2"}) {
+		t.Error("a Valkey made again under the same name inherits what was counted")
+	}
+}
+
 func TestValkeyMetrics(t *testing.T) {
 	key := types.NamespacedName{Namespace: "metrics", Name: "vk"}
 	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}

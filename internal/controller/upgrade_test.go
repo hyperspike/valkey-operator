@@ -62,8 +62,9 @@ func TestInputsChanged(t *testing.T) {
 	}
 }
 
-// The cache may not show a place taken an instant ago: the claim counts it
-// until it does, and then only the cache does.
+// A list may not show a place taken an instant ago: the claim counts it
+// until a list shows the apply that took it, and then only the list does.
+// Other writes to the StatefulSet don't end the claim.
 func TestUpgradingCountsClaims(t *testing.T) {
 	ctx := context.Background()
 	s := reviewScheme(t)
@@ -73,40 +74,62 @@ func TestUpgradingCountsClaims(t *testing.T) {
 	a := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "ns"}}
 	b := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "b", Namespace: "ns"}}
 	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "ns",
-		Labels: map[string]string{resources.LabelName: resources.Valkey}}}
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(a, b, sts).Build()
-	r := &ValkeyReconciler{Client: c, Scheme: s, GlobalConfig: &globalcfg.Config{}}
+		Labels:      map[string]string{resources.LabelName: resources.Valkey},
+		Annotations: map[string]string{operatorAnnotation: "v0.4.0/old"}}}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(a, b, sts).WithStatusSubresource(sts).Build()
+	r := &ValkeyReconciler{Client: c, Scheme: s, GlobalConfig: &globalcfg.Config{OperatorVersion: "v0.5.0"}}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(sts), sts); err != nil {
 		t.Fatal(err)
 	}
 	keyA := client.ObjectKeyFromObject(a)
 	upgrading := func() []string {
 		t.Helper()
-		r.places.mu.Lock()
-		defer r.places.mu.Unlock()
-		out, err := r.upgrading(ctx, b)
+		out, err := r.placesHeld(ctx, b)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return out
 	}
 
-	r.places.taken = map[types.NamespacedName]placeClaim{keyA: {from: sts.ResourceVersion, at: time.Now()}}
+	r.places.taken = map[types.NamespacedName]time.Time{keyA: time.Now()}
 	if got := upgrading(); !slices.Equal(got, []string{"ns/a"}) {
-		t.Errorf("before the cache shows the apply: %v", got)
+		t.Errorf("before the apply: %v", got)
 	}
-	sts.Annotations = map[string]string{upgradingAnnotation: annotationTrue}
+	// The StatefulSet controller writes its status before the apply.
+	sts.Status.ObservedGeneration++
+	if err := c.Status().Update(ctx, sts); err != nil {
+		t.Fatal(err)
+	}
+	if got := upgrading(); !slices.Equal(got, []string{"ns/a"}) {
+		t.Errorf("after a status update: %v", got)
+	}
+	if _, ok := r.places.taken[keyA]; !ok {
+		t.Error("a status update ended the claim")
+	}
+	// A list made before the claim, and so without it, still counts it.
+	listed, err := r.upgrading(ctx, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.places.mu.Lock()
+	got := r.places.count(client.ObjectKeyFromObject(b), listed)
+	r.places.mu.Unlock()
+	if !slices.Equal(got, []string{"ns/a"}) {
+		t.Errorf("with an earlier list: %v", got)
+	}
+
+	sts.Annotations = map[string]string{operatorAnnotation: r.operatorID(), upgradingAnnotation: annotationTrue}
 	if err := c.Update(ctx, sts); err != nil {
 		t.Fatal(err)
 	}
 	if got := upgrading(); !slices.Equal(got, []string{"ns/a"}) {
-		t.Errorf("once it does: %v", got)
+		t.Errorf("once the apply shows: %v", got)
 	}
 	if _, ok := r.places.taken[keyA]; ok {
-		t.Error("the claim outlives what the cache shows")
+		t.Error("the claim outlives the apply")
 	}
 	// The place is given back, and the claim is gone: nothing counts it.
-	sts.Annotations = nil
+	sts.Annotations = map[string]string{operatorAnnotation: r.operatorID()}
 	if err := c.Update(ctx, sts); err != nil {
 		t.Fatal(err)
 	}
@@ -114,14 +137,14 @@ func TestUpgradingCountsClaims(t *testing.T) {
 		t.Errorf("a place given back: %v", got)
 	}
 
-	// A claim the cache never shows, as its StatefulSet is gone, lapses.
+	// A claim no list shows applied, as its StatefulSet is gone, lapses.
 	gone := types.NamespacedName{Namespace: "ns", Name: "gone"}
-	r.places.taken[gone] = placeClaim{from: "1", at: time.Now().Add(-placeClaimTTL)}
+	r.places.taken[gone] = time.Now().Add(-placeClaimTTL)
 	if got := upgrading(); len(got) != 0 {
 		t.Errorf("a lapsed claim: %v", got)
 	}
 	// Its own claim is no place another holds.
-	r.places.taken[client.ObjectKeyFromObject(b)] = placeClaim{from: "1", at: time.Now()}
+	r.places.taken[client.ObjectKeyFromObject(b)] = time.Now()
 	if got := upgrading(); len(got) != 0 {
 		t.Errorf("its own claim: %v", got)
 	}
@@ -148,4 +171,15 @@ func TestStuckSince(t *testing.T) {
 	if got := stuckSince(pod); !got.Equal(unscheduled) {
 		t.Errorf("unschedulable: %v", got)
 	}
+}
+
+// placesHeld is what admitTemplate counts against the limit for self.
+func (r *ValkeyReconciler) placesHeld(ctx context.Context, self *hyperv1.Valkey) ([]string, error) {
+	listed, err := r.upgrading(ctx, self)
+	if err != nil {
+		return nil, err
+	}
+	r.places.mu.Lock()
+	defer r.places.mu.Unlock()
+	return r.places.count(client.ObjectKeyFromObject(self), listed), nil
 }

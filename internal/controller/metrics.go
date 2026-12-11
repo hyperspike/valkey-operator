@@ -2,12 +2,14 @@ package controller
 
 import (
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
@@ -111,6 +113,7 @@ func init() {
 // deleteValkeyMetrics drops the series of a Valkey that is gone, so it stops
 // alerting.
 func deleteValkeyMetrics(key types.NamespacedName) {
+	countedMigrations.Delete(key)
 	for _, m := range valkeyMetrics() {
 		m.DeletePartialMatch(prometheus.Labels{labelNamespace: key.Namespace, labelName: key.Name})
 	}
@@ -196,6 +199,19 @@ func gaugeBool(b bool) float64 {
 
 func countFailover(valkey *hyperv1.Valkey, reason string) {
 	valkeyFailovers.WithLabelValues(valkey.Namespace, valkey.Name, reason).Inc()
+}
+
+// countedMigrations is, for each Valkey, the last slot migration whose end
+// the metrics counted. checkMigration clears status.slotMigration only in
+// memory: when the status write fails, the next reconcile finds the same
+// migration ended again, and must not count it twice.
+var countedMigrations sync.Map // types.NamespacedName -> string
+
+// migrationEnded reports whether the end of the migration has yet to be
+// counted, and from now on that it has been.
+func migrationEnded(valkey *hyperv1.Valkey, m *hyperv1.SlotMigrationStatus) bool {
+	last, seen := countedMigrations.Swap(client.ObjectKeyFromObject(valkey), m.Name)
+	return !seen || last != m.Name
 }
 
 // observeMigration records how long a slot migration took. One started by an

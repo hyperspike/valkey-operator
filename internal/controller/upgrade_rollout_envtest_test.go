@@ -178,7 +178,7 @@ var _ = Describe("An operator upgrade that changes the pod template", func() {
 		meta.SetStatusCondition(&live.Status.Conditions, metav1.Condition{Type: hyperv1.ValkeyConditionDegraded,
 			Status: metav1.ConditionTrue, Reason: "InvalidSpec", Message: "bad", ObservedGeneration: live.Generation})
 		Expect(k8sClient.Status().Update(ctx, live)).To(Succeed())
-		Expect(next.upgrading(ctx, b)).To(BeEmpty())
+		Expect(next.placesHeld(ctx, b)).To(BeEmpty())
 		Expect(reconcile(next, b)).To(BeNil())
 		Expect(image(b.Name)).To(Equal("valkey:2"))
 	})
@@ -214,7 +214,7 @@ var _ = Describe("An operator upgrade that changes the pod template", func() {
 		Expect(get(pinned.Name).Generation).To(Equal(generation))
 
 		Expect(reconcile(next, b)).NotTo(BeNil())
-		busy, err := next.upgrading(ctx, b)
+		busy, err := next.placesHeld(ctx, b)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(busy).To(Equal([]string{"default/vk-pass-a"}))
 		live := &hyperv1.Valkey{}
@@ -224,16 +224,16 @@ var _ = Describe("An operator upgrade that changes the pod template", func() {
 
 		// Paused while the upgrade has it broken, it still stops the upgrade:
 		// until it was healthy on its new pods, or someone takes its place.
-		Expect(next.upgrading(ctx, b)).To(Equal([]string{"default/vk-pass-a (paused)"}))
+		Expect(next.placesHeld(ctx, b)).To(Equal([]string{"default/vk-pass-a (paused)"}))
 		Expect(reconcile(next, b).Message).To(ContainSubstring("(paused)"))
 		settle(a.Name)
-		Expect(next.upgrading(ctx, b)).To(HaveLen(1))
+		Expect(next.placesHeld(ctx, b)).To(HaveLen(1))
 		live.Status.Ready = true
 		Expect(k8sClient.Status().Update(ctx, live)).To(Succeed())
-		Expect(next.upgrading(ctx, b)).To(BeEmpty())
+		Expect(next.placesHeld(ctx, b)).To(BeEmpty())
 		live.Status.Ready = false
 		Expect(k8sClient.Status().Update(ctx, live)).To(Succeed())
-		Expect(next.upgrading(ctx, b)).To(HaveLen(1))
+		Expect(next.placesHeld(ctx, b)).To(HaveLen(1))
 		sts := get(a.Name)
 		delete(sts.Annotations, upgradingAnnotation)
 		Expect(k8sClient.Update(ctx, sts)).To(Succeed())

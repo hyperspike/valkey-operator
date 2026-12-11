@@ -70,28 +70,24 @@ const placePoll = 5 * time.Second
 const stuckFor = 2 * time.Minute
 
 // placeClaimTTL is how long a place this operator took counts at most, if
-// the cache never shows the apply that took it: the StatefulSet may have been
-// deleted meanwhile.
+// no list shows the apply that took it: the StatefulSet may have been deleted
+// meanwhile.
 const placeClaimTTL = time.Minute
 
-// placeClaims are the places this operator took that the cache may not show
-// yet. upgrading counts places from the cache, which shows the apply that
-// took one an instant later; until then, the claim counts it. Only the leader
-// takes places, so its own are all there is to make up for.
+// placeClaims are the places this operator took whose apply a list of the
+// StatefulSets may not show yet: between taking a place and applying it, a
+// reconcile reads and writes other things, and the list another reconcile
+// made before the apply doesn't show it at all. Until a list shows the
+// StatefulSet with this operator's template, the claim counts the place. Only
+// the leader takes places, so its own are all there is to make up for.
 //
-// The lock is held while the places are counted, from the cache, and one is
-// taken: reconciles of different Valkeys don't wait for each other's API
-// calls.
+// The StatefulSets are listed before the lock is taken (see upgrading), and
+// it is held only to add the claims to that list and take a place:
+// reconciles of different Valkeys don't wait for each other's API calls. A
+// place taken meanwhile is a claim that the list doesn't show, so it counts.
 type placeClaims struct {
 	mu    sync.Mutex
-	taken map[types.NamespacedName]placeClaim
-}
-
-type placeClaim struct {
-	// from is the StatefulSet's resourceVersion before the apply that took
-	// the place: once the cache has another, it shows that apply.
-	from string
-	at   time.Time
+	taken map[types.NamespacedName]time.Time
 }
 
 // release gives back the place a Valkey took, when the apply that was to
@@ -225,17 +221,18 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 		// would wait for each other.
 		return now, "", nil
 	}
-	r.places.mu.Lock()
-	defer r.places.mu.Unlock()
-	busy, err := r.upgrading(ctx, valkey)
+	listed, err := r.upgrading(ctx, valkey)
 	if err != nil {
 		return nil, "", err
 	}
+	r.places.mu.Lock()
+	defer r.places.mu.Unlock()
+	busy := r.places.count(client.ObjectKeyFromObject(valkey), listed)
 	if len(busy) < r.GlobalConfig.MaxConcurrentUpgrades {
 		if r.places.taken == nil {
-			r.places.taken = map[types.NamespacedName]placeClaim{}
+			r.places.taken = map[types.NamespacedName]time.Time{}
 		}
-		r.places.taken[client.ObjectKeyFromObject(valkey)] = placeClaim{from: existing.ResourceVersion, at: time.Now()}
+		r.places.taken[client.ObjectKeyFromObject(valkey)] = time.Now()
 		now[upgradingAnnotation] = annotationTrue
 		return now, "", nil
 	}
@@ -338,27 +335,28 @@ func pullSecretTwice(t *corev1.PodTemplateSpec) bool {
 // one does count, unless it was done: it may well be paused because the
 // upgrade broke it.
 //
-// It reads the cache, and adds the places r.places has that it doesn't show
-// yet. The caller holds r.places.mu.
-func (r *ValkeyReconciler) upgrading(ctx context.Context, self *hyperv1.Valkey) ([]string, error) {
+// It reads the StatefulSets live (they are in UncachedObjects), without
+// r.places.mu: placeClaims.count adds the places taken that it doesn't show.
+func (r *ValkeyReconciler) upgrading(ctx context.Context, self *hyperv1.Valkey) (*listedPlaces, error) {
 	namespaces := r.GlobalConfig.WatchNamespaces
 	if len(namespaces) == 0 {
 		namespaces = []string{metav1.NamespaceAll}
 	}
-	var out []string
-	listed := map[types.NamespacedName]bool{}
+	out := &listedPlaces{held: map[types.NamespacedName]string{}, applied: map[types.NamespacedName]bool{}}
+	id := r.operatorID()
 	for _, ns := range namespaces {
 		list := &appsv1.StatefulSetList{}
-		// From the cache: what it doesn't show yet of the places just taken
-		// is in r.places.
 		if err := r.List(ctx, list, client.InNamespace(ns), client.MatchingLabelsSelector{Selector: managedByLabel}); err != nil {
 			return nil, fmt.Errorf("listing the StatefulSets that are being upgraded: %w", err)
 		}
 		for i := range list.Items {
 			sts := &list.Items[i]
-			if c, ok := r.places.taken[client.ObjectKeyFromObject(sts)]; ok && c.from != sts.ResourceVersion {
-				// The cache shows the apply that took it.
-				delete(r.places.taken, client.ObjectKeyFromObject(sts))
+			if sts.Annotations[operatorAnnotation] == id {
+				// The apply that took a place, if it took one, is done: the
+				// claim was taken only for a template of another operator.
+				// Any other write (a status update of the StatefulSet
+				// controller, say) doesn't tell.
+				out.applied[client.ObjectKeyFromObject(sts)] = true
 			}
 			if sts.Annotations[upgradingAnnotation] == "" || metav1.IsControlledBy(sts, self) ||
 				sts.DeletionTimestamp != nil || ptr.Deref(sts.Spec.Replicas, 1) == 0 {
@@ -384,21 +382,41 @@ func (r *ValkeyReconciler) upgrading(ctx context.Context, self *hyperv1.Valkey) 
 				}
 				name += pausedSuffix
 			}
-			out = append(out, name)
-			listed[key] = true
+			out.held[key] = name
 		}
 	}
+	return out, nil
+}
+
+// listedPlaces is what upgrading found.
+type listedPlaces struct {
+	// held are the other Valkeys whose StatefulSets hold a place, with how
+	// to name them.
+	held map[types.NamespacedName]string
+	// applied are the StatefulSets that have this operator's template.
+	applied map[types.NamespacedName]bool
+}
+
+// count returns the Valkeys other than self that hold a place: those listed,
+// and those that took one this operator's list doesn't show yet. It drops
+// the claims the list shows applied, and those older than placeClaimTTL.
+// The caller holds p.mu.
+func (p *placeClaims) count(self types.NamespacedName, listed *listedPlaces) []string {
+	out := make([]string, 0, len(listed.held))
+	for _, name := range listed.held {
+		out = append(out, name)
+	}
 	now := time.Now()
-	for key, c := range r.places.taken {
+	for key, at := range p.taken {
 		switch {
-		case now.Sub(c.at) >= placeClaimTTL:
-			delete(r.places.taken, key)
-		case key != client.ObjectKeyFromObject(self) && !listed[key]:
+		case listed.applied[key] || now.Sub(at) >= placeClaimTTL:
+			delete(p.taken, key)
+		case key != self && listed.held[key] == "":
 			out = append(out, key.String())
 		}
 	}
 	slices.Sort(out)
-	return out, nil
+	return out
 }
 
 // pausedSuffix marks a paused Valkey in what upgrading returns.

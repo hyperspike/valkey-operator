@@ -482,18 +482,22 @@ func (r *ValkeyReconciler) checkMigration(ctx context.Context, t *topology) erro
 				m.Slots, m.Source, m.Target, job.State)
 		case job.Succeeded():
 			t.valkey.Status.SlotMigration = nil
-			observeMigration(t.valkey, m)
-			r.migrated(t.valkey, int(m.Slots), m.Source, m.Target)
+			if migrationEnded(t.valkey, m) {
+				observeMigration(t.valkey, m)
+				r.migrated(t.valkey, int(m.Slots), m.Source, m.Target)
+			}
 			// The nodes were asked before it ended, maybe: plan the rest
 			// from a fresh look.
 			sessionFrom(ctx).changed()
 			return cluster.NotReadyIn(migrationStarted, "migrated %d slots from %s to %s", m.Slots, m.Source, m.Target)
 		default:
 			t.valkey.Status.SlotMigration = nil
-			observeMigration(t.valkey, m)
-			valkeyReshardFailures.WithLabelValues(t.valkey.Namespace, t.valkey.Name).Inc()
 			err := fmt.Errorf("migrating %d slots from %s to %s: %s: %s", m.Slots, m.Source, m.Target, job.State, job.Message)
-			r.Recorder.Eventf(t.valkey, nil, corev1.EventTypeWarning, "ReshardFailed", "Reshard", "%s", err.Error())
+			if migrationEnded(t.valkey, m) {
+				observeMigration(t.valkey, m)
+				valkeyReshardFailures.WithLabelValues(t.valkey.Namespace, t.valkey.Name).Inc()
+				r.Recorder.Eventf(t.valkey, nil, corev1.EventTypeWarning, "ReshardFailed", "Reshard", "%s", err.Error())
+			}
 			return err
 		}
 	}
