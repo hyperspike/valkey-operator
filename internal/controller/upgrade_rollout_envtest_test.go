@@ -393,6 +393,11 @@ var _ = Describe("An operator upgrade that changes the pod template", func() {
 		state(2, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}})
 		Expect(reconcile(next, a)).NotTo(BeNil(), "a pod has been stuck for a moment only")
 		Expect(image(a.Name)).To(Equal("valkey:1"))
+		// Nor is one that failed on every pod at once.
+		state(1, stuck)
+		state(2, stuck)
+		Expect(reconcile(next, a)).NotTo(BeNil(), "every pod has been stuck for a moment only")
+		Expect(image(a.Name)).To(Equal("valkey:1"))
 
 		unready = metav1.NewTime(time.Now().Add(-10 * time.Minute))
 		state(0, stuck)

@@ -64,20 +64,20 @@ func TestNodeProbeTracker(t *testing.T) {
 	a := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "a"}}
 	b := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "b"}}
 	now := time.Now()
-	if !tr.due(a, now) {
+	if !tr.due(a, now, nodeProbeInterval) {
 		t.Fatal("first probe of a should be due")
 	}
-	if tr.due(a, now.Add(nodeProbeInterval/2)) {
+	if tr.due(a, now.Add(nodeProbeInterval/2), nodeProbeInterval) {
 		t.Error("probe of a within the interval should not be due")
 	}
-	if !tr.due(b, now.Add(time.Second)) {
+	if !tr.due(b, now.Add(time.Second), nodeProbeInterval) {
 		t.Error("b is throttled separately from a")
 	}
-	if !tr.due(a, now.Add(nodeProbeInterval)) {
+	if !tr.due(a, now.Add(nodeProbeInterval), nodeProbeInterval) {
 		t.Error("probe of a after the interval should be due")
 	}
 	tr.probed(a, now.Add(2*nodeProbeInterval))
-	if tr.due(a, now.Add(2*nodeProbeInterval+time.Second)) {
+	if tr.due(a, now.Add(2*nodeProbeInterval+time.Second), nodeProbeInterval) {
 		t.Error("an unthrottled probe should restart the interval")
 	}
 }

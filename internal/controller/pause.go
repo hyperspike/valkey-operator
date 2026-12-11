@@ -18,6 +18,11 @@ import (
 // Pausing stops the operator, not the cluster: the pods keep running, and
 // Valkey's own failover still works. Whatever was under way (a rollout, a
 // slot migration, hibernation) stays where it is and resumes from there.
+//
+// It pauses only this Valkey's operator. For a member of a ValkeyGlobal, the
+// other members' operators can't see the annotation (they run in other
+// clusters) and still act on its nodes: they meet them, forget removed IDs on
+// them and take over their shards. Pause every member to stop all of it.
 const PausedAnnotation = "hyperspike.io/paused"
 
 // annotationTrue turns an annotation that is a switch on.

@@ -310,8 +310,8 @@ func globalInputs(t *corev1.PodTemplateSpec) string {
 }
 
 // stuckPods reports whether any pod of the Valkey has not been able to start
-// its server for stuckFor (see podStuck), and whether it has pods and none of
-// them can start it now.
+// its server for stuckFor (see podStuck), and whether it has pods and all of
+// them have been stuck that long.
 func (r *ValkeyReconciler) stuckPods(ctx context.Context, valkey *hyperv1.Valkey) (anyStuck, all bool, err error) {
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(resources.SelectorLabels(valkey))); err != nil {
@@ -320,9 +320,11 @@ func (r *ValkeyReconciler) stuckPods(ctx context.Context, valkey *hyperv1.Valkey
 	all = len(pods.Items) > 0
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		if running, _ := serverState(pod); running || !podStuck(pod) {
+		// A pod counts toward all only once stuck for stuckFor too: a pull
+		// that failed once on every pod is no reason to skip the places.
+		if running, _ := serverState(pod); running || !podStuck(pod) || time.Since(stuckSince(pod)) < stuckFor {
 			all = false
-		} else if time.Since(stuckSince(pod)) >= stuckFor {
+		} else {
 			anyStuck = true
 		}
 	}

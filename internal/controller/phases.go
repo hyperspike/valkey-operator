@@ -143,10 +143,15 @@ func (r *ValkeyReconciler) waitUnready(ctx context.Context, valkey *hyperv1.Valk
 	if notReady {
 		// A cluster that isn't ready is when status.nodes is most useful, so
 		// it is refreshed here as well as on the healthy path, but throttled:
-		// this path requeues every 5s and the probe dials every pod. Not
-		// after this reconcile changed the cluster, though: what it said
-		// before no longer holds.
-		r.refreshNodeStatus(ctx, valkey, !changed)
+		// this path requeues every 5s and the probe dials every pod. Less
+		// so after this reconcile changed the cluster, as what it said
+		// before no longer holds, but still: a reshard changes it on every
+		// pass and requeues every second.
+		every := nodeProbeInterval
+		if changed {
+			every = nodeProbeChangedInterval
+		}
+		r.refreshNodeStatus(ctx, valkey, every)
 	}
 	// Whether it serves matters only to a Valkey that is or will be marked
 	// not Ready (see setStandardConditions). It is read from what this
@@ -331,8 +336,14 @@ func (r *ValkeyReconciler) surge(ctx context.Context, valkey *hyperv1.Valkey) (c
 		return ctrl.Result{}, err
 	}
 	res, err := r.reconcileSurge(ctx, valkey)
+	if t := trackerFrom(ctx); t != nil && err != nil && !errors.Is(err, errClusterNotReady) {
+		// It found the cluster serving before the step that failed, which
+		// may fail like this for good: Available must not keep vouching
+		// for it (as in waitUnready).
+		t.serving = false
+	}
 	// Primaries move to the surge pods and back during the rollout.
-	r.refreshNodeStatus(ctx, valkey, true)
+	r.refreshNodeStatus(ctx, valkey, nodeProbeInterval)
 	markProgressing(ctx, "RollingOut", "replacing the pods through temporary surge pods")
 	if err == nil {
 		err = errHalt
@@ -373,7 +384,7 @@ func (r *ValkeyReconciler) topologyPhase(ctx context.Context, s *scope) (ctrl.Re
 	if err := r.checkHealth(ctx, s.valkey); err != nil {
 		return r.waitUnready(ctx, s.valkey, err)
 	}
-	r.refreshNodeStatus(ctx, s.valkey, false)
+	r.refreshNodeStatus(ctx, s.valkey, 0)
 	if !s.valkey.Status.Ready {
 		markProgressing(ctx, "WaitingForHealthy", "waiting for the cluster to become healthy")
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, errHalt
