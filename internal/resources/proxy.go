@@ -247,7 +247,7 @@ func ProxyDeployment(valkey *hyperv1.Valkey) *appsv1.Deployment {
 					Labels: proxyLabels,
 				},
 				Spec: corev1.PodSpec{
-					ImagePullSecrets: valkey.Spec.ImagePullSecrets,
+					ImagePullSecrets: imagePullSecrets(valkey),
 					Containers: []corev1.Container{
 						{
 							Name:            "envoy",

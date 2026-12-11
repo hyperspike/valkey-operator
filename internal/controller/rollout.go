@@ -83,15 +83,17 @@ func statefulSetRolling(sts *appsv1.StatefulSet) bool {
 	return sts.Status.UpdateRevision != "" && sts.Status.UpdatedReplicas < replicas
 }
 
-// rolloutHeld reports whether a held rollout still has pods to replace: its
-// partition has not reached 0.
-func (r *ValkeyReconciler) rolloutHeld(ctx context.Context, valkey *hyperv1.Valkey) (bool, error) {
+// rolloutUnfinished reports whether a rollout the operator paces still has
+// pods to replace. The partition reaching 0 doesn't end it: that is what has
+// the last pod replaced.
+func (r *ValkeyReconciler) rolloutUnfinished(ctx context.Context, valkey *hyperv1.Valkey) (bool, error) {
 	sts := &appsv1.StatefulSet{}
 	if err := r.Get(ctx, client.ObjectKeyFromObject(valkey), sts); err != nil {
 		return false, client.IgnoreNotFound(err)
 	}
 	ru := sts.Spec.UpdateStrategy.RollingUpdate
-	return gatedRollout(valkey) && ru != nil && ptr.Deref(ru.Partition, 0) > 0, nil
+	held := ru != nil && ptr.Deref(ru.Partition, 0) > 0
+	return gatedRollout(valkey) && (held || statefulSetRolling(sts)), nil
 }
 
 // advanceRollout lowers the partition of a held rollout by one pod once

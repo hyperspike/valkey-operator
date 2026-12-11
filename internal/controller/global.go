@@ -1107,7 +1107,8 @@ func clusterPeers(nodes []*cluster.Node, foreign map[string]*cluster.Peer) map[s
 // While this member rolls its pods (rolling), a shard that is on another of
 // its pods stays there: the rollout handed it over to replace the pod it
 // belongs on (handOffPrimary), and moving it back would undo that before the
-// pod is replaced, over and over.
+// pod is replaced, over and over. No shard ever moves to a pod that is being
+// deleted: its preStop hook may have just handed the shard over.
 func planSpread(g *globalContext, nodes []*cluster.Node, all map[string]*cluster.Peer, claims map[string]homeClaim, shards int, rolling bool) spreadPlan {
 	plan := spreadPlan{replicate: map[*cluster.Node]*cluster.Peer{}}
 	local := map[string]bool{}
@@ -1143,6 +1144,10 @@ func planSpread(g *globalContext, nodes []*cluster.Node, all map[string]*cluster
 		if rolling && local[owner.ID] {
 			continue
 		}
+		if pod.Terminating {
+			plan.waiting = append(plan.waiting, fmt.Sprintf("shard %d belongs on %s, which is being deleted", s, pod.Name))
+			continue
+		}
 		if !local[owner.ID] {
 			if _, ok := claims[owner.ID]; !ok {
 				plan.waiting = append(plan.waiting, fmt.Sprintf("shard %d belongs to member %s, but the home epoch of its primary %s can't be read", s, g.member, owner.Host))
@@ -1171,7 +1176,7 @@ func (r *ValkeyReconciler) reconcileSpread(ctx context.Context, valkey *hyperv1.
 	if !slices.ContainsFunc(slices.Collect(maps.Values(all)), func(p *cluster.Peer) bool { return p.IsPrimary() && len(p.Slots) > 0 }) {
 		return r.meetHome(ctx, valkey, g, nodes)
 	}
-	rolling, err := r.rolloutHeld(ctx, valkey)
+	rolling, err := r.rolloutUnfinished(ctx, valkey)
 	if err != nil {
 		return err
 	}

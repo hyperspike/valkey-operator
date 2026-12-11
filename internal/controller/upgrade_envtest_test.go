@@ -135,6 +135,22 @@ var _ = Describe("Children written by an older operator", func() {
 		}
 	})
 
+	// Create and Update took a pull secret listed twice; apply refuses it.
+	It("takes over a StatefulSet that lists a pull secret twice", func() {
+		twice := []corev1.LocalObjectReference{{Name: "a"}, {Name: "b"}, {Name: "a"}}
+		valkey := create("vk-pull-twice", hyperspikeiov1.ValkeySpec{Shards: 3, ImagePullSecrets: twice})
+		sts, err := r().desiredStatefulSet(ctx, valkey)
+		Expect(err).NotTo(HaveOccurred())
+		sts.Spec.Template.Spec.ImagePullSecrets = twice
+		Expect(k8sClient.Create(ctx, sts, client.FieldOwner("manager"))).To(Succeed())
+		for range 2 {
+			Expect(r().reconcileStatefulSet(ctx, valkey, false)).To(Succeed())
+		}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sts), sts)).To(Succeed())
+		Expect(sts.Spec.Template.Spec.ImagePullSecrets).To(Equal([]corev1.LocalObjectReference{{Name: "a"}, {Name: "b"}}))
+		Expect(*sts.Spec.UpdateStrategy.RollingUpdate.Partition).To(Equal(int32(3)), "the template change is held")
+	})
+
 	// Every write of the StatefulSet that changes the pod template raises the
 	// partition with it, and lowering the partition is never undone by the
 	// next apply.

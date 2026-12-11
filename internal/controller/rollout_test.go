@@ -6,6 +6,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 	"hyperspike.io/valkey-operator/internal/cluster"
@@ -143,19 +144,36 @@ func TestStatefulSetIsReadLive(t *testing.T) {
 	t.Error("StatefulSets are read from the cache")
 }
 
-func TestRolloutHeld(t *testing.T) {
+func TestRolloutUnfinished(t *testing.T) {
 	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"}}
 	ctx := context.Background()
 	r, _ := hibernationFixture(t, vk)
-	if held, err := r.rolloutHeld(ctx, vk); err != nil || held {
-		t.Errorf("without a StatefulSet: %v, %v", held, err)
+	if got, err := r.rolloutUnfinished(ctx, vk); err != nil || got {
+		t.Errorf("without a StatefulSet: %v, %v", got, err)
 	}
-	for partition, want := range map[int32]bool{0: false, 3: true} {
-		sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"}}
-		sts.Spec.UpdateStrategy = partitioned(partition)
-		r, _ := hibernationFixture(t, vk.DeepCopy(), sts)
-		if held, err := r.rolloutHeld(ctx, vk); err != nil || held != want {
-			t.Errorf("partition %d: held = %v, %v, want %v", partition, held, err, want)
-		}
+	done := appsv1.StatefulSetStatus{ObservedGeneration: 2, CurrentRevision: "b", UpdateRevision: "b", UpdatedReplicas: 3}
+	lastPod := appsv1.StatefulSetStatus{ObservedGeneration: 2, CurrentRevision: "a", UpdateRevision: "b", UpdatedReplicas: 2}
+	unobserved := lastPod
+	unobserved.ObservedGeneration = 1
+	for _, tc := range []struct {
+		name      string
+		partition int32
+		status    appsv1.StatefulSetStatus
+		want      bool
+	}{
+		{"held", 3, lastPod, true},
+		{"partition just lowered to 0", 0, unobserved, true},
+		{"replacing the last pod", 0, lastPod, true},
+		{"done", 0, done, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default", Generation: 2}, Status: tc.status}
+			sts.Spec.Replicas = ptr.To(int32(3))
+			sts.Spec.UpdateStrategy = partitioned(tc.partition)
+			r, _ := hibernationFixture(t, vk.DeepCopy(), sts)
+			if got, err := r.rolloutUnfinished(ctx, vk); err != nil || got != tc.want {
+				t.Errorf("got %v, %v, want %v", got, err, tc.want)
+			}
+		})
 	}
 }

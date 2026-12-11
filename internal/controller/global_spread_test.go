@@ -138,6 +138,14 @@ func TestPlanSpreadLocalPrimary(t *testing.T) {
 		t.Errorf("failover = %v, want cache-0", plan.failover)
 	}
 
+	// Not while cache-0 is being deleted, though it still answers.
+	nodes[0].Terminating = true
+	plan = planSpread(g, nodes, clusterPeers(nodes, foreign), nil, 3, false)
+	if len(plan.failover) != 0 || len(plan.waiting) != 1 || !strings.Contains(plan.waiting[0], "being deleted") {
+		t.Errorf("terminating: plan = %+v", plan)
+	}
+	nodes[0].Terminating = false
+
 	// While the pods are rolled it stays where the rollout handed it, synced
 	// or not; a shard in another member still comes back.
 	for _, synced := range []bool{true, false} {

@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	hyperspikeiov1 "hyperspike.io/valkey-operator/api/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -165,5 +166,18 @@ func TestNodeNames(t *testing.T) {
 	v.Spec.Standalone = false
 	if got := strings.Fields(getNodeNames(v)); len(got) != 10 {
 		t.Errorf("cluster VALKEY_NODES = %q, want 10 nodes", got)
+	}
+}
+
+// Server-side apply refuses a list that repeats a key.
+func TestImagePullSecretsOnce(t *testing.T) {
+	v := &hyperspikeiov1.Valkey{}
+	if got := imagePullSecrets(v); got != nil {
+		t.Errorf("none = %v, want nil", got)
+	}
+	a, b := corev1.LocalObjectReference{Name: "a"}, corev1.LocalObjectReference{Name: "b"}
+	v.Spec.ImagePullSecrets = []corev1.LocalObjectReference{b, a, b}
+	if got := imagePullSecrets(v); !slices.Equal(got, []corev1.LocalObjectReference{b, a}) {
+		t.Errorf("got %v, want each once, in order", got)
 	}
 }

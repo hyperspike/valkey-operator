@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -93,7 +94,7 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 					TopologySpreadConstraints:     topologySpreadConstraints(valkey),
 					Tolerations:                   valkey.Spec.Tolerations,
 					NodeSelector:                  valkey.Spec.NodeSelector,
-					ImagePullSecrets:              valkey.Spec.ImagePullSecrets,
+					ImagePullSecrets:              imagePullSecrets(valkey),
 					Containers: []corev1.Container{
 						{
 							Image: image,
@@ -530,6 +531,18 @@ func podAffinity(valkey *hyperv1.Valkey) *corev1.Affinity {
 			},
 		},
 	}
+}
+
+// imagePullSecrets is spec.imagePullSecrets with each name once: the list is
+// keyed by name, and server-side apply refuses one that repeats a key.
+func imagePullSecrets(valkey *hyperv1.Valkey) []corev1.LocalObjectReference {
+	var out []corev1.LocalObjectReference
+	for _, s := range valkey.Spec.ImagePullSecrets {
+		if !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // topologySpreadConstraints is spec.topologySpreadConstraints, with the

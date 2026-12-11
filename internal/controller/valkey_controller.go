@@ -324,8 +324,8 @@ func (r *ValkeyReconciler) clientOption(ctx context.Context, valkey *hyperv1.Val
 
 	opt := valkeyClient.ClientOption{
 		// Spelled out rather than left to the library's defaults: a node
-		// that stops answering must fail the command, not hang the reconcile
-		// (whose context has no deadline) and every Valkey queued behind it.
+		// that stops answering must fail the command, not hold the reconcile
+		// until ReconciliationTimeout, and every Valkey queued behind it.
 		Dialer:           net.Dialer{Timeout: valkeyDialTimeout},
 		ConnWriteTimeout: valkeyCommandTimeout,
 	}
