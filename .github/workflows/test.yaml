@@ -9,6 +9,12 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest and the newest supported Kubernetes; the newest is the
+        # Makefile's ENVTEST_K8S_VERSION.
+        kubernetes: ["1.34.1", "1.37.0"]
     steps:
       - uses: actions/checkout@v7
       - name: Setup Go
@@ -18,4 +24,10 @@ jobs:
       - name: Display Go version
         run: go version
       - name: Test it!
-        run: make V=1 test
+        run: make V=1 test ENVTEST_K8S_VERSION=${{ matrix.kubernetes }}
+  alerts:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test the Prometheus alerts
+        run: make test-alerts

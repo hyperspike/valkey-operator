@@ -102,7 +102,7 @@ vet: ## Run go vet against code.
 
 .PHONY: test
 test: manifests generate fmt vet envtest ## Run tests.
-	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test -tags integration $$(go list ./... | grep -v /e2e) -coverprofile cover.out
+	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test -race -tags integration $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
 # The e2e suite deploys the operator to the current kube context and scales a
 # cluster up and down, checking no key is lost. E2E_CLUSTER_TYPE=kind|minikube|none
@@ -116,8 +116,16 @@ test-e2e: ## Run the e2e scaling suite against the current kube context.
 	go test ./test/e2e/ -v -ginkgo.v -timeout 80m $(if $(E2E_LABEL_FILTER),-ginkgo.label-filter='$(E2E_LABEL_FILTER)')
 
 .PHONY: lint
-lint: golangci-lint ## Run golangci-lint linter
+lint: golangci-lint lint-api ## Run golangci-lint linter, and kube-api-linter on api/
 	$Q$(GOLANGCI_LINT) run
+
+.PHONY: lint-api
+lint-api: kube-api-linter ## Check api/ against the Kubernetes API conventions with kube-api-linter.
+	$Q$(KUBE_API_LINTER) run -c .golangci-api.yml ./api/...
+
+.PHONY: govulncheck
+govulncheck: govulncheck-bin ## Check the code and its dependencies for known vulnerabilities it can reach.
+	$Q$(GOVULNCHECK) ./...
 
 .PHONY: test-alerts
 test-alerts: ## Check and unit-test the operator's Prometheus alerts with promtool (in a container).
@@ -300,6 +308,8 @@ KUSTOMIZE ?= $(LOCALBIN)/kustomize-$(KUSTOMIZE_VERSION)
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen-$(CONTROLLER_TOOLS_VERSION)
 ENVTEST ?= $(LOCALBIN)/setup-envtest-$(ENVTEST_VERSION)
 GOLANGCI_LINT ?= $(LOCALBIN)/golangci-lint-$(GOLANGCI_LINT_VERSION)
+KUBE_API_LINTER ?= $(LOCALBIN)/golangci-lint-kube-api-linter
+GOVULNCHECK ?= $(LOCALBIN)/govulncheck-$(GOVULNCHECK_VERSION)
 HELMIFY ?= $(LOCALBIN)/helmify-$(HELMIFY_VERSION)
 HELM ?= $(LOCALBIN)/helm-$(HELM_VERSION)
 GOSEC ?= $(LOCALBIN)/gosec-$(GOSEC_VERSION)
@@ -313,6 +323,7 @@ GOLANGCI_LINT_VERSION ?= v2.15.0
 HELMIFY_VERSION ?= v0.4.20
 HELM_VERSION ?= v3.22.1
 GOSEC_VERSION ?= v2.30.0
+GOVULNCHECK_VERSION ?= v1.11.0
 OPERATOR_SDK_VERSION ?= v1.42.3
 # From the release's checksums.txt; update them with OPERATOR_SDK_VERSION.
 OPERATOR_SDK_SHA256_linux_amd64 := 887a3bb0d63ccc4ca47a522d0c8ffac56d9d5246f6a2bd886b4ed23eb2e2672f
@@ -510,6 +521,19 @@ $(OPERATOR_SDK): $(LOCALBIN)
 	fi ;\
 	chmod +x $(OPERATOR_SDK).tmp ; mv $(OPERATOR_SDK).tmp $(OPERATOR_SDK) ;\
 	}
+
+.PHONY: kube-api-linter
+kube-api-linter: $(KUBE_API_LINTER) ## Build golangci-lint with the kube-api-linter plugin if necessary.
+# As .custom-gcl.yml says; it is built again when that file changes.
+$(KUBE_API_LINTER): .custom-gcl.yml | $(GOLANGCI_LINT)
+	$Qgrep -qx 'version: $(GOLANGCI_LINT_VERSION)' .custom-gcl.yml || { echo ".custom-gcl.yml and GOLANGCI_LINT_VERSION differ" >&2; exit 1; }
+	$Q$(GOLANGCI_LINT) custom
+	$Qtouch $@
+
+.PHONY: govulncheck-bin
+govulncheck-bin: $(GOVULNCHECK) ## Download govulncheck locally if necessary.
+$(GOVULNCHECK): $(LOCALBIN)
+	$(call go-install-tool,$(GOVULNCHECK),golang.org/x/vuln/cmd/govulncheck,$(GOVULNCHECK_VERSION))
 
 # go-install-tool will 'go install' any package with custom target and name of binary, if it doesn't exist
 # $1 - target path with name of binary (ideally with version)

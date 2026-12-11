@@ -38,9 +38,11 @@ import (
 // +kubebuilder:validation:XValidation:rule="!has(self.global) || !has(self.standalone) || !self.standalone",message="global does not apply to a standalone server"
 type ValkeySpec struct {
 	// Image to use
+	// +optional
 	Image string `json:"image,omitempty"`
 
 	// Exporter Image to use
+	// +optional
 	ExporterImage string `json:"exporterImage,omitempty"`
 
 	// ExporterResources are the resource requests and limits of the metrics
@@ -51,6 +53,7 @@ type ValkeySpec struct {
 
 	// Number of shards. Each node is a primary
 	// +kubebuilder:default:=3
+	// +optional
 	Shards int32 `json:"nodes,omitempty"`
 
 	// Number of replicas for each node.
@@ -59,6 +62,7 @@ type ValkeySpec struct {
 	// Follow  https://github.com/hyperspike/valkey-operator/issues/186 for details
 	//
 	// +kubebuilder:default:=0
+	// +optional
 	Replicas int32 `json:"replicas,omitempty"`
 
 	// Standalone runs a single Valkey server with cluster mode disabled
@@ -193,6 +197,7 @@ type ValkeySpec struct {
 
 	// Tolerations
 	// +optional
+	// +listType=atomic
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 
 	// Node Selector
@@ -243,10 +248,12 @@ type ValkeySpec struct {
 
 	// Image Pull Secrets
 	// +optional
+	// +listType=atomic
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
 	// Modules to load at startup via loadmodule directive.
 	// +optional
+	// +listType=atomic
 	Modules []ModuleConfig `json:"modules,omitempty"`
 
 	// ExtraConfig is appended verbatim to the end of valkey.conf.
@@ -290,6 +297,7 @@ type GlobalMembership struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +required
 	Member string `json:"member"`
 }
 
@@ -384,6 +392,7 @@ type RDBSpec struct {
 	// +kubebuilder:validation:MaxItems=16
 	// +kubebuilder:validation:items:Pattern=`^[0-9]+ [0-9]+$`
 	// +optional
+	// +listType=atomic
 	SaveRules []string `json:"saveRules,omitempty"`
 }
 
@@ -403,9 +412,11 @@ type ModuleConfig struct {
 	// Path to the module shared library.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:Pattern=`^[^\s]+$`
+	// +required
 	Path string `json:"path"`
 	// Args are optional arguments passed to the module at load time.
 	// +optional
+	// +listType=atomic
 	Args []string `json:"args,omitempty"`
 }
 
@@ -414,6 +425,7 @@ type ModuleConfig struct {
 type IssuerRef struct {
 	// Name of the issuer.
 	// +kubebuilder:validation:MinLength=1
+	// +required
 	Name string `json:"name"`
 	// Kind of the issuer: Issuer (namespaced, the default, as in
 	// cert-manager), ClusterIssuer, or an external issuer's kind.
@@ -446,6 +458,7 @@ type ExternalAccess struct {
 	Proxy *ProxySettings `json:"proxy,omitempty"`
 
 	// LoadBalancer Settings
+	// +optional
 	LoadBalancer *LoadBalancerSettings `json:"loadBalancer,omitempty"`
 
 	// IssuerRef is the cert-manager issuer for the external access TLS
@@ -514,12 +527,14 @@ type NetworkPolicySpec struct {
 	// Defaults to every pod in the Valkey's namespace. For Calico and Cilium
 	// the peers are translated into their selector syntax.
 	// +optional
+	// +listType=atomic
 	Clients []networkingv1.NetworkPolicyPeer `json:"clients,omitempty"`
 
 	// Metrics are the sources allowed to scrape the exporter port (9121),
 	// which is only opened when prometheus or serviceMonitor is set.
 	// Defaults to every pod in the cluster.
 	// +optional
+	// +listType=atomic
 	Metrics []networkingv1.NetworkPolicyPeer `json:"metrics,omitempty"`
 }
 
@@ -646,6 +661,7 @@ type ValkeyStatus struct {
 // NodeStatus is one Valkey server's view of itself.
 type NodeStatus struct {
 	// Name is the pod name.
+	// +required
 	Name string `json:"name"`
 
 	// ID is the node's cluster node ID. It is empty for a standalone server
@@ -675,6 +691,7 @@ type NodeStatus struct {
 	Synced bool `json:"synced,omitempty"`
 
 	// Reachable is true when the operator could query the node.
+	// +required
 	Reachable bool `json:"reachable"`
 
 	// Host is the Kubernetes node the pod runs on.
@@ -705,12 +722,16 @@ type WorkloadStatus struct {
 type SlotMigrationStatus struct {
 	// Name is the migration's name in the source's CLUSTER
 	// GETSLOTMIGRATIONS.
+	// +required
 	Name string `json:"name"`
 	// Source is the pod the slots move from.
+	// +required
 	Source string `json:"source"`
 	// Target is the pod the slots move to.
+	// +required
 	Target string `json:"target"`
 	// Slots is how many slots move.
+	// +required
 	Slots int32 `json:"slots"`
 	// StartedAt is when the operator started the migration.
 	// +optional
@@ -720,6 +741,7 @@ type SlotMigrationStatus struct {
 // PersistenceSwitchStatus tracks a persistence change across reconciles.
 type PersistenceSwitchStatus struct {
 	// Target is the configuration being switched to.
+	// +optional
 	Target *PersistenceSpec `json:"target,omitempty"`
 
 	// Snapshots records, per pod, the snapshot the switch waits for.
@@ -737,9 +759,11 @@ type PersistenceSwitchStatus struct {
 type PersistenceSnapshotStatus struct {
 	// RunID identifies the Valkey process the count belongs to. A node that
 	// restarts gets a new one and needs a new snapshot.
+	// +required
 	RunID string `json:"runID"`
 	// Saves is the node's rdb_saves count when the wait began. Any later
 	// snapshot on the same process counts.
+	// +required
 	Saves int64 `json:"saves"`
 	// Done is set once the node has completed a snapshot after Saves.
 	// +optional
@@ -759,10 +783,13 @@ type PersistenceSnapshotStatus struct {
 // +kubebuilder:printcolumn:name="Volume Permissions",type="boolean",priority=1,JSONPath=".spec.volumePermissions"
 // +kubebuilder:printcolumn:name="Image",type="string",priority=1,JSONPath=".spec.image"
 type Valkey struct {
-	metav1.TypeMeta   `json:",inline"`
+	metav1.TypeMeta `json:",inline"`
+	// +optional
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec   ValkeySpec   `json:"spec,omitempty"`
+	// +optional
+	Spec ValkeySpec `json:"spec,omitempty"`
+	// +optional
 	Status ValkeyStatus `json:"status,omitempty"`
 }
 

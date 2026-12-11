@@ -1,0 +1,50 @@
+# kube-api-linter for api/, run by make lint-api.
+version: "2"
+run:
+  allow-parallel-runners: true
+linters:
+  default: none
+  enable:
+    - kubeapilinter
+  settings:
+    custom:
+      kubeapilinter:
+        type: module
+        description: Kubernetes API conventions
+        settings:
+          linters:
+            enable: ["*"]
+            disable:
+              # These need a configuration of their own.
+              - conflictingmarkers
+              - dependenttags
+              - forbiddenmarkers
+              - namingconventions
+              - preferredmarkers
+              # Comments here start with the Go name; kubectl explain shows
+              # the field's next to them anyway.
+              - commentstart
+              # It wants +default, which controller-gen treats the same.
+              - defaults
+              # A limit on a field of a served version rejects objects that
+              # were valid when they were written.
+              - maxlength
+              - minlength
+              # These ask for other Go types or JSON tags, which would change
+              # what a served version accepts and returns.
+              - nobools
+              - nodurations
+              - nomaps
+              - nonpointerstructs
+              - optionalfields
+              - requiredfields
+          lintersConfig:
+            conditions:
+              isFirstField: Ignore
+              # Only used by the built-in types.
+              usePatchStrategy: Ignore
+              useProtobuf: Ignore
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+  uniq-by-line: false

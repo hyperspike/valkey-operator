@@ -1351,6 +1351,7 @@ spec:
                   type: object
                   x-kubernetes-map-type: atomic
                 type: array
+                x-kubernetes-list-type: atomic
               issuerRef:
                 description: |-
                   IssuerRef is the cert-manager issuer that signs the server
@@ -1386,6 +1387,7 @@ spec:
                       items:
                         type: string
                       type: array
+                      x-kubernetes-list-type: atomic
                     path:
                       description: Path to the module shared library.
                       minLength: 1
@@ -1395,6 +1397,7 @@ spec:
                   - path
                   type: object
                 type: array
+                x-kubernetes-list-type: atomic
               networkPolicy:
                 description: |-
                   NetworkPolicy has the operator write an ingress policy for the Valkey
@@ -1540,6 +1543,7 @@ spec:
                           x-kubernetes-map-type: atomic
                       type: object
                     type: array
+                    x-kubernetes-list-type: atomic
                   enabled:
                     default: false
                     description: Enabled turns the policy on. Turning it off deletes
@@ -1683,6 +1687,7 @@ spec:
                           x-kubernetes-map-type: atomic
                       type: object
                     type: array
+                    x-kubernetes-list-type: atomic
                   type:
                     default: Kubernetes
                     description: Type is Kubernetes (the default), Calico or Cilium.
@@ -1753,6 +1758,7 @@ spec:
                         maxItems: 16
                         minItems: 1
                         type: array
+                        x-kubernetes-list-type: atomic
                     type: object
                 type: object
                 x-kubernetes-validations:
@@ -2457,6 +2463,7 @@ spec:
                       type: string
                   type: object
                 type: array
+                x-kubernetes-list-type: atomic
               topologySpreadConstraints:
                 description: |-
                   TopologySpreadConstraints spread the pods over topology domains,
@@ -2871,6 +2878,7 @@ spec:
                         maxItems: 16
                         minItems: 1
                         type: array
+                        x-kubernetes-list-type: atomic
                     type: object
                 type: object
                 x-kubernetes-validations:
@@ -2965,6 +2973,7 @@ spec:
                             maxItems: 16
                             minItems: 1
                             type: array
+                            x-kubernetes-list-type: atomic
                         type: object
                     type: object
                     x-kubernetes-validations:

@@ -132,6 +132,7 @@ spec:
                         type: string
                       maxItems: 16
                       type: array
+                      x-kubernetes-list-type: atomic
                   required:
                   - name
                   type: object
