@@ -72,6 +72,25 @@ func TestLoadConfig(t *testing.T) {
 	}
 }
 
+func TestConfigMapName(t *testing.T) {
+	t.Setenv("CONFIG_NAME", "")
+	t.Setenv("INSTANCE_NAME", "")
+	t.Setenv("APP_NAME", "")
+	for _, step := range []struct{ env, value, want string }{
+		{"", "", "valkey-operator-config"},
+		{"APP_NAME", "app", "app-config"},
+		{"INSTANCE_NAME", "release", "release-config"},
+		{"CONFIG_NAME", "release-valkey-operator-config", "release-valkey-operator-config"},
+	} {
+		if step.env != "" {
+			t.Setenv(step.env, step.value)
+		}
+		if got := configMapName(); got != step.want {
+			t.Errorf("with %s: %q, want %q", step.env, got, step.want)
+		}
+	}
+}
+
 func TestParseNamespaces(t *testing.T) {
 	for v, want := range map[string][]string{
 		"": nil, " , ": nil, "a": {"a"}, "a, b,a,": {"a", "b"},

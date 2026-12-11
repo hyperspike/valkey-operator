@@ -31,9 +31,14 @@ awk -v role=config/namespaced/rbac/role.yaml '
 	{ print }' "$here/manager-namespaced-rbac.yaml" > "$templates/manager-namespaced-rbac.yaml"
 must "$templates/manager-namespaced-rbac.yaml" '^rules:$'
 
+# The ConfigMap is named after the release and the chart; the operator would
+# look for one named after the release.
 must "$templates/deployment.yaml" '^        env:$'
+must "$templates/config.yaml" '^  name: {{ include "valkey-operator.fullname" . }}-config$'
 if ! grep -q WATCH_NAMESPACE "$templates/deployment.yaml"; then
 	awk '{ print } $0 == "        env:" {
+		print "        - name: CONFIG_NAME"
+		print "          value: {{ include \"valkey-operator.fullname\" . }}-config"
 		print "        - name: WATCH_NAMESPACE"
 		print "          value: {{ join \",\" .Values.watchNamespaces | quote }}"
 	}' "$templates/deployment.yaml" > "$templates/deployment.yaml.tmp"

@@ -52,8 +52,12 @@ func parseNamespaces(v string) ([]string, error) {
 	return out, nil
 }
 
-// configMapName is the name of the operator's own ConfigMap.
+// configMapName is the name of the operator's own ConfigMap: the one
+// CONFIG_NAME gives, as the chart does, or one after the operator's labels.
 func configMapName() string {
+	if name := os.Getenv("CONFIG_NAME"); name != "" {
+		return name
+	}
 	instance := os.Getenv("INSTANCE_NAME")
 	if instance == "" {
 		instance = os.Getenv("APP_NAME")
@@ -77,6 +81,7 @@ func loadConfig(ctx context.Context, c client.Reader, namespace, name string) (*
 	cm := &corev1.ConfigMap{}
 	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, cm); err != nil {
 		if apierrors.IsNotFound(err) {
+			setupLog.Info("no ConfigMap, running with the default settings", "namespace", namespace, "name", name)
 			return config, nil
 		}
 		return nil, fmt.Errorf("reading ConfigMap %s/%s: %w", namespace, name, err)
