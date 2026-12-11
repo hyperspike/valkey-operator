@@ -65,6 +65,9 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		if _, err := r.applyChild(ctx, valkey, sts); err != nil {
 			return err
 		}
+		if t := trackerFrom(ctx); t != nil {
+			t.rolloutPods = ptr.To(int32(0))
+		}
 		recordWorkload(valkey, sts)
 		return nil
 	} else if err != nil {
@@ -95,8 +98,11 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 			return err
 		}
 	} else {
-		r.upgrades.Lock()
-		defer r.upgrades.Unlock()
+		if r.gatesTemplate(existing) {
+			// Only a count of places needs the others to wait.
+			r.upgrades.Lock()
+			defer r.upgrades.Unlock()
+		}
 		if sts.Annotations, wait, err = r.admitTemplate(ctx, valkey, existing, &quiet.Spec.Template); err != nil {
 			return err
 		}
@@ -128,6 +134,11 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	recordWorkload(valkey, sts)
 	if t := trackerFrom(ctx); t != nil {
 		t.upgrading = sts.Annotations[upgradingAnnotation] != ""
+		// The rollout gauge, from what was just read and applied: the
+		// steps after this one move only the partition.
+		roll := existing.DeepCopy()
+		roll.Spec.Replicas = sts.Spec.Replicas
+		t.rolloutPods = ptr.To(podsToRoll(roll))
 	}
 	if len(changed) == 0 {
 		return nil

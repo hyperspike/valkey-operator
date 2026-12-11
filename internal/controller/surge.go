@@ -158,9 +158,10 @@ func surgeSuperseded(valkey *hyperv1.Valkey, sts, surgeSts *appsv1.StatefulSet, 
 		return false
 	case "":
 		// From an operator up to v0.4.0, which didn't record it. Compare the
-		// templates instead.
+		// templates instead: what the stored one has besides what is built
+		// here are the API server's defaults, and don't make it another.
 		now := resources.SurgeStatefulSet(valkey, sts, ptr.Deref(surgeSts.Spec.Replicas, 0))
-		if equality.Semantic.DeepEqual(now.Spec.Template, surgeSts.Spec.Template) {
+		if equality.Semantic.DeepDerivative(now.Spec.Template, surgeSts.Spec.Template) {
 			return false
 		}
 	}

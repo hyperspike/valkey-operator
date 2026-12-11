@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -98,33 +97,31 @@ func TestPodsToRoll(t *testing.T) {
 	}
 }
 
-// The rollout gauge follows the StatefulSet however the reconcile ended, and
-// goes to 0 without one.
+// The rollout gauge is what the reconcile last found with its StatefulSet,
+// and 0 while hibernating. It is kept by a reconcile that didn't get there.
 func TestRecordRolloutPods(t *testing.T) {
-	f := newTopology(t, "9.0.1", 1, 0)
-	ctx := context.Background()
-	gauge := func() float64 {
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "gauge", Namespace: "default"}}
+	gauge := func(tr *statusTracker) float64 {
 		t.Helper()
-		f.r.recordRolloutPods(ctx, f.vk)
-		return testutil.ToFloat64(valkeyRolloutPods.WithLabelValues(f.vk.Namespace, f.vk.Name))
+		recordRolloutPods(vk, tr)
+		return testutil.ToFloat64(valkeyRolloutPods.WithLabelValues(vk.Namespace, vk.Name))
 	}
-	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: f.vk.Name, Namespace: f.vk.Namespace}}
-	sts.Spec.Replicas = ptr.To(int32(3))
-	if err := f.c.Create(ctx, sts); err != nil {
-		t.Fatal(err)
-	}
-	sts.Status = appsv1.StatefulSetStatus{CurrentRevision: "a", UpdateRevision: "b", UpdatedReplicas: 1}
-	if err := f.c.Status().Update(ctx, sts); err != nil {
-		t.Fatal(err)
-	}
-	if got := gauge(); got != 2 {
+	if got := gauge(&statusTracker{rolloutPods: ptr.To(int32(2))}); got != 2 {
 		t.Errorf("rolling: %v", got)
 	}
-	if err := f.c.Delete(ctx, sts); err != nil {
-		t.Fatal(err)
+	if got := gauge(&statusTracker{invalid: "bad"}); got != 2 {
+		t.Errorf("not as far as the StatefulSet: %v", got)
 	}
-	if got := gauge(); got != 0 {
-		t.Errorf("without a StatefulSet: %v", got)
+	if got := gauge(nil); got != 2 {
+		t.Errorf("untracked: %v", got)
+	}
+	vk.Status.Conditions = []metav1.Condition{{Type: ConditionHibernated, Status: metav1.ConditionTrue, Reason: "Hibernated"}}
+	if got := gauge(&statusTracker{}); got != 0 {
+		t.Errorf("hibernated: %v", got)
+	}
+	vk.Status.Conditions = nil
+	if got := gauge(&statusTracker{rolloutPods: ptr.To(int32(0))}); got != 0 {
+		t.Errorf("settled: %v", got)
 	}
 }
 

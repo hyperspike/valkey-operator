@@ -89,9 +89,23 @@ func rolling(name string) (bool, error) {
 // what it finds.
 var _ = Describe("an operator upgrade from the last release", Ordered, Label("upgrade"), func() {
 	var pinnedPods string
+	// stoppedOperator is the replica count of the other suites' operator,
+	// which this one stops while it runs its own.
+	stoppedOperator := ""
 
 	BeforeAll(func() {
 		buildImages()
+		// Two operators would both reconcile the Valkeys in default.
+		if n, err := kubectl("-n", namespace, "get", "deploy/valkey-operator-controller-manager",
+			"-o", "jsonpath={.spec.replicas}"); err == nil {
+			By("stopping the operator the other suites deployed")
+			stoppedOperator = n
+			_, err := kubectl("-n", namespace, "scale", "deploy/valkey-operator-controller-manager", "--replicas=0")
+			Expect(err).NotTo(HaveOccurred())
+			Eventually(func() (string, error) {
+				return kubectl("-n", namespace, "get", "pods", "-l", "control-plane=controller-manager", "-o", "name")
+			}, 2*time.Minute, 2*time.Second).Should(BeEmpty())
+		}
 		_, err := utils.Run(exec.Command("make", "helm"))
 		Expect(err).NotTo(HaveOccurred())
 
@@ -157,6 +171,13 @@ spec:
 	})
 
 	AfterAll(func() {
+		defer func() {
+			if stoppedOperator != "" {
+				By("starting the other suites' operator again")
+				_, err := kubectl("-n", namespace, "scale", "deploy/valkey-operator-controller-manager", "--replicas="+stoppedOperator)
+				Expect(err).NotTo(HaveOccurred())
+			}
+		}()
 		if os.Getenv("E2E_KEEP") != "" {
 			return
 		}
@@ -194,17 +215,17 @@ spec:
 		waited := false
 		Eventually(func(g Gomega) {
 			a, err := rolling(upReplicas)
-			Expect(err).NotTo(HaveOccurred())
+			g.Expect(err).NotTo(HaveOccurred())
 			b, err := rolling(upBare)
-			Expect(err).NotTo(HaveOccurred())
+			g.Expect(err).NotTo(HaveOccurred())
 			Expect(a && b).To(BeFalse(), "both Valkeys roll at once")
 			conds, err := kubectl("get", "valkey", upReplicas, upBare, "-o",
 				`jsonpath={.items[*].status.conditions[?(@.type=="UpgradePending")].status}`)
-			Expect(err).NotTo(HaveOccurred())
+			g.Expect(err).NotTo(HaveOccurred())
 			waited = waited || strings.Contains(conds, "True")
 			for name, before := range revisions {
 				out, err := kubectl("get", "sts", name, "-o", "jsonpath={.status.currentRevision} {.spec.template.spec.containers[*].image}")
-				Expect(err).NotTo(HaveOccurred())
+				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(out).NotTo(HavePrefix(before + " "))
 				g.Expect(out).To(ContainSubstring(valkeyImage))
 				g.Expect(out).To(ContainSubstring(sidecarImage))

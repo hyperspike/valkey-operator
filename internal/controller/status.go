@@ -45,6 +45,9 @@ type statusTracker struct {
 	// upgrading is set while the StatefulSet holds a place in an operator
 	// upgrade (see upgrade.go).
 	upgrading bool
+	// rolloutPods is how many pods the StatefulSet's rollout has left to
+	// replace, once the reconcile got as far as applying it.
+	rolloutPods *int32
 	// serving is set when the cluster serves every key although it doesn't
 	// have its shape yet.
 	serving bool
@@ -156,7 +159,7 @@ func (r *ValkeyReconciler) finishStatus(ctx context.Context, valkey *hyperv1.Val
 		setStandardConditions(valkey, t, rerr)
 	}
 	recordValkeyMetrics(valkey)
-	r.recordRolloutPods(ctx, valkey)
+	recordRolloutPods(valkey, t)
 	if err := r.patchStatus(ctx, valkey); err != nil {
 		if apierrors.IsNotFound(err) {
 			return result, rerr
@@ -273,8 +276,9 @@ func setStandardConditions(valkey *hyperv1.Valkey, t *statusTracker, rerr error)
 			msg = rerr.Error()
 		}
 		if t.serving {
+			// Some nodes may be down: only those that own slots matter.
 			set(hyperv1.ValkeyConditionAvailable, metav1.ConditionTrue, "ClusterServing",
-				"every node is reachable and the cluster owns every slot")
+				"the cluster owns every slot and every node that owns some is reachable")
 		} else {
 			set(hyperv1.ValkeyConditionAvailable, metav1.ConditionFalse, "ClusterUnhealthy", msg)
 		}

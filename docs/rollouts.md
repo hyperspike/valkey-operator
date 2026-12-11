@@ -51,8 +51,10 @@ doesn't get healthy keeps its turn, so a bad upgrade stops at the first one.
 
 Only the pod template waits. The operator goes on repairing, scaling and
 failing over a Valkey that does, and a change to its spec that needs new pods
-is never held back: it takes the upgrade along. Such a change to the Valkey
-whose turn it is doesn't end the turn; being healthy on it does.
+is never held back: it takes the upgrade along, and with it a turn if one is
+free (so the others wait for it), or no turn if none is. A password rotation
+or a change to the Valkey's Global counts as such a change. Such a change to
+the Valkey whose turn it is doesn't end the turn; being healthy on it does.
 
 [Pausing](pausing.md) a Valkey in the middle of its turn, to look at what the
 upgrade broke, keeps the turn too. To let the others go on without it, take
@@ -62,8 +64,12 @@ the turn away:
 kubectl annotate statefulset my-cluster hyperspike.io/upgrading-
 ```
 
-A hibernating Valkey takes no turn: its pods start on the new template when it
-wakes. Nor does one whose pods all fail to start (a default image that doesn't
+A Valkey whose spec is invalid doesn't hold up the others either: the operator
+does nothing with it until the spec is fixed. Fixed, it goes on with the turn it
+had, besides any Valkey that took one meanwhile.
+
+A hibernating Valkey takes no turn, and gives up the one it had: its pods start
+on the new template when it wakes. Nor does one whose pods all fail to start (a default image that doesn't
 exist, say): it gets the new template at once, which may be what it needs.
 A Valkey with only some pods that can't start, or one that is already rolling,
 doesn't wait either. It takes a turn if one is free, and otherwise goes ahead

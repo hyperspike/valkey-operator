@@ -155,6 +155,34 @@ var _ = Describe("An operator upgrade that changes the pod template", func() {
 		Expect(get(a.Name).Annotations).NotTo(HaveKey(upgradingAnnotation))
 	})
 
+	It("counts a change of the user's that takes the upgrade along", func() {
+		a, b := running("vk-count-a", hyperv1.ValkeySpec{Shards: 3}), running("vk-count-b", hyperv1.ValkeySpec{Shards: 3})
+		next := operator("v2", "valkey:2")
+		// Edited while no operator ran, and a place is free: it takes it.
+		a.Generation = a.Status.ObservedGeneration + 1
+		a.Spec.NodeSelector = map[string]string{"pool": "db"}
+		Expect(reconcile(next, a)).To(BeNil())
+		Expect(image(a.Name)).To(Equal("valkey:2"))
+		Expect(get(a.Name).Annotations).To(HaveKey(upgradingAnnotation))
+		Expect(reconcile(next, b).Message).To(ContainSubstring("default/vk-count-a"))
+	})
+
+	It("passes over a Valkey whose spec is invalid", func() {
+		a, b := running("vk-invalid-a", hyperv1.ValkeySpec{Shards: 3}), running("vk-invalid-b", hyperv1.ValkeySpec{Shards: 3})
+		next := operator("v2", "valkey:2")
+		Expect(reconcile(next, a)).To(BeNil())
+		Expect(reconcile(next, b)).NotTo(BeNil())
+
+		live := &hyperv1.Valkey{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(a), live)).To(Succeed())
+		meta.SetStatusCondition(&live.Status.Conditions, metav1.Condition{Type: hyperv1.ValkeyConditionDegraded,
+			Status: metav1.ConditionTrue, Reason: "InvalidSpec", Message: "bad", ObservedGeneration: live.Generation})
+		Expect(k8sClient.Status().Update(ctx, live)).To(Succeed())
+		Expect(next.upgrading(ctx, b)).To(BeEmpty())
+		Expect(reconcile(next, b)).To(BeNil())
+		Expect(image(b.Name)).To(Equal("valkey:2"))
+	})
+
 	It("comes back for the place a Valkey holds", func() {
 		a := running("vk-place", hyperv1.ValkeySpec{Shards: 1, Standalone: true})
 		next := operator("v2", "valkey:2")

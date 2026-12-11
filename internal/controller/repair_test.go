@@ -199,6 +199,15 @@ func TestSurgeSuperseded(t *testing.T) {
 	if surgeSuperseded(vk, sts, old, node(true, nil), node(false, nil)) {
 		t.Error("surge pods are removed while the main pods don't own every slot")
 	}
+	// As the API server stores it, with its defaults.
+	stored := resources.SurgeStatefulSet(vk, sts, 1)
+	stored.Spec.Template.Spec.RestartPolicy = corev1.RestartPolicyAlways
+	stored.Spec.Template.Spec.TerminationGracePeriodSeconds = ptr.To(int64(30))
+	stored.Spec.Template.Spec.Containers[0].TerminationMessagePath = corev1.TerminationMessagePathDefault
+	stored.Spec.Template.Spec.Containers[0].ImagePullPolicy = corev1.PullIfNotPresent
+	if surgeSuperseded(vk, sts, stored, node(true, all), node(false, nil)) {
+		t.Error("surge pods without an annotation are removed for the API server's defaults")
+	}
 }
 
 func TestSurgeServing(t *testing.T) {

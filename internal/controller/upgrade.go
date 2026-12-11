@@ -80,12 +80,19 @@ func operatorVersion(id string) string {
 	return id[:max(i, 0)]
 }
 
+// gatesTemplate reports whether a change to the existing StatefulSet's pod
+// template goes through admitTemplate's count of places. Only then does the
+// caller need r.upgrades.
+func (r *ValkeyReconciler) gatesTemplate(existing *appsv1.StatefulSet) bool {
+	return r.GlobalConfig.MaxConcurrentUpgrades >= 1 && existing.Annotations[operatorAnnotation] != r.operatorID()
+}
+
 // admitTemplate decides whether the new pod template may be applied now. It
 // returns the annotations to apply with the StatefulSet either way, and, if
 // the template has to wait, why.
 //
-// The caller holds r.upgrades until the StatefulSet is applied, so that two
-// reconciles can't take the same place.
+// When gatesTemplate, the caller holds r.upgrades until the StatefulSet is
+// applied, so that two reconciles can't take the same place.
 func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Valkey, existing *appsv1.StatefulSet, desired *corev1.PodTemplateSpec) (annotations map[string]string, wait string, err error) {
 	id := r.operatorID()
 	now := map[string]string{operatorAnnotation: id}
@@ -95,7 +102,7 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 		// cluster is healthy on it.
 		now[upgradingAnnotation] = place
 	}
-	if r.GlobalConfig.MaxConcurrentUpgrades < 1 || existing.Annotations[operatorAnnotation] == id {
+	if !r.gatesTemplate(existing) {
 		return now, "", nil
 	}
 	b, err := json.Marshal(desired)
@@ -103,13 +110,15 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 		return nil, "", err
 	}
 	pending := id + "/" + shortHash(b)
+	// Whether the template changed for another reason than this operator
+	// since it began to wait: an edit of the user's, a password rotation, a
+	// change of the Global it is in.
+	var edited bool
 	if last, ok := strings.CutPrefix(existing.Annotations[pendingUpgradeAnnotation], id+"/"); ok {
-		if last != shortHash(b) {
-			return now, "", nil
-		}
+		edited = last != shortHash(b)
 	} else if seen := valkey.Status.ObservedGeneration; seen != 0 && seen != valkey.Generation {
 		// Edited while no operator ran.
-		return now, "", nil
+		edited = true
 	}
 	if ptr.Deref(existing.Spec.Replicas, 1) == 0 && existing.Status.Replicas == 0 {
 		// Waking from hibernation: no pod is replaced. On the old template
@@ -144,6 +153,11 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 	// Whether it may go ahead without a free place, and why.
 	var anyway bool
 	switch {
+	case edited:
+		// Never held back (see the top), but it replaces the pods with the
+		// operator's template too: it takes a place if one is free, so that
+		// the others wait for it.
+		anyway = true
 	case rolloutHeld(existing) || existing.Status.UpdateRevision != existing.Status.CurrentRevision:
 		// Its pods are being replaced as it is. (A scale replaces none, so
 		// statefulSetRolling would say too much here.)
@@ -217,8 +231,11 @@ func pullSecretTwice(t *corev1.PodTemplateSpec) bool {
 }
 
 // upgrading lists the other Valkeys that hold a place. A hibernating one
-// doesn't count, as it has no pods. A paused one does, unless it was done:
-// it may well be paused because the upgrade broke it.
+// doesn't count, as it has no pods. Nor does one whose spec is invalid: the
+// operator does nothing with it, so its rollout is held where it is, and it
+// is the spec, not the upgrade, that keeps it from being healthy. A paused
+// one does count, unless it was done: it may well be paused because the
+// upgrade broke it.
 func (r *ValkeyReconciler) upgrading(ctx context.Context, self *hyperv1.Valkey) ([]string, error) {
 	namespaces := r.GlobalConfig.WatchNamespaces
 	if len(namespaces) == 0 {
@@ -245,6 +262,9 @@ func (r *ValkeyReconciler) upgrading(ctx context.Context, self *hyperv1.Valkey) 
 			} else if err != nil {
 				continue
 			}
+			if specInvalid(other) {
+				continue
+			}
 			name := key.String()
 			if paused(other) {
 				// Nothing takes its place away while it is paused.
@@ -260,6 +280,14 @@ func (r *ValkeyReconciler) upgrading(ctx context.Context, self *hyperv1.Valkey) 
 	}
 	slices.Sort(out)
 	return out, nil
+}
+
+// specInvalid reports whether the last reconcile found the Valkey's spec
+// invalid, and so stopped before its StatefulSet.
+func specInvalid(valkey *hyperv1.Valkey) bool {
+	c := meta.FindStatusCondition(valkey.Status.Conditions, hyperv1.ValkeyConditionDegraded)
+	return c != nil && c.Status == metav1.ConditionTrue && c.Reason == "InvalidSpec" &&
+		c.ObservedGeneration == valkey.Generation
 }
 
 // settledAnnotations are the annotations of a StatefulSet whose pod template
