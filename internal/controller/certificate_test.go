@@ -17,7 +17,7 @@ import (
 )
 
 // A label removed from the Valkey must be removed from its Certificate too.
-func TestApplyCertificateSyncsLabels(t *testing.T) {
+func TestApplyChildSyncsLabels(t *testing.T) {
 	s := runtime.NewScheme()
 	if err := hyperv1.AddToScheme(s); err != nil {
 		t.Fatal(err)
@@ -36,10 +36,10 @@ func TestApplyCertificateSyncsLabels(t *testing.T) {
 			Spec:       certv1.CertificateSpec{SecretName: "vk-tls", CommonName: "vk"},
 		}
 	}
-	if _, err := r.applyCertificate(ctx, vk, desired(map[string]string{"app": "vk", "team": "a"})); err != nil {
+	if _, err := r.applyChild(ctx, vk, desired(map[string]string{"app": "vk", "team": "a"})); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.applyCertificate(ctx, vk, desired(map[string]string{"app": "vk"})); err != nil {
+	if _, err := r.applyChild(ctx, vk, desired(map[string]string{"app": "vk"})); err != nil {
 		t.Fatal(err)
 	}
 

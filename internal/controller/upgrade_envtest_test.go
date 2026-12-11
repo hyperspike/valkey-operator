@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	hyperspikeiov1 "hyperspike.io/valkey-operator/api/v1"
 	globalcfg "hyperspike.io/valkey-operator/cfg"
@@ -124,6 +125,32 @@ var _ = Describe("Children written by an older operator", func() {
 		Expect(svc.Annotations).To(HaveKeyWithValue("example.com/other", "x"))
 		for _, f := range svc.ManagedFields {
 			Expect(f.Manager).NotTo(Equal("manager"), "the older operator's manager kept fields")
+		}
+	})
+
+	// Before server-side apply the global LoadBalancer Services recorded
+	// which annotations the spec set in an annotation of their own, and were
+	// updated with the node ports they already had.
+	It("takes over a global LoadBalancer Service with its node ports", func() {
+		valkey := create("vk-legacy-global", hyperspikeiov1.ValkeySpec{Shards: 1})
+		g := &globalContext{member: "east", spec: hyperspikeiov1.ValkeyGlobalSpec{
+			Network:      hyperspikeiov1.GlobalNetworkLoadBalancer,
+			LoadBalancer: &hyperspikeiov1.GlobalLoadBalancer{Annotations: map[string]string{"example.com/lb": "internal"}}}}
+		svc := resources.GlobalLBService(valkey, 0, map[string]string{"example.com/gone": "x",
+			"hyperspike.io/global-lb-annotations": "example.com/gone"})
+		Expect(controllerutil.SetControllerReference(valkey, svc, k8sClient.Scheme())).To(Succeed())
+		Expect(k8sClient.Create(ctx, svc, client.FieldOwner("manager"))).To(Succeed())
+		DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, svc))).To(Succeed()) })
+		ports := svc.DeepCopy().Spec.Ports
+		Expect(ports[0].NodePort).NotTo(BeZero())
+		svc.Labels["touched"] = "x"
+		Expect(k8sClient.Update(ctx, svc, client.FieldOwner("manager"))).To(Succeed())
+
+		for range 2 {
+			Expect(r().upsertGlobalLBServices(ctx, valkey, g)).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(svc), svc)).To(Succeed())
+			Expect(svc.Spec.Ports).To(Equal(ports))
+			Expect(svc.Annotations).To(Equal(map[string]string{"example.com/lb": "internal"}))
 		}
 	})
 })

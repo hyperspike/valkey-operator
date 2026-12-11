@@ -12,14 +12,13 @@ import (
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 	globalcfg "hyperspike.io/valkey-operator/cfg"
 	"hyperspike.io/valkey-operator/internal/resources"
 )
 
-func pdbFixture(t *testing.T, vk *hyperv1.Valkey, existing ...client.Object) (*ValkeyReconciler, client.Client, *int) {
+func pdbFixture(t *testing.T, vk *hyperv1.Valkey, existing ...client.Object) (*ValkeyReconciler, client.Client) {
 	t.Helper()
 	s := runtime.NewScheme()
 	for _, add := range []func(*runtime.Scheme) error{hyperv1.AddToScheme, corev1.AddToScheme, policyv1.AddToScheme} {
@@ -27,20 +26,11 @@ func pdbFixture(t *testing.T, vk *hyperv1.Valkey, existing ...client.Object) (*V
 			t.Fatal(err)
 		}
 	}
-	updates := 0
-	funcs := interceptor.Funcs{
-		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-			if _, ok := obj.(*policyv1.PodDisruptionBudget); ok {
-				updates++
-			}
-			return c.Update(ctx, obj, opts...)
-		},
-	}
 	objs := append([]client.Object{vk}, existing...)
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).WithInterceptorFuncs(funcs).Build()
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).Build()
 	cfg := globalcfg.Defaults()
 	cfg.OperatorNamespace = "ops"
-	return &ValkeyReconciler{Client: c, Scheme: s, Recorder: events.NewFakeRecorder(20), GlobalConfig: cfg}, c, &updates
+	return &ValkeyReconciler{Client: c, Scheme: s, Recorder: events.NewFakeRecorder(20), GlobalConfig: cfg}, c
 }
 
 func pdbValkey() *hyperv1.Valkey {
@@ -84,7 +74,7 @@ func TestUpsertPodDisruptionBudgetTakesOverFromMinAvailable(t *testing.T) {
 	vk := pdbValkey()
 	existing := pdbObject()
 	existing.Spec.MinAvailable = pdbInt(1)
-	r, c, updates := pdbFixture(t, vk, existing)
+	r, c := pdbFixture(t, vk, existing)
 
 	if err := r.upsertPodDisruptionBudget(context.Background(), vk); err != nil {
 		t.Fatalf("upsertPodDisruptionBudget: %v", err)
@@ -100,40 +90,16 @@ func TestUpsertPodDisruptionBudgetTakesOverFromMinAvailable(t *testing.T) {
 		t.Errorf("ownerReferences = %v, want the Valkey as the controller: an adopted budget with no owner is orphaned",
 			got.OwnerReferences)
 	}
-	if *updates != 1 {
-		t.Errorf("updates = %d, want 1", *updates)
-	}
 }
 
 func TestUpsertPodDisruptionBudgetCorrectsADriftedMaxUnavailable(t *testing.T) {
 	vk := pdbValkey()
 	existing := pdbObject()
 	existing.Spec.MaxUnavailable = pdbInt(2)
-	r, c, updates := pdbFixture(t, vk, existing)
+	r, c := pdbFixture(t, vk, existing)
 
 	if err := r.upsertPodDisruptionBudget(context.Background(), vk); err != nil {
 		t.Fatalf("upsertPodDisruptionBudget: %v", err)
-	}
-	if got := fetchPDB(t, c).Spec.MaxUnavailable; got == nil || got.IntVal != 1 {
-		t.Fatalf("maxUnavailable = %v, want 1", got)
-	}
-	if *updates != 1 {
-		t.Errorf("updates = %d, want 1", *updates)
-	}
-}
-
-func TestUpsertPodDisruptionBudgetLeavesAMatchingBudgetAlone(t *testing.T) {
-	vk := pdbValkey()
-	existing := pdbOwned(t, vk, pdbObject())
-	existing.Spec.MaxUnavailable = pdbInt(1)
-	existing.Spec.Selector = &metav1.LabelSelector{MatchLabels: resources.SelectorLabels(vk)}
-	r, c, updates := pdbFixture(t, vk, existing)
-
-	if err := r.upsertPodDisruptionBudget(context.Background(), vk); err != nil {
-		t.Fatalf("upsertPodDisruptionBudget: %v", err)
-	}
-	if *updates != 0 {
-		t.Errorf("updates = %d, want 0: the budget already matches", *updates)
 	}
 	if got := fetchPDB(t, c).Spec.MaxUnavailable; got == nil || got.IntVal != 1 {
 		t.Fatalf("maxUnavailable = %v, want 1", got)
@@ -142,7 +108,7 @@ func TestUpsertPodDisruptionBudgetLeavesAMatchingBudgetAlone(t *testing.T) {
 
 func TestUpsertPodDisruptionBudgetCreatesWhenAbsent(t *testing.T) {
 	vk := pdbValkey()
-	r, c, _ := pdbFixture(t, vk)
+	r, c := pdbFixture(t, vk)
 
 	if err := r.upsertPodDisruptionBudget(context.Background(), vk); err != nil {
 		t.Fatalf("upsertPodDisruptionBudget: %v", err)
@@ -167,7 +133,7 @@ func TestUpsertPodDisruptionBudgetKeepsAPersonsUnhealthyPodEvictionPolicy(t *tes
 	existing.Spec.Selector = &metav1.LabelSelector{MatchLabels: resources.SelectorLabels(vk)}
 	alwaysAllow := policyv1.AlwaysAllow
 	existing.Spec.UnhealthyPodEvictionPolicy = &alwaysAllow
-	r, c, updates := pdbFixture(t, vk, existing)
+	r, c := pdbFixture(t, vk, existing)
 
 	if err := r.upsertPodDisruptionBudget(context.Background(), vk); err != nil {
 		t.Fatalf("upsertPodDisruptionBudget: %v", err)
@@ -179,9 +145,6 @@ func TestUpsertPodDisruptionBudgetKeepsAPersonsUnhealthyPodEvictionPolicy(t *tes
 	if got.Spec.UnhealthyPodEvictionPolicy == nil || *got.Spec.UnhealthyPodEvictionPolicy != policyv1.AlwaysAllow {
 		t.Errorf("unhealthyPodEvictionPolicy = %v, want AlwaysAllow kept: a person set it, not the operator",
 			got.Spec.UnhealthyPodEvictionPolicy)
-	}
-	if *updates != 1 {
-		t.Errorf("updates = %d, want 1", *updates)
 	}
 }
 
@@ -199,7 +162,7 @@ func TestUpsertPodDisruptionBudgetMergesItsLabelsAndKeepsForeignOnes(t *testing.
 	existing.Labels = map[string]string{"foreign": "kept"}
 	existing.Spec.MaxUnavailable = pdbInt(1)
 	existing.Spec.Selector = &metav1.LabelSelector{MatchLabels: resources.SelectorLabels(vk)}
-	r, c, updates := pdbFixture(t, vk, existing)
+	r, c := pdbFixture(t, vk, existing)
 
 	if err := r.upsertPodDisruptionBudget(context.Background(), vk); err != nil {
 		t.Fatalf("upsertPodDisruptionBudget: %v", err)
@@ -210,9 +173,6 @@ func TestUpsertPodDisruptionBudgetMergesItsLabelsAndKeepsForeignOnes(t *testing.
 	}
 	if got.Labels["foreign"] != "kept" {
 		t.Errorf("labels = %v, want the foreign label kept", got.Labels)
-	}
-	if *updates != 1 {
-		t.Errorf("updates = %d, want 1: a label change is a change", *updates)
 	}
 }
 
@@ -230,7 +190,8 @@ func TestUpsertPodDisruptionBudgetLeavesABudgetAnotherObjectControls(t *testing.
 	existing.OwnerReferences = []metav1.OwnerReference{
 		*metav1.NewControllerRef(other, corev1.SchemeGroupVersion.WithKind("ConfigMap")),
 	}
-	r, c, updates := pdbFixture(t, vk, other, existing)
+	r, c := pdbFixture(t, vk, other, existing)
+	before := fetchPDB(t, c).ResourceVersion
 
 	if err := r.upsertPodDisruptionBudget(context.Background(), vk); err != nil {
 		t.Fatalf("upsertPodDisruptionBudget: %v, want the budget left alone and no error", err)
@@ -239,7 +200,7 @@ func TestUpsertPodDisruptionBudgetLeavesABudgetAnotherObjectControls(t *testing.
 	if got.Spec.MinAvailable == nil {
 		t.Errorf("minAvailable = nil, want it kept: another object controls this budget")
 	}
-	if *updates != 0 {
-		t.Errorf("updates = %d, want 0", *updates)
+	if got.ResourceVersion != before {
+		t.Error("the budget was written")
 	}
 }

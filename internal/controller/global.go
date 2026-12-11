@@ -55,7 +55,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -1321,44 +1320,9 @@ func slotsAssigned(nodes []*valkeyNode, foreign map[string]*peerInfo) bool {
 	return false
 }
 
-// globalLBComponent labels the per-pod Services of network LoadBalancer.
-const globalLBComponent = "valkey-global-lb"
-
 // globalLBSelector selects the per-pod LoadBalancer Services of a Valkey.
 func globalLBSelector(valkey *hyperv1.Valkey) client.MatchingLabels {
-	return resources.ComponentSelector(valkey, globalLBComponent)
-}
-
-// globalLBServiceName is the LoadBalancer Service of pod i.
-func globalLBServiceName(valkey *hyperv1.Valkey, i int) string {
-	return fmt.Sprintf("%s-global-%d", valkey.Name, i)
-}
-
-// globalLBAnnotationsKey records, on a per-pod LoadBalancer Service, the
-// annotation keys spec.loadBalancer.annotations set, so that a key removed
-// from the spec is removed from the Service too, while annotations other
-// controllers add are left alone.
-const globalLBAnnotationsKey = "hyperspike.io/global-lb-annotations"
-
-// applyManagedAnnotations sets want on have, removing the keys an earlier
-// spec set (recorded under globalLBAnnotationsKey) that want no longer has.
-func applyManagedAnnotations(have, want map[string]string) map[string]string {
-	if have == nil {
-		have = map[string]string{}
-	}
-	for _, k := range strings.Split(have[globalLBAnnotationsKey], ",") {
-		if _, keep := want[k]; k != "" && !keep {
-			delete(have, k)
-		}
-	}
-	delete(have, globalLBAnnotationsKey)
-	if len(want) == 0 {
-		return have
-	}
-	maps.Copy(have, want)
-	keys := slices.Sorted(maps.Keys(want))
-	have[globalLBAnnotationsKey] = strings.Join(keys, ",")
-	return have
+	return resources.ComponentSelector(valkey, resources.GlobalLBComponent)
 }
 
 // globalLBIndex is the pod index of a per-pod LoadBalancer Service, from its
@@ -1372,8 +1336,7 @@ func globalLBIndex(valkey *hyperv1.Valkey, name string) (int, bool) {
 // Service with the client and bus ports. A Service of a pod beyond the
 // current size is kept until that pod is gone: during a scale down the pod
 // still serves (and is drained) through it, and the other members reach it
-// only there. They publish not-ready pods: a node is only Ready once the
-// cluster is, which it can't be before the other members reach it.
+// only there.
 func (r *ValkeyReconciler) upsertGlobalLBServices(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext) error {
 	pods := int(resources.PodCount(valkey))
 	var annotations map[string]string
@@ -1381,25 +1344,8 @@ func (r *ValkeyReconciler) upsertGlobalLBServices(ctx context.Context, valkey *h
 		annotations = g.spec.LoadBalancer.Annotations
 	}
 	for i := 0; i < pods; i++ {
-		svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: globalLBServiceName(valkey, i), Namespace: valkey.Namespace}}
-		op, err := controllerutil.CreateOrUpdate(ctx, r.Client, svc, func() error {
-			svc.Labels = resources.MergeLabels(svc.Labels, resources.MergeLabels(resources.Labels(valkey), globalLBSelector(valkey)))
-			svc.Annotations = applyManagedAnnotations(svc.Annotations, annotations)
-			svc.Spec.Type = corev1.ServiceTypeLoadBalancer
-			svc.Spec.PublishNotReadyAddresses = true
-			svc.Spec.Selector = map[string]string{"statefulset.kubernetes.io/pod-name": fmt.Sprintf("%s-%d", valkey.Name, i)}
-			svc.Spec.Ports = mergeServicePorts(svc.Spec.Ports, []corev1.ServicePort{
-				{Name: resources.PortName, Port: resources.ValkeyPort, TargetPort: intstr.FromString(resources.PortName), Protocol: corev1.ProtocolTCP},
-				{Name: resources.BusPortName, Port: resources.ValkeyPort + 10000, TargetPort: intstr.FromString(resources.BusPortName), Protocol: corev1.ProtocolTCP},
-			})
-			return controllerutil.SetControllerReference(valkey, svc, r.Scheme)
-		})
-		if err != nil {
-			return fmt.Errorf("upserting LoadBalancer Service %s: %w", svc.Name, err)
-		}
-		if op == controllerutil.OperationResultCreated {
-			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
-				fmt.Sprintf("LoadBalancer Service %s/%s is created", svc.Namespace, svc.Name))
+		if _, err := r.applyChild(ctx, valkey, resources.GlobalLBService(valkey, i, annotations)); err != nil {
+			return err
 		}
 	}
 	list := &corev1.ServiceList{}
@@ -1436,30 +1382,8 @@ func (r *ValkeyReconciler) upsertGlobalLBAddresses(ctx context.Context, valkey *
 	if err != nil {
 		return err
 	}
-	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: resources.GlobalLBConfigMapName(valkey), Namespace: valkey.Namespace}}
-	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, cm, func() error {
-		cm.Labels = resources.MergeLabels(cm.Labels, resources.MergeLabels(resources.Labels(valkey), globalLBSelector(valkey)))
-		cm.Data = ips
-		return controllerutil.SetControllerReference(valkey, cm, r.Scheme)
-	})
-	if err != nil {
-		return fmt.Errorf("upserting ConfigMap %s: %w", cm.Name, err)
-	}
-	return nil
-}
-
-// mergeServicePorts returns want, keeping the node ports the API server
-// allocated for ports of the same name, so that an update doesn't
-// reallocate them.
-func mergeServicePorts(have, want []corev1.ServicePort) []corev1.ServicePort {
-	for i := range want {
-		for _, h := range have {
-			if h.Name == want[i].Name {
-				want[i].NodePort = h.NodePort
-			}
-		}
-	}
-	return want
+	_, err = r.applyChild(ctx, valkey, resources.GlobalLBAddresses(valkey, ips))
+	return err
 }
 
 // loadBalancerIPs maps each pod to the address of its LoadBalancer

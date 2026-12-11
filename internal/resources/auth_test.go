@@ -18,7 +18,7 @@ func TestQuoteConfValue(t *testing.T) {
 			t.Errorf("quoteConfValue(%q) = %s, want %s", in, got, want)
 		}
 	}
-	if got, want := RenderAuthConf(`p"w`), "requirepass \"p\\\"w\"\nprimaryauth \"p\\\"w\"\n"; got != want {
+	if got, want := renderAuthConf(`p"w`), "requirepass \"p\\\"w\"\nprimaryauth \"p\\\"w\"\n"; got != want {
 		t.Errorf("renderAuthConf = %q, want %q", got, want)
 	}
 }

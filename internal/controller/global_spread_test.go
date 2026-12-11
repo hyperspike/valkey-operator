@@ -169,22 +169,6 @@ func TestClusterSlotsAssigned(t *testing.T) {
 	}
 }
 
-func TestApplyManagedAnnotations(t *testing.T) {
-	got := applyManagedAnnotations(map[string]string{"other": "x"}, map[string]string{"a": "1", "b": "2"})
-	if got["a"] != "1" || got["b"] != "2" || got["other"] != "x" || got[globalLBAnnotationsKey] != "a,b" {
-		t.Fatalf("annotations = %v", got)
-	}
-	// b leaves the spec: it leaves the Service, other's stays.
-	got = applyManagedAnnotations(got, map[string]string{"a": "1"})
-	if _, ok := got["b"]; ok || got["a"] != "1" || got["other"] != "x" || got[globalLBAnnotationsKey] != "a" {
-		t.Errorf("annotations = %v", got)
-	}
-	got = applyManagedAnnotations(got, nil)
-	if _, ok := got["a"]; ok || got["other"] != "x" || len(got) != 1 {
-		t.Errorf("annotations = %v", got)
-	}
-}
-
 func lbFixture(t *testing.T, objs ...client.Object) (*ValkeyReconciler, client.Client, *globalContext, *hyperv1.Valkey) {
 	t.Helper()
 	vk, g, gc := testGlobal("east")
@@ -206,7 +190,7 @@ func lbFixture(t *testing.T, objs ...client.Object) (*ValkeyReconciler, client.C
 func TestUpsertGlobalLBServices(t *testing.T) {
 	ctx := context.Background()
 	stale := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "cache-global-9", Namespace: "cache",
-		Labels: resources.ComponentSelector(&hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "cache"}}, globalLBComponent)}}
+		Labels: resources.ComponentSelector(&hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "cache"}}, resources.GlobalLBComponent)}}
 	r, c, g, vk := lbFixture(t, stale)
 	if err := r.upsertGlobalLBServices(ctx, vk, g); err != nil {
 		t.Fatal(err)
@@ -247,7 +231,7 @@ func TestUpsertGlobalLBServices(t *testing.T) {
 
 func TestUpsertGlobalLBServicesKeepsDrainingPods(t *testing.T) {
 	ctx := context.Background()
-	sel := resources.ComponentSelector(&hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "cache"}}, globalLBComponent)
+	sel := resources.ComponentSelector(&hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "cache"}}, resources.GlobalLBComponent)
 	draining := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "cache-global-6", Namespace: "cache", Labels: sel},
 		Spec:   corev1.ServiceSpec{Selector: map[string]string{"statefulset.kubernetes.io/pod-name": "cache-6"}},
 		Status: corev1.ServiceStatus{LoadBalancer: corev1.LoadBalancerStatus{Ingress: []corev1.LoadBalancerIngress{{IP: "10.59.1.6"}}}}}
@@ -283,9 +267,9 @@ func TestAnnounceLoadBalancerWaitsForAddresses(t *testing.T) {
 	ctx := context.Background()
 	lb := func(i int, ip string) *corev1.Service {
 		svc := &corev1.Service{
-			ObjectMeta: metav1.ObjectMeta{Name: globalLBServiceName(&hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "cache"}}, i),
+			ObjectMeta: metav1.ObjectMeta{Name: resources.GlobalLBServiceName(&hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "cache"}}, i),
 				Namespace: "cache",
-				Labels:    resources.ComponentSelector(&hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "cache"}}, globalLBComponent)},
+				Labels:    resources.ComponentSelector(&hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "cache"}}, resources.GlobalLBComponent)},
 			Spec: corev1.ServiceSpec{Selector: map[string]string{"statefulset.kubernetes.io/pod-name": "cache-" + string(rune('0'+i))}},
 		}
 		if ip != "" {
@@ -305,15 +289,6 @@ func TestAnnounceLoadBalancerWaitsForAddresses(t *testing.T) {
 	err = r.announceLoadBalancer(ctx, vk, []*valkeyNode{{name: "cache-0"}, {name: "cache-1"}})
 	if !errors.Is(err, errClusterNotReady) || !strings.Contains(err.Error(), "cache-1") {
 		t.Errorf("err = %v, want a wait for cache-1's address", err)
-	}
-}
-
-func TestMergeServicePorts(t *testing.T) {
-	got := mergeServicePorts(
-		[]corev1.ServicePort{{Name: "tcp", NodePort: 30001}, {Name: "gone", NodePort: 30002}},
-		[]corev1.ServicePort{{Name: "tcp"}, {Name: "bus"}})
-	if got[0].NodePort != 30001 || got[1].NodePort != 0 {
-		t.Errorf("ports = %+v", got)
 	}
 }
 

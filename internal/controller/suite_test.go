@@ -21,8 +21,10 @@ package controller
 
 import (
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -35,6 +37,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
+	certv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	hyperspikeiov1 "hyperspike.io/valkey-operator/api/v1"
 	// +kubebuilder:scaffold:imports
 )
@@ -57,7 +60,8 @@ var _ = BeforeSuite(func() {
 
 	By("bootstrapping test environment")
 	testEnv = &envtest.Environment{
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		CRDDirectoryPaths: []string{filepath.Join("..", "..", "config", "crd", "bases"),
+			filepath.Join(moduleDir("github.com/cert-manager/cert-manager"), "deploy", "crds", "cert-manager.io_certificates.yaml")},
 		ErrorIfCRDPathMissing: true,
 
 		// KUBEBUILDER_ASSETS (set by `make test`) takes precedence over this.
@@ -76,6 +80,9 @@ var _ = BeforeSuite(func() {
 	err = hyperspikeiov1.AddToScheme(scheme.Scheme)
 	Expect(err).NotTo(HaveOccurred())
 
+	err = certv1.AddToScheme(scheme.Scheme)
+	Expect(err).NotTo(HaveOccurred())
+
 	// +kubebuilder:scaffold:scheme
 
 	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme.Scheme})
@@ -83,6 +90,13 @@ var _ = BeforeSuite(func() {
 	Expect(k8sClient).NotTo(BeNil())
 
 })
+
+// moduleDir is where the go command keeps a dependency's source.
+func moduleDir(module string) string {
+	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", module).Output()
+	Expect(err).NotTo(HaveOccurred())
+	return strings.TrimSpace(string(out))
+}
 
 var _ = AfterSuite(func() {
 	By("tearing down the test environment")

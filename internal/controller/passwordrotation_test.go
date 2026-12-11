@@ -27,7 +27,7 @@ func authConfSecret(t *testing.T, r *ValkeyReconciler, vk *hyperv1.Valkey, st au
 	s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: resources.AuthConfSecretName(vk), Namespace: vk.Namespace},
 		Data: map[string][]byte{resources.AuthConfPasswordKey: []byte(st.password)}}
 	if st.previous != "" {
-		s.Data[authConfPreviousKey] = []byte(st.previous)
+		s.Data[resources.AuthConfPreviousKey] = []byte(st.previous)
 	}
 	if st.revision != "" {
 		s.Annotations = map[string]string{resources.PasswordRevisionAnnotation: st.revision}

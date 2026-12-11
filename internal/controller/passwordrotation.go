@@ -43,12 +43,6 @@ import (
 // the operator, which dials with whatever auth.conf holds (clusterPassword),
 // keeps working on it.
 
-const (
-	// authConfPreviousKey holds the password a rotation replaced, until
-	// every pod has restarted with the new one.
-	authConfPreviousKey = "previous-password"
-)
-
 // authConfState is what the auth.conf Secret holds.
 type authConfState struct {
 	found    bool
@@ -74,7 +68,7 @@ func (r *ValkeyReconciler) readAuthConf(ctx context.Context, valkey *hyperv1.Val
 	return authConfState{
 		found:    true,
 		password: string(secret.Data[resources.AuthConfPasswordKey]),
-		previous: string(secret.Data[authConfPreviousKey]),
+		previous: string(secret.Data[resources.AuthConfPreviousKey]),
 		revision: secret.Annotations[resources.PasswordRevisionAnnotation],
 	}, nil
 }

@@ -72,6 +72,9 @@ const (
 	// operator is not told when it changes, and only a reconcile copies it
 	// here.
 	AuthConfPasswordKey = "password"
+	// AuthConfPreviousKey holds the password a rotation replaced, until
+	// every pod has restarted with the new one.
+	AuthConfPreviousKey = "previous-password"
 )
 
 // AuthConfSecretName is the Secret holding auth.conf. The dot keeps it
@@ -82,8 +85,32 @@ func AuthConfSecretName(valkey *hyperv1.Valkey) string {
 	return valkey.Name + ".auth-conf"
 }
 
-// RenderAuthConf is the config valkey-server includes for its password.
-func RenderAuthConf(password string) string {
+// AuthConfSecret holds auth.conf: the password, the one a rotation replaced
+// and the rotation's revision, each "" when there is none.
+func AuthConfSecret(valkey *hyperv1.Valkey, password, previous, revision string) *corev1.Secret {
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      AuthConfSecretName(valkey),
+			Namespace: valkey.Namespace,
+			Labels:    Labels(valkey),
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{
+			AuthConfFile:        []byte(renderAuthConf(password)),
+			AuthConfPasswordKey: []byte(password),
+		},
+	}
+	if previous != "" {
+		secret.Data[AuthConfPreviousKey] = []byte(previous)
+	}
+	if revision != "" {
+		secret.Annotations = map[string]string{PasswordRevisionAnnotation: revision}
+	}
+	return secret
+}
+
+// renderAuthConf is the config valkey-server includes for its password.
+func renderAuthConf(password string) string {
 	q := quoteConfValue(password)
 	return "requirepass " + q + "\nprimaryauth " + q + "\n"
 }

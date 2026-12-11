@@ -6,10 +6,13 @@ package controller
 import (
 	"context"
 
+	certv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
@@ -162,6 +165,53 @@ var _ = Describe("Upserting watched children", func() {
 		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "vk-apply-proxysecret-proxy", Namespace: "default"}}
 		foreign(secret, upsert)
 		Expect(secret.Data).To(HaveKey("envoy.yaml"))
+	})
+
+	It("the ServiceAccount", func() {
+		valkey := create("vk-apply-sa", nil)
+		upsert := func() error { return r().upsertServiceAccount(ctx, valkey) }
+		Expect(upsert()).To(Succeed())
+		foreign(&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "vk-apply-sa", Namespace: "default"}}, upsert)
+	})
+
+	It("the PodDisruptionBudget", func() {
+		valkey := create("vk-apply-pdb", nil)
+		upsert := func() error { return r().upsertPodDisruptionBudget(ctx, valkey) }
+		Expect(upsert()).To(Succeed())
+		foreign(&policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: "vk-apply-pdb", Namespace: "default"}}, upsert)
+	})
+
+	It("the Certificate", func() {
+		valkey := create("vk-apply-cert", nil)
+		valkey.Spec.IssuerRef = &hyperspikeiov1.IssuerRef{Name: "ca", Kind: "ClusterIssuer"}
+		upsert := func() error { return r().upsertCertificate(ctx, valkey) }
+		Expect(upsert()).To(Succeed())
+		cert := &certv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: "vk-apply-cert", Namespace: "default"}}
+		foreign(cert, upsert)
+
+		// A field the spec no longer sets is removed.
+		valkey.Spec.IssuerRef.Kind = ""
+		Expect(upsert()).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cert), cert)).To(Succeed())
+		Expect(cert.Spec.IssuerRef.Name).To(Equal("ca"))
+		Expect(cert.Spec.IssuerRef.Kind).NotTo(Equal("ClusterIssuer"))
+	})
+
+	// The end of a rotation drops the old password and keeps the revision.
+	It("the auth.conf Secret", func() {
+		valkey := create("vk-apply-auth", nil)
+		st := authConfState{password: "new", previous: "old", revision: "r1"}
+		upsert := func() error { return r().upsertAuthConf(ctx, valkey, st) }
+		Expect(upsert()).To(Succeed())
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: resources.AuthConfSecretName(valkey), Namespace: "default"}}
+		foreign(secret, upsert)
+		Expect(secret.Data).To(HaveKeyWithValue(resources.AuthConfPreviousKey, []byte("old")))
+
+		st.previous = ""
+		Expect(upsert()).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(secret), secret)).To(Succeed())
+		Expect(secret.Data).NotTo(HaveKey(resources.AuthConfPreviousKey))
+		Expect(secret.Annotations).To(HaveKeyWithValue(resources.PasswordRevisionAnnotation, "r1"))
 	})
 
 	// "manager" is also the name every kubebuilder controller writes as.

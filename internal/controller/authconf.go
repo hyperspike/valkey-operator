@@ -8,7 +8,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 	"hyperspike.io/valkey-operator/internal/resources"
@@ -19,41 +19,19 @@ import (
 // (see passwordrotation.go). The pods read it when valkey-server starts, as
 // they read the password from the environment before.
 func (r *ValkeyReconciler) upsertAuthConf(ctx context.Context, valkey *hyperv1.Valkey, st authConfState) error {
-	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: resources.AuthConfSecretName(valkey), Namespace: valkey.Namespace}}
-	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, secret, func() error {
-		// A Secret of this name that this Valkey doesn't control is someone
-		// else's: overwriting it, and making the Valkey its owner, would
-		// lose its data and have it deleted with the Valkey.
-		if secret.ResourceVersion != "" && !metav1.IsControlledBy(secret, valkey) {
-			return fmt.Errorf("secret %s exists and is not controlled by Valkey %s", secret.Name, valkey.Name)
-		}
-		secret.Labels = resources.MergeLabels(secret.Labels, resources.Labels(valkey))
-		secret.Type = corev1.SecretTypeOpaque
-		secret.Data = map[string][]byte{
-			resources.AuthConfFile:        []byte(resources.RenderAuthConf(st.password)),
-			resources.AuthConfPasswordKey: []byte(st.password),
-		}
-		if st.previous != "" {
-			secret.Data[authConfPreviousKey] = []byte(st.previous)
-		}
-		if st.revision != "" {
-			if secret.Annotations == nil {
-				secret.Annotations = map[string]string{}
-			}
-			secret.Annotations[resources.PasswordRevisionAnnotation] = st.revision
-		} else {
-			delete(secret.Annotations, resources.PasswordRevisionAnnotation)
-		}
-		return controllerutil.SetControllerReference(valkey, secret, r.Scheme)
-	})
-	if err != nil {
-		return fmt.Errorf("writing Secret %s: %w", secret.Name, err)
+	existing := &corev1.Secret{}
+	err := r.Get(ctx, client.ObjectKey{Namespace: valkey.Namespace, Name: resources.AuthConfSecretName(valkey)}, existing)
+	if client.IgnoreNotFound(err) != nil {
+		return err
 	}
-	if op == controllerutil.OperationResultCreated {
-		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
-			fmt.Sprintf("Secret %s/%s is created", valkey.Namespace, secret.Name))
+	// A Secret of this name that this Valkey doesn't control is someone
+	// else's: overwriting it, and making the Valkey its owner, would lose its
+	// data and have it deleted with the Valkey.
+	if err == nil && !metav1.IsControlledBy(existing, valkey) {
+		return fmt.Errorf("secret %s exists and is not controlled by Valkey %s", existing.Name, valkey.Name)
 	}
-	return nil
+	_, err = r.applyChild(ctx, valkey, resources.AuthConfSecret(valkey, st.password, st.previous, st.revision))
+	return err
 }
 
 // legacyAuthCommand is cmd as operators before auth.conf wrote it, with the
