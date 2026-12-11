@@ -134,7 +134,7 @@ func (r *ValkeyReconciler) advanceRollout(ctx context.Context, valkey *hyperv1.V
 
 	if reason, err := r.rolloutBlocked(ctx, valkey, sts, partition); err != nil || reason != "" {
 		if reason != "" {
-			logger.Info("holding rollout", "partition", partition, "reason", reason)
+			logger.V(1).Info("holding rollout", "partition", partition, "reason", reason)
 		}
 		return true, err
 	}
@@ -145,7 +145,7 @@ func (r *ValkeyReconciler) advanceRollout(ctx context.Context, valkey *hyperv1.V
 	}
 	if reason, err := r.stepRollout(ctx, valkey, sts, partition); err != nil || reason != "" {
 		if reason != "" {
-			logger.Info("holding rollout", "partition", partition, "reason", reason)
+			logger.V(1).Info("holding rollout", "partition", partition, "reason", reason)
 		}
 		return true, err
 	}

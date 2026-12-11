@@ -48,6 +48,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	k8svalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -227,12 +228,9 @@ func (r *ValkeyReconciler) validateValkeySpec(valkey *hyperv1.Valkey) error {
 }
 
 func (r *ValkeyReconciler) getCACertificate(ctx context.Context, valkey *hyperv1.Valkey) (string, error) {
-	logger := log.FromContext(ctx)
-
 	cert := &certv1.Certificate{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: valkey.Name}, cert); err != nil {
-		logger.Error(err, "failed to get ca certificate")
-		return "", err
+		return "", fmt.Errorf("getting Certificate %s: %w", valkey.Name, err)
 	}
 	if cert.Status.Conditions == nil {
 		return "", nil
@@ -252,23 +250,19 @@ func (r *ValkeyReconciler) getCACertificate(ctx context.Context, valkey *hyperv1
 	tls := &corev1.Secret{}
 	err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: cert.Spec.SecretName}, tls)
 	if err != nil {
-		logger.Error(err, "failed to get tls secret")
-		return "", err
+		return "", fmt.Errorf("getting the TLS Secret %s: %w", cert.Spec.SecretName, err)
 	}
 	return string(tls.Data["ca.crt"]), nil
 }
 
 func (r *ValkeyReconciler) GetPassword(ctx context.Context, valkey *hyperv1.Valkey) (string, error) {
-	logger := log.FromContext(ctx)
-
 	if valkey.Spec.ServicePassword != nil {
 		return r.getServicePassword(ctx, valkey)
 	}
 
 	secret := &corev1.Secret{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: valkey.Name}, secret); err != nil {
-		logger.Error(err, "failed to get secret")
-		return "", err
+		return "", fmt.Errorf("getting the password Secret %s: %w", valkey.Name, err)
 	}
 	return string(secret.Data["password"]), nil
 }
@@ -305,9 +299,9 @@ func (r *ValkeyReconciler) hostZones(ctx context.Context, pods []corev1.Pod) map
 				// Say it once loudly: without zones, replicas are only
 				// spread across hosts, not zones.
 				c.warned = true
-				logger.Info("cannot read node zones; zone-aware replica placement is off", "node", host, "error", err.Error())
+				logger.Info("cannot read node zones; zone-aware replica placement is off", "Node", klog.KRef("", host), "error", err.Error())
 			} else {
-				logger.V(1).Info("cannot read node zone", "node", host, "error", err.Error())
+				logger.V(1).Info("cannot read node zone", "Node", klog.KRef("", host), "error", err.Error())
 			}
 		} else {
 			zone = k8sNode.Labels[corev1.LabelTopologyZone]
@@ -331,8 +325,6 @@ const valkeyCommandTimeout = 10 * time.Second
 // clientOption returns the credentials and TLS settings for connecting to
 // valkey; the caller fills in the addresses.
 func (r *ValkeyReconciler) clientOption(ctx context.Context, valkey *hyperv1.Valkey) (valkeyClient.ClientOption, error) {
-	logger := log.FromContext(ctx)
-
 	opt := valkeyClient.ClientOption{
 		// Spelled out rather than left to the library's defaults: a node
 		// that stops answering must fail the command, not hold the reconcile
@@ -344,15 +336,13 @@ func (r *ValkeyReconciler) clientOption(ctx context.Context, valkey *hyperv1.Val
 		var err error
 		opt.Password, err = r.clusterPassword(ctx, valkey)
 		if err != nil {
-			logger.Error(err, "failed to get password")
-			return opt, err
+			return opt, fmt.Errorf("getting the password: %w", err)
 		}
 	}
 
 	if valkey.Spec.TLS {
 		ca, err := r.getCACertificate(ctx, valkey)
 		if err != nil {
-			logger.Error(err, "failed to get ca certificate")
 			return opt, err
 		}
 		if ca == "" {
@@ -360,8 +350,7 @@ func (r *ValkeyReconciler) clientOption(ctx context.Context, valkey *hyperv1.Val
 		}
 		certpool, err := x509.SystemCertPool()
 		if err != nil {
-			logger.Error(err, "failed to get system cert pool")
-			return opt, err
+			return opt, fmt.Errorf("loading the system certificate pool: %w", err)
 		}
 		certpool.AppendCertsFromPEM([]byte(ca))
 		opt.TLSConfig = &tls.Config{
@@ -378,8 +367,6 @@ func (r *ValkeyReconciler) clientOption(ctx context.Context, valkey *hyperv1.Val
 // per node and raises no events. Services still waiting for an address are a
 // transient state (errClusterNotReady); anything else is a real error.
 func (r *ValkeyReconciler) setClusterAnnounceIp(ctx context.Context, valkey *hyperv1.Valkey) error {
-	logger := log.FromContext(ctx)
-
 	ips, pending, err := r.fetchExternalIPs(ctx, valkey)
 	if err != nil {
 		return err
@@ -394,8 +381,7 @@ func (r *ValkeyReconciler) setClusterAnnounceIp(ctx context.Context, valkey *hyp
 	sort.Strings(pods)
 	for _, podName := range pods {
 		if err := r.announceIP(ctx, valkey, podName, ips[podName]); err != nil {
-			logger.Error(err, "failed to set cluster announce ip", "pod", podName)
-			return err
+			return fmt.Errorf("announcing the LoadBalancer IP of pod %s: %w", podName, err)
 		}
 	}
 	return nil
@@ -512,13 +498,10 @@ func externalIPs(valkey *hyperv1.Valkey, svcs []corev1.Service) (map[string]stri
 }
 
 func (r *ValkeyReconciler) getServicePassword(ctx context.Context, valkey *hyperv1.Valkey) (string, error) {
-	logger := log.FromContext(ctx)
-
 	secret := &corev1.Secret{}
 	err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: resources.PasswordSecretName(valkey)}, secret)
 	if err != nil {
-		logger.Error(err, "failed to fetch secret", "name", resources.PasswordSecretName(valkey))
-		return "", err
+		return "", fmt.Errorf("getting the password Secret %s: %w", resources.PasswordSecretName(valkey), err)
 	}
 	if secret.Data == nil {
 		return "", fmt.Errorf("secret %s/%s is empty", valkey.Namespace, resources.PasswordSecretName(valkey))

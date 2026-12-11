@@ -7,6 +7,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -78,7 +79,7 @@ func valkeysUsingPassword(ctx context.Context, c client.Reader, s client.Object)
 	if err := c.List(ctx, valkeys, client.InNamespace(s.GetNamespace()),
 		client.MatchingFields{servicePasswordIndex: s.GetName()}); err != nil {
 		log.FromContext(ctx).Error(err, "listing the Valkeys that use a password Secret",
-			"secret", client.ObjectKeyFromObject(s))
+			"Secret", klog.KObj(s))
 		return nil
 	}
 	reqs := make([]reconcile.Request, 0, len(valkeys.Items))

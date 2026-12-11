@@ -101,7 +101,7 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 		return now, "", nil
 	}
 
-	now[upgradingAnnotation] = "true"
+	now[upgradingAnnotation] = annotationTrue
 	if rolloutHeld(existing) || existing.Status.UpdateRevision != existing.Status.CurrentRevision {
 		// Its pods are being replaced as it is. (A scale replaces none, so
 		// statefulSetRolling would say too much here.)

@@ -496,7 +496,6 @@ func setNetworkPolicySpec(valkey *hyperv1.Valkey, t hyperv1.NetworkPolicyType, r
 // one blocks. A type whose CRD is missing is reported and skipped, and the
 // previous policy is kept.
 func (r *ValkeyReconciler) reconcileNetworkPolicy(ctx context.Context, valkey *hyperv1.Valkey, global *globalContext) error {
-	logger := log.FromContext(ctx)
 	want := networkPolicyType(valkey)
 	applied := valkey.Status.NetworkPolicy
 	created := false
@@ -522,8 +521,7 @@ func (r *ValkeyReconciler) reconcileNetworkPolicy(ctx context.Context, valkey *h
 			return nil
 		}
 		if err != nil {
-			logger.Error(err, "failed to apply network policy", "type", want)
-			return err
+			return fmt.Errorf("applying the %s network policy: %w", want, err)
 		}
 		if res == controllerutil.OperationResultCreated {
 			created = true
@@ -547,8 +545,7 @@ func (r *ValkeyReconciler) reconcileNetworkPolicy(ctx context.Context, valkey *h
 				err = r.Delete(ctx, obj, client.Preconditions{UID: &uid})
 			}
 			if err != nil && !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
-				logger.Error(err, "failed to delete network policy", "type", other)
-				return err
+				return fmt.Errorf("deleting the %s network policy: %w", other, err)
 			}
 			if err == nil {
 				r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Deleted", "Delete", "%s",

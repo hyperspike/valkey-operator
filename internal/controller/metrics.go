@@ -21,7 +21,12 @@ import (
 //
 // config/prometheus/rules.yaml alerts on these: rename them together.
 
-var valkeyLabels = []string{"namespace", "name"}
+const (
+	labelNamespace = "namespace"
+	labelName      = "name"
+)
+
+var valkeyLabels = []string{labelNamespace, labelName}
 
 // Why the operator moved a primary, the reason label of
 // valkey_failovers_total. A failover that Valkey's own election or the
@@ -106,7 +111,7 @@ func init() {
 // alerting.
 func deleteValkeyMetrics(key types.NamespacedName) {
 	for _, m := range valkeyMetrics() {
-		m.DeletePartialMatch(prometheus.Labels{"namespace": key.Namespace, "name": key.Name})
+		m.DeletePartialMatch(prometheus.Labels{labelNamespace: key.Namespace, labelName: key.Name})
 	}
 }
 

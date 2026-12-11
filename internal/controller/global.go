@@ -290,7 +290,7 @@ func (r *ValkeyReconciler) patchGlobalStatus(ctx context.Context, g *globalConte
 		return
 	}
 	if err := r.Status().Patch(ctx, g.obj, client.MergeFrom(before)); err != nil {
-		log.FromContext(ctx).Info("failed to update ValkeyGlobal status", "error", err.Error())
+		log.FromContext(ctx).Error(err, "failed to update the ValkeyGlobal status")
 	}
 }
 
@@ -740,7 +740,7 @@ func (r *ValkeyReconciler) meetMember(ctx context.Context, valkey *hyperv1.Valke
 		// CLUSTER MEET takes an IP; the operator resolves the seed itself.
 		ips, err := net.DefaultResolver.LookupHost(ctx, host)
 		if err != nil || len(ips) == 0 {
-			logger.Info("seed does not resolve", "seed", seed, "error", fmt.Sprint(err))
+			logger.V(1).Info("seed does not resolve", "seed", seed, "error", fmt.Sprint(err))
 			continue
 		}
 		// MEET on a known address starts a new handshake (a transient
@@ -751,7 +751,7 @@ func (r *ValkeyReconciler) meetMember(ctx context.Context, valkey *hyperv1.Valke
 			continue
 		}
 		if err := n.Meet(ctx, ips[0], p); err != nil {
-			logger.Info("cluster meet with seed failed", "seed", seed, "error", err.Error())
+			logger.V(1).Info("cluster meet with seed failed", "seed", seed, "error", err.Error())
 			continue
 		}
 		met++
@@ -783,13 +783,13 @@ func (r *ValkeyReconciler) forgetOnForeign(ctx context.Context, valkey *hyperv1.
 			defer cancel()
 			vc, err := r.getClient(nctx, valkey, net.JoinHostPort(p.IP, strconv.Itoa(resources.ValkeyPort)))
 			if err != nil {
-				logger.Info("cannot reach a node of another member to forget removed nodes", "host", p.Host, "error", err.Error())
+				logger.V(1).Info("cannot reach a node of another member to forget removed nodes", "host", p.Host, "error", err.Error())
 				return
 			}
 			for id := range stale {
 				if err := vc.Do(nctx, vc.B().ClusterForget().NodeId(id).Build()).Error(); err != nil &&
 					!strings.Contains(strings.ToLower(err.Error()), "unknown node") {
-					logger.Info("cluster forget on another member failed", "host", p.Host, "forget", id, "error", err.Error())
+					logger.V(1).Info("cluster forget on another member failed", "host", p.Host, "forget", id, "error", err.Error())
 				}
 			}
 		}()

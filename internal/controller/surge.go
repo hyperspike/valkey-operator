@@ -301,7 +301,7 @@ func (r *ValkeyReconciler) reconcileSurge(ctx context.Context, valkey *hyperv1.V
 	err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: resources.SurgeName(valkey)}, surgeSts)
 	if apierrors.IsNotFound(err) {
 		// Deleted; its pods are still stopping.
-		logger.Info("waiting for the surge pods to stop")
+		logger.V(1).Info("waiting for the surge pods to stop")
 		return requeue, nil
 	}
 	if err != nil {
@@ -374,7 +374,7 @@ func (r *ValkeyReconciler) stepReplicaSurge(ctx context.Context, valkey *hyperv1
 		return ctrl.Result{}, err
 	}
 	if reason != "" {
-		logger.Info("surge rollout waiting", "partition", partition, "reason", reason)
+		logger.V(1).Info("surge rollout waiting", "partition", partition, "reason", reason)
 	}
 	return requeue, nil
 }
@@ -386,7 +386,7 @@ func (r *ValkeyReconciler) runSurgeStep(ctx context.Context, valkey *hyperv1.Val
 	requeue := ctrl.Result{RequeueAfter: 3 * time.Second}
 	switch step.action {
 	case surgeWait:
-		logger.Info("surge rollout waiting", "reason", step.reason)
+		logger.V(1).Info("surge rollout waiting", "reason", step.reason)
 	case surgeMeet:
 		if err := step.node.Meet(ctx, step.peer.IP, step.peer.Port); err != nil {
 			return ctrl.Result{}, fmt.Errorf("%s meeting %s: %w", step.node.Name, step.peer.Name, err)
@@ -395,14 +395,14 @@ func (r *ValkeyReconciler) runSurgeStep(ctx context.Context, valkey *hyperv1.Val
 	case surgeReplicate:
 		if err := step.node.Replicate(ctx, step.peer.ID); err != nil {
 			// The peer may not have gossiped to the node yet.
-			logger.Info("surge: replicate not accepted yet", "node", step.node.Name, "primary", step.peer.Name, "error", err.Error())
+			logger.V(1).Info("surge: replicate not accepted yet", "node", step.node.Name, "primary", step.peer.Name, "error", err.Error())
 			return requeue, nil
 		}
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Surge", "Rollout", "%s",
 			fmt.Sprintf("Configured %s as a replica of %s", step.node.Name, step.peer.Name))
 	case surgeFailover:
 		if started, ok := r.failovers.get(valkey, step.node.Name); ok && time.Since(started) < failoverTimeout {
-			logger.Info("surge: waiting for failover", "node", step.node.Name)
+			logger.V(1).Info("surge: waiting for failover", "node", step.node.Name)
 			return requeue, nil
 		} else if ok {
 			r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "FailoverTimeout", "Rollout", "%s",

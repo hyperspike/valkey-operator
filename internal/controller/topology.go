@@ -191,7 +191,7 @@ func (r *ValkeyReconciler) reconcileMembers(ctx context.Context, t *topology) er
 	r.patchGlobalStatus(ctx, t.global, func(st *hyperv1.ValkeyGlobalStatus) { st.Members = statuses })
 	for id, m := range t.members {
 		if m == "" {
-			log.FromContext(ctx).Info("leaving a node that names no member alone", "id", id, "host", t.foreign[id].Host)
+			log.FromContext(ctx).V(1).Info("leaving a node that names no member alone", "id", id, "host", t.foreign[id].Host)
 		}
 	}
 	// Before anything that moves a primary: a member whose copy of the
@@ -229,7 +229,7 @@ func (r *ValkeyReconciler) replaceVanished(ctx context.Context, t *topology) err
 		for _, n := range promote {
 			if ownsSlotsInView(t.nodes, n.Primary) {
 				delete(stale, n.Primary)
-				logger.Info("keeping a vanished primary that owns slots for an election", "id", n.Primary, "replica", n.Name)
+				logger.V(1).Info("keeping a vanished primary that owns slots for an election", "id", n.Primary, "replica", n.Name)
 			}
 		}
 		promote = nil

@@ -67,7 +67,7 @@ const (
 
 // streamGroupLabels are the labels of the stream metrics: the
 // ValkeyStreamGroup's namespace and name.
-var streamGroupLabels = []string{"namespace", "name"}
+var streamGroupLabels = []string{labelNamespace, labelName}
 
 var (
 	streamConsumersReaped = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -129,8 +129,7 @@ func (r *ValkeyStreamGroupReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	sg.Status.ObservedGeneration = sg.Generation
 	if !equality.Semantic.DeepEqual(orig.Status, sg.Status) {
 		if perr := r.Status().Patch(ctx, sg, client.MergeFrom(orig)); perr != nil {
-			logger.Error(perr, "failed to update ValkeyStreamGroup status")
-			return ctrl.Result{}, errors.Join(err, perr)
+			return ctrl.Result{}, errors.Join(err, fmt.Errorf("updating the status: %w", perr))
 		}
 	}
 	if err != nil {
@@ -286,7 +285,7 @@ func (r *ValkeyStreamGroupReconciler) reap(ctx context.Context, sg *hyperv1.Valk
 		return true, err
 	}
 	if kept != "" {
-		logger.Info("not deleting stale consumer", "consumer", c.name, "reason", kept)
+		logger.V(1).Info("not deleting stale consumer", "consumer", c.name, "reason", kept)
 		return true, nil
 	}
 	now := metav1.Now()

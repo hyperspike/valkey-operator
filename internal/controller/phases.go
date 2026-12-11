@@ -129,7 +129,7 @@ func waitServing(ctx context.Context, reason string, err error) (ctrl.Result, er
 	if !errors.Is(err, errClusterNotReady) {
 		return ctrl.Result{}, err
 	}
-	log.FromContext(ctx).Info("waiting, requeueing", "for", reason, "reason", err.Error())
+	log.FromContext(ctx).V(1).Info("waiting, requeueing", "for", reason, "reason", err.Error())
 	markProgressing(ctx, reason, err.Error())
 	return requeueFor(err), errHalt
 }
@@ -140,7 +140,7 @@ func (r *ValkeyReconciler) waitUnready(ctx context.Context, valkey *hyperv1.Valk
 	if !errors.Is(err, errClusterNotReady) {
 		return ctrl.Result{}, err
 	}
-	log.FromContext(ctx).Info("cluster not ready, requeueing", "reason", err.Error())
+	log.FromContext(ctx).V(1).Info("cluster not ready, requeueing", "reason", err.Error())
 	// A cluster that isn't ready is when status.nodes is most useful, so it
 	// is refreshed here as well as on the healthy path, but throttled: this
 	// path requeues every 5s and the probe dials every pod.

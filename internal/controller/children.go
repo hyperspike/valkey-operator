@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -57,7 +58,7 @@ func (r *ValkeyReconciler) applyChild(ctx context.Context, valkey *hyperv1.Valke
 		if err != nil {
 			return op, err
 		}
-		log.FromContext(ctx).Info("applied", "kind", gvk.Kind, "name", obj.GetName(), "result", op)
+		log.FromContext(ctx).Info("applied", "kind", gvk.Kind, "object", klog.KObj(obj), "result", op)
 		if op == controllerutil.OperationResultCreated {
 			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
 				fmt.Sprintf("%s %s/%s is created", gvk.Kind, obj.GetNamespace(), obj.GetName()))

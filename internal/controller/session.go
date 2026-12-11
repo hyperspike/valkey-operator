@@ -174,7 +174,7 @@ func (r *ValkeyReconciler) observeAfresh(ctx context.Context, valkey *hyperv1.Va
 	}
 	for _, n := range snap.Nodes {
 		if !n.Connected {
-			log.FromContext(ctx).Info("node does not answer", "node", n.Name, "error", n.Err.Error())
+			log.FromContext(ctx).V(1).Info("node does not answer", "node", n.Name, "error", n.Err.Error())
 		}
 	}
 	if component == resources.Valkey {

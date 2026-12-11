@@ -20,12 +20,15 @@ import (
 // slot migration, hibernation) stays where it is and resumes from there.
 const PausedAnnotation = "hyperspike.io/paused"
 
+// annotationTrue turns an annotation that is a switch on.
+const annotationTrue = "true"
+
 // ConditionPaused is True while the Valkey is paused. It is absent otherwise.
 const ConditionPaused = "Paused"
 
 // paused reports whether the Valkey is annotated to be left alone.
 func paused(valkey *hyperv1.Valkey) bool {
-	return valkey.Annotations[PausedAnnotation] == "true"
+	return valkey.Annotations[PausedAnnotation] == annotationTrue
 }
 
 // reconcilePause reports whether the Valkey is paused, and keeps the Paused

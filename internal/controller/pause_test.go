@@ -34,7 +34,10 @@ func TestPause(t *testing.T) {
 	r.Recorder = recorder
 	writes := 0
 	r.Client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
-		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error { writes++; return nil },
+		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+			writes++
+			return nil
+		},
 		Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
 			writes++
 			return nil
