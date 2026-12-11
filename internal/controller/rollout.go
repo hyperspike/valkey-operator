@@ -3,13 +3,13 @@ package controller
 import (
 	"context"
 	"fmt"
-	"slices"
 	"sync"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -32,42 +32,33 @@ import (
 // A standalone server on a volume is left to the StatefulSet: it has no
 // replica to wait for or hand over to.
 
-// nonTemplateReasons are StatefulSet update reasons that do not change the
-// pod template and so start no rollout.
-var nonTemplateReasons = map[string]bool{
-	"replicas":           true,
-	"pvcRetentionPolicy": true,
-}
-
-// templateChanged reports whether any of the update reasons changes the pod
-// template.
-func templateChanged(reasons []string) bool {
-	return slices.ContainsFunc(reasons, func(r string) bool { return !nonTemplateReasons[r] })
-}
-
 // gatedRollout reports whether the operator paces template rollouts itself:
 // for every cluster, and for a standalone server whose data is on an emptyDir.
 func gatedRollout(valkey *hyperv1.Valkey) bool {
 	return !valkey.Spec.Standalone || valkey.Spec.EmptyDir != nil
 }
 
-// holdRollout prepares the update strategy of the desired StatefulSet. For a
-// gated rollout it keeps the live partition and, when the pod template
-// changes, raises it to the current pod count so no pod is replaced until
-// advanceRollout steps it down.
-func holdRollout(valkey *hyperv1.Valkey, existing, desired *appsv1.StatefulSet, reasons []string) {
-	if !gatedRollout(valkey) {
-		return
-	}
-	desired.Spec.UpdateStrategy = *existing.Spec.UpdateStrategy.DeepCopy()
-	if !templateChanged(reasons) {
-		return
-	}
+// liveStrategy is the update strategy to apply while the pod template stays
+// the same: for a gated rollout the live one, with the partition a rollout in
+// progress has reached. It is always spelled out: a partition left behind by
+// setPartition would otherwise outlive the gate.
+func liveStrategy(valkey *hyperv1.Valkey, existing *appsv1.StatefulSet) appsv1.StatefulSetUpdateStrategy {
 	partition := int32(0)
-	if existing.Spec.Replicas != nil {
-		partition = *existing.Spec.Replicas
+	if ru := existing.Spec.UpdateStrategy.RollingUpdate; gatedRollout(valkey) && ru != nil && ru.Partition != nil {
+		partition = *ru.Partition
 	}
-	desired.Spec.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{
+	return partitioned(partition)
+}
+
+// holdAll is the update strategy to apply with a new pod template: it raises
+// the partition to the current pod count, so no pod is replaced until
+// advanceRollout steps it down.
+func holdAll(existing *appsv1.StatefulSet) appsv1.StatefulSetUpdateStrategy {
+	return partitioned(ptr.Deref(existing.Spec.Replicas, 0))
+}
+
+func partitioned(partition int32) appsv1.StatefulSetUpdateStrategy {
+	return appsv1.StatefulSetUpdateStrategy{
 		Type:          appsv1.RollingUpdateStatefulSetStrategyType,
 		RollingUpdate: &appsv1.RollingUpdateStatefulSetStrategy{Partition: &partition},
 	}

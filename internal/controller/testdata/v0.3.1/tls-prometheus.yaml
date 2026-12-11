@@ -1,0 +1,288 @@
+apiVersion: hyperspike.io/v1
+kind: Valkey
+metadata:
+  annotations:
+    note: x
+  labels:
+    team: a
+  name: up-tls-prometheus
+  namespace: default
+spec:
+  exporterImage: sidecar:test
+  image: valkey:test
+  nodes: 3
+  prometheus: true
+  tls: true
+status:
+  ready: false
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: up-tls-prometheus
+    app.kubernetes.io/name: valkey
+    team: a
+  name: up-tls-prometheus
+  namespace: default
+spec:
+  podManagementPolicy: Parallel
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: valkey
+      app.kubernetes.io/instance: up-tls-prometheus
+      app.kubernetes.io/name: valkey
+  serviceName: up-tls-prometheus-headless
+  template:
+    metadata:
+      annotations:
+        note: x
+      labels:
+        app.kubernetes.io/component: valkey
+        app.kubernetes.io/instance: up-tls-prometheus
+        app.kubernetes.io/name: valkey
+        team: a
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - podAffinityTerm:
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/component: valkey
+                  app.kubernetes.io/instance: up-tls-prometheus
+                  app.kubernetes.io/name: valkey
+              topologyKey: kubernetes.io/hostname
+            weight: 1
+      automountServiceAccountToken: false
+      containers:
+      - command:
+        - valkey-server
+        - /valkey/etc/valkey.conf
+        - --requirepass
+        - $(VALKEY_PASSWORD)
+        - --primaryauth
+        - $(VALKEY_PASSWORD)
+        - --cluster-announce-hostname
+        - $(POD_NAME).up-tls-prometheus-headless.default.svc.cluster.local
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              apiVersion: v1
+              fieldPath: metadata.name
+        - name: VALKEY_NODES
+          value: up-tls-prometheus-0.up-tls-prometheus-headless up-tls-prometheus-1.up-tls-prometheus-headless
+            up-tls-prometheus-2.up-tls-prometheus-headless
+        - name: VALKEY_CLUSTER_PREFERRED_ENDPOINT_TYPE
+          value: hostname
+        - name: VALKEY_AOF_ENABLED
+          value: "yes"
+        - name: VALKEY_TLS_ENABLED
+          value: "yes"
+        - name: VALKEY_PORT_NUMBER
+          value: "6379"
+        - name: VALKEY_PRESTOP_FAILOVER_WAIT
+          value: "30"
+        - name: VALKEY_TLS_AUTH_CLIENTS
+          value: "no"
+        - name: VALKEY_TLS_PORT_NUMBER
+          value: "6379"
+        - name: VALKEY_TLS_CERT_FILE
+          value: /etc/valkey/certs/tls.crt
+        - name: VALKEY_TLS_KEY_FILE
+          value: /etc/valkey/certs/tls.key
+        - name: VALKEY_TLS_CA_FILE
+          value: /etc/valkey/certs/ca.crt
+        - name: REDISCLI_AUTH
+          valueFrom:
+            secretKeyRef:
+              key: password
+              name: up-tls-prometheus
+        - name: VALKEY_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              key: password
+              name: up-tls-prometheus
+        image: valkey:test
+        imagePullPolicy: IfNotPresent
+        lifecycle:
+          preStop:
+            exec:
+              command:
+              - sh
+              - -c
+              - /scripts/prestop.sh
+        livenessProbe:
+          exec:
+            command:
+            - sh
+            - -c
+            - /scripts/ping_liveness_local.sh 5
+          failureThreshold: 5
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 6
+        name: valkey
+        ports:
+        - containerPort: 6379
+          name: tcp-valkey
+        - containerPort: 16379
+          name: tcp-valkey-bus
+        readinessProbe:
+          exec:
+            command:
+            - sh
+            - -c
+            - /scripts/ping_readiness_local.sh 1
+          failureThreshold: 5
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: 150m
+            ephemeral-storage: 2Gi
+            memory: 192Mi
+          requests:
+            cpu: 100m
+            ephemeral-storage: 50Mi
+            memory: 128Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          privileged: false
+          readOnlyRootFilesystem: true
+          runAsGroup: 1001
+          runAsNonRoot: true
+          runAsUser: 1001
+          seLinuxOptions: {}
+          seccompProfile:
+            type: RuntimeDefault
+        volumeMounts:
+        - mountPath: /scripts
+          name: scripts
+        - mountPath: /data
+          name: valkey-data
+        - mountPath: /valkey/etc
+          name: empty-dir
+          subPath: app-conf-dir
+        - mountPath: /valkey/etc/valkey.conf
+          name: valkey-conf
+          subPath: valkey.conf
+        - mountPath: /valkey/tmp
+          name: empty-dir
+          subPath: app-tmp-dir
+        - mountPath: /var/logs/valkey
+          name: empty-dir
+          subPath: app-logs-dir
+        - mountPath: /tmp
+          name: empty-dir
+          subPath: tmp-dir
+        - mountPath: /etc/valkey/certs
+          name: valkey-tls
+      - command:
+        - /sidecar
+        - daemon
+        env:
+        - name: VALKEY_ADDR
+          value: valkey://127.0.0.1:6379
+        - name: VALKEY_EXPORTER_WEB_LISTEN_ADDRESS
+          value: :9121
+        - name: VALKY_ALIAS
+          value: up-tls-prometheus
+        - name: BITNAMI_DEBUG
+          value: "false"
+        - name: VALKEY_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              key: password
+              name: up-tls-prometheus
+        - name: REDIS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              key: password
+              name: up-tls-prometheus
+        - name: REDIS_ADDR
+          value: rediss://localhost:6379
+        - name: REDIS_EXPORTER_SKIP_TLS_VERIFICATION
+          value: "true"
+        - name: REDIS_EXPORTER_TLS_CA_FILE
+          value: /etc/valkey/certs/ca.crt
+        image: sidecar:test
+        imagePullPolicy: IfNotPresent
+        name: metrics
+        ports:
+        - containerPort: 9121
+          name: valkey-metrics
+        resources:
+          limits:
+            cpu: 100m
+            ephemeral-storage: 2Gi
+            memory: 128Mi
+          requests:
+            cpu: 50m
+            ephemeral-storage: 50Mi
+            memory: 64Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          privileged: false
+          readOnlyRootFilesystem: true
+          runAsGroup: 1001
+          runAsNonRoot: true
+          runAsUser: 1001
+          seLinuxOptions: {}
+          seccompProfile:
+            type: RuntimeDefault
+        volumeMounts:
+        - mountPath: /etc/valkey/certs
+          name: valkey-tls
+      enableServiceLinks: false
+      securityContext:
+        fsGroup: 1001
+        fsGroupChangePolicy: Always
+        runAsGroup: 1001
+        runAsUser: 1001
+      serviceAccountName: up-tls-prometheus
+      terminationGracePeriodSeconds: 60
+      volumes:
+      - configMap:
+          defaultMode: 493
+          name: up-tls-prometheus
+        name: scripts
+      - configMap:
+          name: up-tls-prometheus
+        name: valkey-conf
+      - emptyDir: {}
+        name: empty-dir
+      - name: valkey-tls
+        secret:
+          secretName: up-tls-prometheus-tls
+  updateStrategy: {}
+  volumeClaimTemplates:
+  - metadata:
+      labels:
+        app.kubernetes.io/component: valkey
+        app.kubernetes.io/instance: up-tls-prometheus
+        app.kubernetes.io/name: valkey
+        team: a
+      name: valkey-data
+    spec:
+      accessModes:
+      - ReadWriteOnce
+      resources:
+        requests:
+          storage: 8Gi
+    status: {}
+status:
+  availableReplicas: 0
+  replicas: 0

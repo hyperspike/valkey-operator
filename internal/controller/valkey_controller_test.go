@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -384,7 +385,10 @@ var _ = Describe("Valkey Controller", func() {
 			edit(valkey, func(s *hyperspikeiov1.ValkeySpec) { s.Affinity = &corev1.Affinity{} })
 			sts = upsert(r, valkey)
 			Expect(sts.Generation).To(BeNumerically(">", generation))
-			Expect(sts.Spec.Template.Spec.Affinity.PodAntiAffinity).To(BeNil(), "affinity replaces the default")
+			Expect(ptr.Deref(sts.Spec.Template.Spec.Affinity, corev1.Affinity{}).PodAntiAffinity).
+				To(BeNil(), "affinity replaces the default")
+			generation = sts.Generation
+			Expect(upsert(r, valkey).Generation).To(Equal(generation), "an empty affinity is not rewritten")
 		})
 
 		It("sets and updates the PVC retention policy", func() {

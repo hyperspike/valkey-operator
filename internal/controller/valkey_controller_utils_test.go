@@ -31,27 +31,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
-func TestSchedulingChanged(t *testing.T) {
-	base := corev1.PodSpec{}
-	for _, tc := range []struct {
-		name    string
-		desired corev1.PodSpec
-		want    bool
-	}{
-		{"unchanged", corev1.PodSpec{}, false},
-		{"empty node selector", corev1.PodSpec{NodeSelector: map[string]string{}}, false},
-		{"node selector", corev1.PodSpec{NodeSelector: map[string]string{"pool": "db"}}, true},
-		{"tolerations", corev1.PodSpec{Tolerations: []corev1.Toleration{{Key: "db", Operator: corev1.TolerationOpExists}}}, true},
-		{"topology spread", corev1.PodSpec{TopologySpreadConstraints: []corev1.TopologySpreadConstraint{{MaxSkew: 1}}}, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := schedulingChanged(&base, &tc.desired); got != tc.want {
-				t.Fatalf("schedulingChanged = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
 func TestHostZonesCaches(t *testing.T) {
 	s := runtime.NewScheme()
 	if err := corev1.AddToScheme(s); err != nil {

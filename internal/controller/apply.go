@@ -32,7 +32,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
-// fieldManager names the operator in the managedFields of what it applies.
+// fieldManager names the operator in the managedFields of everything it
+// writes (see SetupWithManager).
 const fieldManager = "valkey-operator"
 
 // legacyFieldManagers are the field managers operators before server-side
@@ -72,17 +73,10 @@ func (r *ValkeyReconciler) applyOwned(ctx context.Context, obj client.Object) (c
 			return none, err
 		}
 	}
-	content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+	u, err := r.applyConfiguration(obj)
 	if err != nil {
 		return none, err
 	}
-	u := &unstructured.Unstructured{Object: content}
-	// The status is not the operator's to apply, and the zero timestamps
-	// the typed struct carries are not fields it sets.
-	unstructured.RemoveNestedField(u.Object, "status")
-	unstructured.RemoveNestedField(u.Object, "metadata", "creationTimestamp")
-	unstructured.RemoveNestedField(u.Object, "spec", "template", "metadata", "creationTimestamp")
-	u.SetGroupVersionKind(gvk)
 	if err := r.Apply(ctx, client.ApplyConfigurationFromUnstructured(u),
 		client.FieldOwner(fieldManager), client.ForceOwnership); err != nil {
 		return none, fmt.Errorf("applying %s %s: %w", gvk.Kind, client.ObjectKeyFromObject(obj), err)
@@ -91,6 +85,27 @@ func (r *ValkeyReconciler) applyOwned(ctx context.Context, obj client.Object) (c
 		op = none
 	}
 	return op, nil
+}
+
+// applyConfiguration returns obj as the fields to apply: those the operator
+// sets.
+func (r *ValkeyReconciler) applyConfiguration(obj client.Object) (*unstructured.Unstructured, error) {
+	gvk, err := apiutil.GVKForObject(obj, r.Scheme)
+	if err != nil {
+		return nil, err
+	}
+	content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+	if err != nil {
+		return nil, err
+	}
+	u := &unstructured.Unstructured{Object: content}
+	// The status is not the operator's to apply, and the zero timestamps
+	// the typed struct carries are not fields it sets.
+	unstructured.RemoveNestedField(u.Object, "status")
+	unstructured.RemoveNestedField(u.Object, "metadata", "creationTimestamp")
+	unstructured.RemoveNestedField(u.Object, "spec", "template", "metadata", "creationTimestamp")
+	u.SetGroupVersionKind(gvk)
+	return u, nil
 }
 
 // adoptLegacyFields hands the fields an operator before server-side apply
@@ -108,7 +123,7 @@ func (r *ValkeyReconciler) applyOwned(ctx context.Context, obj client.Object) (c
 // it back; it is never removed again.
 func (r *ValkeyReconciler) adoptLegacyFields(ctx context.Context, obj *metav1.PartialObjectMetadata) error {
 	for _, f := range obj.GetManagedFields() {
-		if f.Manager == fieldManager {
+		if f.Manager == fieldManager && f.Operation == metav1.ManagedFieldsOperationApply {
 			return nil
 		}
 	}

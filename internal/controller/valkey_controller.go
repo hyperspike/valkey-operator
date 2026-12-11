@@ -26,7 +26,6 @@ import (
 	"io"
 	"math/big"
 	"net"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,7 +35,6 @@ import (
 
 	certv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	cmetav1 "github.com/cert-manager/cert-manager/pkg/apis/meta/v1"
-	"github.com/google/go-cmp/cmp"
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	valkeyClient "github.com/valkey-io/valkey-go"
 	appsv1 "k8s.io/api/apps/v1"
@@ -44,10 +42,6 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	storagev1 "k8s.io/api/storage/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -58,7 +52,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -762,381 +755,6 @@ func (r *ValkeyReconciler) getServicePassword(ctx context.Context, valkey *hyper
 	return string(secret.Data[resources.PasswordSecretKey(valkey)]), nil
 }
 
-// preserveNodesEnv copies VALKEY_NODES from existing into desired when both
-// describe a multi-node cluster.
-func preserveNodesEnv(existing, desired []corev1.EnvVar) {
-	count := func(env []corev1.EnvVar) (int, int) {
-		for i, e := range env {
-			if e.Name == "VALKEY_NODES" {
-				return i, len(strings.Fields(e.Value))
-			}
-		}
-		return -1, 0
-	}
-	ei, en := count(existing)
-	di, dn := count(desired)
-	if ei >= 0 && di >= 0 && en > 1 && dn > 1 {
-		desired[di].Value = existing[ei].Value
-	}
-}
-
-func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv1.Valkey) error {
-	return r.reconcileStatefulSet(ctx, valkey, false)
-}
-
-// reconcileStatefulSet creates or updates the StatefulSet. With holdReplicas,
-// every change except a shrink of the replica count is applied: used while the
-// slots of the pods to be removed have not been drained yet.
-func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyperv1.Valkey, holdReplicas bool) error { // nolint:gocyclo
-	logger := log.FromContext(ctx)
-
-	logger.Info("upserting statefulset")
-	global, err := r.loadGlobal(ctx, valkey)
-	if err != nil {
-		return err
-	}
-	opts := resources.StatefulSetOptions{Config: r.GlobalConfig, Global: global.view(valkey)}
-	if !valkey.Spec.AnonymousAuth {
-		st, err := r.readAuthConf(ctx, valkey)
-		if err != nil {
-			return err
-		}
-		opts.PasswordRevision = st.revision
-	}
-	sts := resources.StatefulSet(valkey, opts)
-	if err := controllerutil.SetControllerReference(valkey, sts, r.Scheme); err != nil {
-		return err
-	}
-
-	existingSts := &appsv1.StatefulSet{}
-	err = r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: valkey.Name}, existingSts)
-	if err != nil && apierrors.IsNotFound(err) {
-		sessionFrom(ctx).changed()
-		if err := r.Create(ctx, sts); err != nil {
-			logger.Error(err, "failed to update statefulset")
-			return err
-		}
-		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
-			fmt.Sprintf("StatefulSet %s/%s is created", valkey.Namespace, valkey.Name))
-		return nil
-	} else if err != nil {
-		logger.Error(err, "failed fetching statefulset")
-		return err
-	}
-
-	// VALKEY_NODES only tells the probes whether this is a single node. Keep
-	// the existing value while the cluster stays multi-node: rewriting it on
-	// every scale changed the pod template and restarted every pod.
-	preserveNodesEnv(existingSts.Spec.Template.Spec.Containers[0].Env, sts.Spec.Template.Spec.Containers[0].Env)
-
-	// The selector and volume claim templates are immutable. Older operator
-	// versions put the CR's labels in both, so carry over whatever the live
-	// object has and keep the pod template matching its selector; otherwise a
-	// label change on the CR made every StatefulSet update invalid.
-	sts.Spec.Selector = existingSts.Spec.Selector
-	sts.Spec.VolumeClaimTemplates = existingSts.Spec.VolumeClaimTemplates
-	if existingSts.Spec.Selector != nil {
-		sts.Spec.Template.Labels = resources.MergeLabels(sts.Spec.Template.Labels, existingSts.Spec.Selector.MatchLabels)
-	}
-
-	// A live template from an operator before auth.conf is compared
-	// against the desired one in that older form (see legacyAuthTemplate).
-	want := &sts.Spec.Template
-	if usesAuthConf(want) && !usesAuthConf(&existingSts.Spec.Template) {
-		want = legacyAuthTemplate(valkey, want)
-	}
-	updateReasons := make([]string, 0)
-	if !cmp.Equal(existingSts.Spec.Template.Spec.Containers[0].Env, want.Spec.Containers[0].Env) {
-		updateReasons = append(updateReasons, "env")
-	}
-	if !slices.Equal(existingSts.Spec.Template.Spec.Containers[0].Command, want.Spec.Containers[0].Command) {
-		updateReasons = append(updateReasons, "command")
-	}
-	if !equality.Semantic.DeepEqual(existingSts.Spec.Template.Spec.Containers[0].Resources, sts.Spec.Template.Spec.Containers[0].Resources) {
-		updateReasons = append(updateReasons, "resources")
-	}
-	if !equality.Semantic.DeepEqual(existingSts.Spec.Template.Spec.ImagePullSecrets, sts.Spec.Template.Spec.ImagePullSecrets) {
-		updateReasons = append(updateReasons, "imagePullSecrets")
-	}
-	if schedulingChanged(&existingSts.Spec.Template.Spec, &sts.Spec.Template.Spec) {
-		updateReasons = append(updateReasons, "scheduling")
-	}
-	if !equality.Semantic.DeepEqual(existingSts.Spec.Template.Spec.Containers[0].Lifecycle, sts.Spec.Template.Spec.Containers[0].Lifecycle) {
-		updateReasons = append(updateReasons, "lifecycle")
-	}
-	if !equality.Semantic.DeepEqual(existingSts.Spec.Template.Spec.TerminationGracePeriodSeconds, sts.Spec.Template.Spec.TerminationGracePeriodSeconds) {
-		updateReasons = append(updateReasons, "terminationGracePeriod")
-	}
-	if existingSts.Spec.Template.Annotations[resources.UserConfigHashAnnotation] != sts.Spec.Template.Annotations[resources.UserConfigHashAnnotation] {
-		updateReasons = append(updateReasons, "config")
-	}
-	if existingSts.Spec.Template.Annotations[resources.PasswordRevisionAnnotation] != sts.Spec.Template.Annotations[resources.PasswordRevisionAnnotation] {
-		updateReasons = append(updateReasons, "password")
-	}
-
-	desiredReplicas := resources.PodCount(valkey)
-	switch {
-	case holdReplicas && *existingSts.Spec.Replicas > desiredReplicas:
-		// Keep the pods until their slots have moved; apply everything else.
-		held := *existingSts.Spec.Replicas
-		sts.Spec.Replicas = &held
-	case *existingSts.Spec.Replicas != desiredReplicas:
-		sts.Spec.Replicas = &desiredReplicas
-		updateReasons = append(updateReasons, "replicas")
-	}
-	// sts already carries the exporter when it is wanted (it was added
-	// above); note when it is added, removed or changed.
-	if reason := exporterChange(existingSts.Spec.Template.Spec.Containers, want.Spec.Containers); reason != "" {
-		updateReasons = append(updateReasons, reason)
-	}
-	if !equality.Semantic.DeepEqual(dataEmptyDir(existingSts), dataEmptyDir(sts)) {
-		updateReasons = append(updateReasons, "emptyDir")
-	}
-	desiredPolicy := resources.NormalizeRetentionPolicy(sts.Spec.PersistentVolumeClaimRetentionPolicy)
-	policyDiffers := !equality.Semantic.DeepEqual(
-		resources.NormalizeRetentionPolicy(existingSts.Spec.PersistentVolumeClaimRetentionPolicy), desiredPolicy)
-	// A server that drops the field (StatefulSetAutoDeletePVC off) stores
-	// Retain whatever is sent; once that is recorded for this generation,
-	// don't update the StatefulSet again for it on every reconcile.
-	if policyDiffers && !retentionPolicyDropped(valkey) {
-		updateReasons = append(updateReasons, "pvcRetentionPolicy")
-	}
-	if !policyDiffers {
-		r.setRetentionPolicyCondition(valkey, true)
-	}
-	if existingSts.Spec.Template.Spec.Containers[0].Image != sts.Spec.Template.Spec.Containers[0].Image {
-		updateReasons = append(updateReasons, "image")
-	}
-	if err := r.checkStorageSpec(ctx, valkey, existingSts); err != nil {
-		return err
-	}
-	if !templateChanged(updateReasons) {
-		// Nothing the operator compares in the pod template changed, so
-		// send the live one back. Otherwise a replica or retention policy
-		// update also carried any difference the comparisons above don't
-		// look at (an operator upgrade's, say) into the pods, all at once:
-		// holdRollout only paces template changes it is told about.
-		sts.Spec.Template = *existingSts.Spec.Template.DeepCopy()
-	}
-	holdRollout(valkey, existingSts, sts, updateReasons)
-	if len(updateReasons) > 0 {
-		sessionFrom(ctx).changed()
-		if err := r.Update(ctx, sts); err != nil {
-			logger.Error(err, "failed to update statefulset")
-			return err
-		}
-		// Update fills sts with what the server stored.
-		if policyDiffers {
-			stored := resources.NormalizeRetentionPolicy(sts.Spec.PersistentVolumeClaimRetentionPolicy)
-			r.setRetentionPolicyCondition(valkey, equality.Semantic.DeepEqual(stored, desiredPolicy))
-		}
-		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Update", "%s",
-			fmt.Sprintf("StatefulSet %s/%s is updated (%s)",
-				valkey.Namespace, valkey.Name,
-				strings.Join(updateReasons, ", "),
-			),
-		)
-
-	}
-
-	return nil
-}
-
-// schedulingChanged reports whether the affinity, topology spread
-// constraints, node selector or tolerations differ. Nil and empty compare
-// equal, so a StatefulSet written before these fields existed matches the
-// defaults and doesn't roll.
-func schedulingChanged(existing, desired *corev1.PodSpec) bool {
-	return !equality.Semantic.DeepEqual(existing.Affinity, desired.Affinity) ||
-		!equality.Semantic.DeepEqual(existing.TopologySpreadConstraints, desired.TopologySpreadConstraints) ||
-		!equality.Semantic.DeepEqual(existing.NodeSelector, desired.NodeSelector) ||
-		!equality.Semantic.DeepEqual(existing.Tolerations, desired.Tolerations)
-}
-
-// checkStorageSpec compares the storage the spec asks for with the
-// StatefulSet's (immutable) volume claim templates. VolumeClaimTemplates
-// yields exactly one claim template (a default one when spec.storage is
-// unset) or, with emptyDir, none; compare against that rather than
-// spec.storage.
-func (r *ValkeyReconciler) checkStorageSpec(ctx context.Context, valkey *hyperv1.Valkey, existingSts *appsv1.StatefulSet) error {
-	logger := log.FromContext(ctx)
-	if want := len(resources.VolumeClaimTemplates(valkey)); len(existingSts.Spec.VolumeClaimTemplates) != want {
-		err := fmt.Errorf("statefulset has %d volume claim templates, expected %d; volume claim templates cannot be updated in a statefulset",
-			len(existingSts.Spec.VolumeClaimTemplates), want)
-		logger.Error(err, "unable to update storage in statefulset")
-		return err
-	}
-	if valkey.Spec.EmptyDir != nil {
-		// No claim template to compare; a sizeLimit or medium change is
-		// rolled out with the pod template.
-		return nil
-	}
-	defaultStorageClass, err := r.defaultStorageClass(ctx)
-	if err != nil {
-		// Without the default class a claim template that leaves it unset
-		// can't be compared reliably; skip the check rather than report a
-		// mismatch that isn't there.
-		logger.Error(err, "failed to look up the default storage class; skipping the storage spec check")
-		return nil
-	}
-	currentPVCSpec := existingSts.Spec.VolumeClaimTemplates[0].Spec
-	definedPVCSpec := resources.DataClaim(valkey).Spec
-	if definedPVCSpec.VolumeMode == nil {
-		// The default is Filesystem
-		fs := corev1.PersistentVolumeFilesystem
-		definedPVCSpec.VolumeMode = &fs
-	}
-	if definedPVCSpec.StorageClassName == nil {
-		definedPVCSpec.StorageClassName = &defaultStorageClass
-	}
-	if currentPVCSpec.StorageClassName == nil {
-		currentPVCSpec.StorageClassName = &defaultStorageClass
-	}
-	// Volume claim templates are immutable. On a mismatch keep the existing
-	// ones (copied onto the desired StatefulSet) and carry on, so the rest of
-	// the spec and cluster initialization still go through; report the
-	// difference in a status condition instead of failing the reconcile.
-	r.setStorageCondition(ctx, valkey, currentPVCSpec, definedPVCSpec)
-	return nil
-}
-
-// dataEmptyDir returns the data volume's emptyDir source, or nil when the
-// data volume is a claim.
-func dataEmptyDir(sts *appsv1.StatefulSet) *corev1.EmptyDirVolumeSource {
-	for _, v := range sts.Spec.Template.Spec.Volumes {
-		if v.Name == resources.DataVolumeName {
-			return v.EmptyDir
-		}
-	}
-	return nil
-}
-
-// exporterChange names what differs between the existing and desired
-// metrics containers, or returns "" when nothing does.
-func exporterChange(existing, desired []corev1.Container) string {
-	find := func(cs []corev1.Container) *corev1.Container {
-		for i := range cs {
-			if cs[i].Name == resources.Metrics {
-				return &cs[i]
-			}
-		}
-		return nil
-	}
-	have, want := find(existing), find(desired)
-	switch {
-	case have == nil && want == nil:
-		return ""
-	case have == nil:
-		return "exporter added"
-	case want == nil:
-		return "exporter removed"
-	case have.Image != want.Image:
-		return "exporter image"
-	case !equality.Semantic.DeepEqual(have.Resources, want.Resources):
-		return "exporter resources"
-	case !equality.Semantic.DeepEqual(have.Env, want.Env):
-		return "exporter env"
-	case !equality.Semantic.DeepEqual(have.Command, want.Command):
-		return "exporter command"
-	case !equality.Semantic.DeepEqual(have.VolumeMounts, want.VolumeMounts):
-		return "exporter volumeMounts"
-	case !equality.Semantic.DeepEqual(have.SecurityContext, want.SecurityContext):
-		return "exporter securityContext"
-	}
-	return ""
-}
-
-// defaultStorageClass returns the default storage class for the cluster, or
-// "" when there is none.
-func (r *ValkeyReconciler) defaultStorageClass(ctx context.Context) (string, error) {
-	storageClassList := &storagev1.StorageClassList{}
-	if err := r.List(ctx, storageClassList); err != nil {
-		return "", fmt.Errorf("listing storage classes: %w", err)
-	}
-	for _, sc := range storageClassList.Items {
-		if sc.Annotations["storageclass.kubernetes.io/is-default-class"] == "true" {
-			return sc.Name, nil
-		}
-	}
-	return "", nil
-}
-
-// ConditionPVCRetentionPolicyApplied reports whether the StatefulSet stores
-// spec.persistentVolumeClaimRetentionPolicy. It is False when the API server
-// drops the field (the StatefulSetAutoDeletePVC feature gate is off).
-const ConditionPVCRetentionPolicyApplied = "PVCRetentionPolicyApplied"
-
-// retentionPolicyDropped reports whether the server was seen dropping the
-// retention policy for the current generation of the spec.
-func retentionPolicyDropped(valkey *hyperv1.Valkey) bool {
-	c := meta.FindStatusCondition(valkey.Status.Conditions, ConditionPVCRetentionPolicyApplied)
-	return c != nil && c.Status == metav1.ConditionFalse && c.ObservedGeneration == valkey.Generation
-}
-
-// setRetentionPolicyCondition records whether the retention policy took
-// effect. A True condition is only written to clear an earlier False one, so
-// Valkeys that never hit the problem don't gain a condition.
-func (r *ValkeyReconciler) setRetentionPolicyCondition(valkey *hyperv1.Valkey, applied bool) {
-	existing := meta.FindStatusCondition(valkey.Status.Conditions, ConditionPVCRetentionPolicyApplied)
-	if applied && existing == nil {
-		return
-	}
-	cond := metav1.Condition{
-		Type:               ConditionPVCRetentionPolicyApplied,
-		Status:             metav1.ConditionTrue,
-		Reason:             "Applied",
-		Message:            "the StatefulSet stores spec.persistentVolumeClaimRetentionPolicy",
-		ObservedGeneration: valkey.Generation,
-	}
-	if !applied {
-		cond.Status = metav1.ConditionFalse
-		cond.Reason = "NotSupported"
-		cond.Message = "the API server dropped the StatefulSet's persistentVolumeClaimRetentionPolicy " +
-			"(is the StatefulSetAutoDeletePVC feature gate off?); volume claims are retained"
-	}
-	if !meta.SetStatusCondition(&valkey.Status.Conditions, cond) {
-		return
-	}
-	if !applied {
-		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "PVCRetentionPolicyIgnored", "Reconcile", "%s", cond.Message)
-	}
-}
-
-// ConditionStorageSynced reports whether spec.storage matches the
-// StatefulSet's volume claim template.
-const ConditionStorageSynced = "StorageSynced"
-
-// setStorageCondition records whether spec.storage matches the StatefulSet's
-// (immutable) volume claim template. The event and log line are emitted only
-// when the condition changes, not on every reconcile.
-func (r *ValkeyReconciler) setStorageCondition(ctx context.Context, valkey *hyperv1.Valkey, current, defined corev1.PersistentVolumeClaimSpec) {
-	logger := log.FromContext(ctx)
-
-	cond := metav1.Condition{
-		Type:               ConditionStorageSynced,
-		Status:             metav1.ConditionTrue,
-		Reason:             "Matches",
-		Message:            "spec.storage matches the StatefulSet's volume claim template",
-		ObservedGeneration: valkey.Generation,
-	}
-	inSync := cmp.Equal(current, defined)
-	if !inSync {
-		cond.Status = metav1.ConditionFalse
-		cond.Reason = "VolumeClaimTemplateImmutable"
-		cond.Message = "spec.storage differs from the StatefulSet's volume claim template, which cannot be changed; the existing storage is kept"
-	}
-	if !meta.SetStatusCondition(&valkey.Status.Conditions, cond) {
-		return
-	}
-	if !inSync {
-		logger.Info("storage spec differs from the statefulset's volume claim template, which cannot be changed; keeping the existing storage",
-			"diff", cmp.Diff(current, defined))
-		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "StorageSpecChanged", "Reconcile", "%s",
-			fmt.Sprintf("spec.storage differs from StatefulSet %s/%s; volume claim templates are immutable, so the existing storage is kept (see operator logs for the diff)",
-				valkey.Namespace, valkey.Name))
-	}
-}
-
 // UncachedObjects are the types the manager's client reads straight from the
 // API server. A cached read would start a cluster-wide informer for each type
 // on first use, and while that informer can't sync (missing list/watch RBAC,
@@ -1198,6 +816,9 @@ func CacheByObject() map[client.Object]cache.ByObject {
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *ValkeyReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	// Create, Update and Patch name the same field manager as Apply does,
+	// instead of the binary's name.
+	r.Client = client.WithFieldOwner(r.Client, fieldManager)
 	// Only spec (generation), label and annotation changes of the Valkey
 	// itself trigger a reconcile. Its status, which the reconcile writes,
 	// does not: reacting to that would reconcile again after every write.
