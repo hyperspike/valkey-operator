@@ -118,6 +118,16 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 		return now, "", nil
 	}
 
+	if down, err := r.allPodsStuck(ctx, valkey); err != nil {
+		return nil, "", err
+	} else if down {
+		// Waiting until it is healthy would be for good, as the new template
+		// may be what it needs (see repairRollout). No server is replaced, so
+		// it takes no place: if the new template doesn't help, it was not the
+		// upgrade that broke it, and the others needn't wait.
+		return now, "", nil
+	}
+
 	place := existing.Annotations[upgradingAnnotation]
 	now[upgradingAnnotation] = annotationTrue
 	if rolloutHeld(existing) || existing.Status.UpdateRevision != existing.Status.CurrentRevision {
@@ -159,6 +169,21 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 		return later, "waiting for " + strings.Join(busy, ", "), nil
 	}
 	return now, "", nil
+}
+
+// allPodsStuck reports whether the Valkey has pods, and none of them can
+// start its server.
+func (r *ValkeyReconciler) allPodsStuck(ctx context.Context, valkey *hyperv1.Valkey) (bool, error) {
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(resources.SelectorLabels(valkey))); err != nil {
+		return false, fmt.Errorf("listing the pods: %w", err)
+	}
+	for i := range pods.Items {
+		if running, _ := serverState(&pods.Items[i]); running || !podStuck(&pods.Items[i]) {
+			return false, nil
+		}
+	}
+	return len(pods.Items) > 0, nil
 }
 
 // pullSecretTwice reports whether a template lists an image pull secret more

@@ -21,11 +21,12 @@ has the `namespace` and `name` of its Valkey:
 | `valkey_cluster_ready`, `valkey_cluster_available` | 1 while the condition of that name is true; `available` has no series while the spec is invalid, since nothing was checked |
 | `valkey_cluster_hibernated`, `valkey_cluster_paused` | 1 while the Valkey is [hibernating](hibernation.md) or [paused](pausing.md) |
 | `valkey_cluster_upgrade_pending` | 1 while it waits for its turn in an [operator upgrade](rollouts.md#operator-upgrades) |
-| `valkey_cluster_slots_assigned` | hash slots that have an owner, of 16384 |
+| `valkey_cluster_slots_assigned` | hash slots that have an owner, of 16384; a node that has yet to join isn't asked |
 | `valkey_rollout_pods_remaining` | pods a rollout has yet to replace |
 | `valkey_reshard_in_flight` | 1 while a slot migration runs |
 | `valkey_reshard_slots_migrated_total`, `valkey_reshard_failures_total`, `valkey_reshard_duration_seconds` | slot migrations |
 | `valkey_failovers_total` | failovers the operator asked for, by `reason`: `rollout`, `placement`, `vanished_primary` or `home_promotion` |
+| `valkey_stream_group_errors_total` | failed checks of a [ValkeyStreamGroup](stream-consumer-groups.md), whose `namespace` and `name` it has |
 | `valkey_last_successful_reconcile_timestamp_seconds` | when a reconcile last succeeded |
 
 Failovers Valkey decides on by itself aren't counted: the operator doesn't
@@ -57,6 +58,7 @@ The alerts are in [`config/prometheus/rules.yaml`](../config/prometheus/rules.ya
 | `ValkeyUnavailable` (critical) | a node is unreachable, or slots have no owner, for 5 minutes |
 | `ValkeyNotReady` | a Valkey hasn't reached its spec for an hour |
 | `ValkeyReshardFailing` | more than 2 slot migrations failed within an hour |
+| `ValkeyStreamGroupFailing` | the checks of a ValkeyStreamGroup have kept failing for 15 minutes |
 | `ValkeyPaused` (info) | a Valkey has been paused for a day |
 | `ValkeyOperatorDown` (critical) | no operator has reported for 15 minutes |
 | `ValkeyOperatorReconcileErrors` | over 10% of reconciles fail, for 15 minutes |
@@ -88,7 +90,8 @@ out, or slots migrate, the cluster stays `Available` but `Ready` is `False`, wit
 operator acts on a new spec, `observedGeneration` stays on the last spec it
 did act on and `Ready` is `False` with reason `ReconcileError`.
 `status.ready` is deprecated: it
-only reports the last health check. It stays `true` through a rollout, but is
+only reports the last health check. It stays `true` through a rollout unless
+the cluster stops serving, but is
 `false` while the cluster changes shape, even if it is `Available`. The feature conditions (`PersistenceApplied`,
 `Hibernated`, `StorageSynced`, `PVCRetentionPolicyApplied`) are unchanged.
 

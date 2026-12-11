@@ -49,6 +49,17 @@ spec:
         description: >-
           The servers of Valkey {{ $labels.namespace }}/{{ $labels.name }} gave up on more than 2 slot migrations
           in the last hour. The ReshardFailed events say why.
+    # A failed check is tried again within 30 seconds.
+    - alert: ValkeyStreamGroupFailing
+      expr: increase(valkey_stream_group_errors_total[10m]) > 5
+      for: 15m
+      labels:
+        severity: warning
+      annotations:
+        summary: Checks of ValkeyStreamGroup {{ $labels.namespace }}/{{ $labels.name }} keep failing
+        description: >-
+          The operator can't check the consumers of ValkeyStreamGroup {{ $labels.namespace }}/{{ $labels.name }},
+          so stale ones keep their pending entries. Its Ready condition says why.
     - alert: ValkeyPaused
       expr: valkey_cluster_paused == 1
       for: 24h

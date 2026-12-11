@@ -9,6 +9,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -151,15 +152,32 @@ const surgeRevisionAnnotation = "hyperspike.io/surge-revision"
 // longer the main StatefulSet's. Nothing updates them (see
 // SurgeStatefulSet), so they have to go for the rollout to start again with
 // the new one. They may, as the main pods own every slot.
-func surgeSuperseded(sts, surgeSts *appsv1.StatefulSet, mainSnap, surgeSnap *cluster.Snapshot) bool {
-	from := surgeSts.Annotations[surgeRevisionAnnotation]
-	if from == "" || from == sts.Status.UpdateRevision {
+func surgeSuperseded(valkey *hyperv1.Valkey, sts, surgeSts *appsv1.StatefulSet, mainSnap, surgeSnap *cluster.Snapshot) bool {
+	switch surgeSts.Annotations[surgeRevisionAnnotation] {
+	case sts.Status.UpdateRevision:
 		return false
+	case "":
+		// From an operator up to v0.4.0, which didn't record it. Compare the
+		// templates instead.
+		now := resources.SurgeStatefulSet(valkey, sts, ptr.Deref(surgeSts.Spec.Replicas, 0))
+		if equality.Semantic.DeepEqual(now.Spec.Template, surgeSts.Spec.Template) {
+			return false
+		}
 	}
 	answering := surgeSnap.Connected()
 	return len(answering) < int(ptr.Deref(surgeSts.Spec.Replicas, 0)) &&
 		!slices.ContainsFunc(answering, (*cluster.Node).OwnsSlots) &&
 		cluster.CoversAllSlots(mainSnap.Connected())
+}
+
+// surgeServing reports whether the main and the surge pods together serve
+// every slot. A pod that is down but owns none doesn't matter: replacing those
+// is what the rollout does.
+func surgeServing(mainSnap, surgeSnap *cluster.Snapshot) bool {
+	owners := slices.DeleteFunc(slices.Concat(mainSnap.Connected(), surgeSnap.Connected()),
+		func(n *cluster.Node) bool { return !n.OwnsSlots() })
+	return cluster.CoversAllSlots(owners) &&
+		!slices.ContainsFunc(owners, func(n *cluster.Node) bool { return n.State != "ok" })
 }
 
 // deleteSurge removes the surge StatefulSet and Service.
@@ -347,6 +365,9 @@ func (r *ValkeyReconciler) reconcileSurge(ctx context.Context, valkey *hyperv1.V
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// No health check runs during a surge rollout, and Available must not
+	// outlive a shard that goes down in one.
+	valkey.Status.Ready = surgeServing(mainSnap, surgeSnap)
 	byOrdinal := func(nodes []*cluster.Node, count int32) []*cluster.Node {
 		out := make([]*cluster.Node, count)
 		for _, n := range nodes {
@@ -375,7 +396,7 @@ func (r *ValkeyReconciler) reconcileSurge(ctx context.Context, valkey *hyperv1.V
 		return requeue, nil
 	}
 
-	if surgeSuperseded(sts, surgeSts, mainSnap, surgeSnap) {
+	if surgeSuperseded(valkey, sts, surgeSts, mainSnap, surgeSnap) {
 		if err := r.deleteSurge(ctx, valkey, surgeSts); err != nil {
 			return ctrl.Result{}, err
 		}

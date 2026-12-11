@@ -36,7 +36,11 @@ func (r *ValkeyReconciler) repairRollout(ctx context.Context, valkey *hyperv1.Va
 		!rolloutHeld(sts) && !statefulSetRolling(sts) {
 		return nil
 	}
-	pods, broken, err := r.brokenPods(ctx, valkey, sts)
+	partition := 0
+	if ru := sts.Spec.UpdateStrategy.RollingUpdate; ru != nil {
+		partition = int(min(ptr.Deref(ru.Partition, 0), ptr.Deref(sts.Spec.Replicas, 1)))
+	}
+	pods, broken, err := r.brokenPods(ctx, valkey, sts, partition)
 	if err != nil {
 		return err
 	}
@@ -44,12 +48,8 @@ func (r *ValkeyReconciler) repairRollout(ctx context.Context, valkey *hyperv1.Va
 		return nil
 	}
 
-	replicas, partition := len(pods), 0
-	if ru := sts.Spec.UpdateStrategy.RollingUpdate; ru != nil {
-		partition = min(int(ptr.Deref(ru.Partition, 0)), replicas)
-	}
 	next := partition
-	for next > 0 && pods[next-1] != nil && (broken[next-1] || podRevision(pods[next-1]) == sts.Status.UpdateRevision) {
+	for next > 0 && letsPass(sts, pods[next-1], broken[next-1]) {
 		next--
 	}
 	if next < partition {
@@ -75,8 +75,10 @@ func (r *ValkeyReconciler) repairRollout(ctx context.Context, valkey *hyperv1.Va
 
 // brokenPods returns the pods of the StatefulSet by ordinal (nil for one that
 // doesn't exist), and which of them can't start on a template that isn't the
-// latest and can be deleted.
-func (r *ValkeyReconciler) brokenPods(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet) (pods []*corev1.Pod, broken []bool, err error) {
+// latest and can be deleted. One whose server runs only counts if the
+// partition lets repairRollout replace it: asking for that hands its shard
+// over.
+func (r *ValkeyReconciler) brokenPods(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet, partition int) (pods []*corev1.Pod, broken []bool, err error) {
 	list := &corev1.PodList{}
 	if err := r.List(ctx, list, client.InNamespace(valkey.Namespace), client.MatchingLabels(resources.SelectorLabels(valkey))); err != nil {
 		return nil, nil, err
@@ -105,7 +107,7 @@ func (r *ValkeyReconciler) brokenPods(ctx context.Context, valkey *hyperv1.Valke
 		var err error
 		if !running || valkey.Spec.Standalone {
 			broken[idx], err = r.losesNothing(ctx, valkey, ran)
-		} else if whole {
+		} else if whole && replaceable(sts, pods, broken, idx, partition) {
 			whole = false
 			broken[idx], err = r.mayStop(ctx, valkey, sts, idx)
 		}
@@ -114,6 +116,27 @@ func (r *ValkeyReconciler) brokenPods(ctx context.Context, valkey *hyperv1.Valke
 		}
 	}
 	return pods, broken, nil
+}
+
+// letsPass reports whether the partition may be lowered past a pod: no pod
+// that works is replaced by it.
+func letsPass(sts *appsv1.StatefulSet, pod *corev1.Pod, broken bool) bool {
+	return pod != nil && (broken || podRevision(pod) == sts.Status.UpdateRevision)
+}
+
+// replaceable reports whether repairRollout would replace the pod at idx if it
+// is broken, given which of those above it are: it would come back on another
+// template, or the partition can be lowered past it.
+func replaceable(sts *appsv1.StatefulSet, pods []*corev1.Pod, broken []bool, idx, partition int) bool {
+	if idx >= partition || podRevision(pods[idx]) != sts.Status.CurrentRevision {
+		return true
+	}
+	for above := idx + 1; above < partition; above++ {
+		if !letsPass(sts, pods[above], broken[above]) {
+			return false
+		}
+	}
+	return true
 }
 
 func podRevision(pod *corev1.Pod) string {

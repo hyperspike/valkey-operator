@@ -82,10 +82,16 @@ var (
 		Name: "valkey_stream_pending_dropped_total",
 		Help: "Pending entries discarded with a reaped stream consumer.",
 	}, streamGroupLabels)
+	// Reconcile returns no error for these, so controller-runtime's metrics
+	// don't count them.
+	streamGroupErrors = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "valkey_stream_group_errors_total",
+		Help: "Checks of a ValkeyStreamGroup that failed.",
+	}, streamGroupLabels)
 )
 
 func init() {
-	metrics.Registry.MustRegister(streamConsumersReaped, streamPendingReclaimed, streamPendingDropped)
+	metrics.Registry.MustRegister(streamConsumersReaped, streamPendingReclaimed, streamPendingDropped, streamGroupErrors)
 }
 
 // ValkeyStreamGroupReconciler reconciles a ValkeyStreamGroup object: it
@@ -123,6 +129,12 @@ func (r *ValkeyStreamGroupReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	interval := durationOr(sg.Spec.Interval, defaultStreamInterval)
 
 	result, cond, err := r.reconcileGroup(ctx, sg, interval)
+	// increase() doesn't see the first failure of a series that starts at 1.
+	failures := streamGroupErrors.WithLabelValues(sg.Namespace, sg.Name)
+	failures.Add(0)
+	if err != nil {
+		failures.Inc()
+	}
 	cond.Type = streamGroupReady
 	cond.ObservedGeneration = sg.Generation
 	meta.SetStatusCondition(&sg.Status.Conditions, cond)
@@ -141,7 +153,7 @@ func (r *ValkeyStreamGroupReconciler) Reconcile(ctx context.Context, req ctrl.Re
 // deleteStreamGroupMetrics drops the metric series of a deleted
 // ValkeyStreamGroup.
 func deleteStreamGroupMetrics(namespace, name string) {
-	for _, c := range []*prometheus.CounterVec{streamConsumersReaped, streamPendingReclaimed, streamPendingDropped} {
+	for _, c := range []*prometheus.CounterVec{streamConsumersReaped, streamPendingReclaimed, streamPendingDropped, streamGroupErrors} {
 		c.DeleteLabelValues(namespace, name)
 	}
 }

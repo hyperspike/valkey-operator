@@ -55,6 +55,14 @@ func TestValkeyMetrics(t *testing.T) {
 		}
 	}
 
+	// A node that has yet to join knows of no slots.
+	recordSlotsAssigned(vk, &cluster.Snapshot{Nodes: []*cluster.Node{
+		{Connected: true, SlotsAssigned: 100, Flags: []string{cluster.RolePrimary}, Slots: []cluster.SlotRange{{Start: 0, End: 99}}},
+		{Connected: true, Flags: []string{cluster.RolePrimary}}}})
+	if got := gauge(valkeySlotsAssigned); got != 100 {
+		t.Errorf("slots = %v with a node that has yet to join", got)
+	}
+
 	// No node to ask is no news about the slots.
 	recordSlotsAssigned(vk, &cluster.Snapshot{Nodes: []*cluster.Node{{}}})
 	if got := gauge(valkeySlotsAssigned); got != 100 {
@@ -95,9 +103,13 @@ func TestAlertMetricsExist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	src, err := os.ReadFile("metrics.go")
-	if err != nil {
-		t.Fatal(err)
+	var src []byte
+	for _, file := range []string{"metrics.go", "streamgroup.go"} {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src = append(src, b...)
 	}
 	found := regexp.MustCompile(`\bvalkey_[a-z_]+`).FindAllString(string(rules), -1)
 	if len(found) == 0 {
@@ -105,7 +117,7 @@ func TestAlertMetricsExist(t *testing.T) {
 	}
 	for _, name := range found {
 		if !strings.Contains(string(src), `"`+name+`"`) {
-			t.Errorf("rules.yaml uses %s, which metrics.go doesn't define", name)
+			t.Errorf("rules.yaml uses %s, which the operator doesn't define", name)
 		}
 	}
 	problems, err := testutil.GatherAndLint(metrics.Registry, "valkey_cluster_ready", "valkey_failovers_total", "valkey_reshard_duration_seconds")

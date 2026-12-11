@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -18,6 +19,7 @@ import (
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 	globalcfg "hyperspike.io/valkey-operator/cfg"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 // The audit's item 3.10: what a new operator changes about the pods reaches
@@ -259,6 +261,49 @@ var _ = Describe("An operator upgrade that changes the pod template", func() {
 		Expect(reconcile(next, a).Message).To(ContainSubstring("healthy"))
 		Expect(reconcile(next, lone)).To(BeNil())
 		Expect(image(lone.Name)).To(Equal("valkey:2"))
+	})
+
+	// Only the new template can make it healthy, so waiting for that would be
+	// for good.
+	It("doesn't hold back what may start pods that can't", func() {
+		busy, a := running("vk-stuck-busy", hyperv1.ValkeySpec{Shards: 3}), running("vk-stuck", hyperv1.ValkeySpec{Shards: 3})
+		a.Status.Ready = false
+		pods := make([]*corev1.Pod, 3)
+		for i := range pods {
+			pods[i] = &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("%s-%d", a.Name, i), Namespace: "default",
+				Labels: resources.SelectorLabels(a)},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: resources.Valkey, Image: "valkey:1"}}}}
+			Expect(k8sClient.Create(ctx, pods[i])).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pods[i], client.GracePeriodSeconds(0)))).To(Succeed())
+			})
+		}
+		state := func(i int, s corev1.ContainerState) {
+			GinkgoHelper()
+			pods[i].Status.ContainerStatuses = []corev1.ContainerStatus{{Name: resources.Valkey, Image: "valkey:1", ImageID: "", State: s}}
+			Expect(k8sClient.Status().Update(ctx, pods[i])).To(Succeed())
+		}
+		stuck := corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}
+		state(0, stuck)
+		state(1, stuck)
+		state(2, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}})
+		next := operator("v2", "valkey:2")
+		Expect(reconcile(next, busy)).To(BeNil())
+		Expect(reconcile(next, a).Message).To(ContainSubstring("healthy"), "a server runs")
+
+		state(2, stuck)
+		Expect(reconcile(next, a)).To(BeNil())
+		Expect(image(a.Name)).To(Equal("valkey:2"))
+		// It was broken before the upgrade, and must not stop it.
+		Expect(get(a.Name).Annotations).NotTo(HaveKey(upgradingAnnotation))
+
+		// One that the upgrade broke keeps its place.
+		sts := get(a.Name)
+		sts.Annotations[upgradingAnnotation] = annotationTrue
+		Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+		Expect(reconcile(operator("v3", "valkey:3"), a)).To(BeNil())
+		Expect(image(a.Name)).To(Equal("valkey:3"))
+		Expect(get(a.Name).Annotations).To(HaveKey(upgradingAnnotation))
 	})
 
 	// An older operator recorded nothing: neither on the StatefulSet nor, up

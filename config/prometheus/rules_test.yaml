@@ -23,6 +23,10 @@ tests:
     values: 1x1500
   - series: valkey_reshard_failures_total{namespace="a", name="rolling"}
     values: 0+1x1500
+  - series: valkey_stream_group_errors_total{namespace="a", name="failing"}
+    values: 0+2x1500
+  - series: valkey_stream_group_errors_total{namespace="a", name="fine"}
+    values: 0x1500
   - series: controller_runtime_reconcile_total{controller="valkey", result="error"}
     values: 0+5x1500
   - series: controller_runtime_reconcile_total{controller="valkey", result="success"}
@@ -56,6 +60,7 @@ tests:
     - {labels: '{alertname="ValkeyUnavailable"}', value: 1}
     - {labels: '{alertname="ValkeyNotReady"}', value: 1}
     - {labels: '{alertname="ValkeyReshardFailing"}', value: 1}
+    - {labels: '{alertname="ValkeyStreamGroupFailing"}', value: 1}
     - {labels: '{alertname="ValkeyOperatorReconcileErrors"}', value: 1}
     - {labels: '{alertname="ValkeyOperatorQueueBacklog"}', value: 1}
   - expr: count(ALERTS{alertname="ValkeyPaused", alertstate="firing"})

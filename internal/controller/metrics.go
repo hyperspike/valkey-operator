@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"slices"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -55,7 +56,7 @@ var (
 	valkeyPaused = newValkeyGauge("valkey_cluster_paused",
 		"1 if the Valkey is annotated hyperspike.io/paused: its other metrics are frozen.")
 	valkeySlotsAssigned = newValkeyGauge("valkey_cluster_slots_assigned",
-		"Hash slots that have an owner, as the node that knows of the fewest reports it. Absent for a standalone server.")
+		"Hash slots that have an owner, as the cluster member that knows of the fewest reports it. Absent for a standalone server.")
 	valkeyRolloutPods = newValkeyGauge("valkey_rollout_pods_remaining",
 		"Pods a rollout still has to replace; 0 when none is running.")
 	valkeyReshardInFlight = newValkeyGauge("valkey_reshard_in_flight",
@@ -145,12 +146,19 @@ func recordValkeyMetrics(valkey *hyperv1.Valkey) {
 
 // recordSlotsAssigned sets the slot gauge from what the nodes reported. With
 // no node to ask, it keeps the last value: valkey_cluster_available says so.
+// A primary without slots may have yet to join, and then knows of no others:
+// it only has a say while no node owns any.
 func recordSlotsAssigned(valkey *hyperv1.Valkey, snap *cluster.Snapshot) {
 	if snap.Standalone {
 		return
 	}
+	nodes := snap.Connected()
+	formed := slices.ContainsFunc(nodes, (*cluster.Node).OwnsSlots)
 	fewest := -1
-	for _, n := range snap.Connected() {
+	for _, n := range nodes {
+		if formed && n.IsPrimary() && !n.OwnsSlots() {
+			continue
+		}
 		if fewest < 0 || n.SlotsAssigned < fewest {
 			fewest = n.SlotsAssigned
 		}

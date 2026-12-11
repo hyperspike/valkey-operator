@@ -2,10 +2,12 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	valkeyClient "github.com/valkey-io/valkey-go"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -108,6 +110,40 @@ func readyReason(sg *hyperv1.ValkeyStreamGroup) string {
 		return ""
 	}
 	return cond.Reason
+}
+
+// Reconcile swallows the errors, so they have a metric of their own.
+func TestStreamGroupErrorsAreCounted(t *testing.T) {
+	sg := testStreamGroup(hyperv1.ValkeyStreamGroupSpec{Stream: "s", Group: "g"})
+	r, c := streamGroupFixture(t, sg)
+	r.dial = func(context.Context, *hyperv1.Valkey) (valkeyClient.Client, error) {
+		return nil, errors.New("refused")
+	}
+	deleteStreamGroupMetrics("default", "sg")
+	t.Cleanup(func() { deleteStreamGroupMetrics("default", "sg") })
+	count := func() float64 { return testutil.ToFloat64(streamGroupErrors.WithLabelValues("default", "sg")) }
+
+	// Waiting for the Valkey is no error.
+	reconcileStreamGroup(t, r, c)
+	if got := count(); got != 0 {
+		t.Errorf("%v errors while there is no Valkey", got)
+	}
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"}}
+	vk.Status.Ready = true
+	if err := c.Create(context.Background(), vk); err != nil {
+		t.Fatal(err)
+	}
+	vk.Status.Ready = true
+	if err := c.Status().Update(context.Background(), vk); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := reconcileStreamGroup(t, r, c)
+	if reason := readyReason(got); reason != reasonConnectFailed {
+		t.Fatalf("reason = %q", reason)
+	}
+	if got := count(); got != 1 {
+		t.Errorf("%v errors, want 1", got)
+	}
 }
 
 func TestStreamGroupWaitsForValkey(t *testing.T) {

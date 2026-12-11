@@ -164,7 +164,14 @@ func TestSurgeSuperseded(t *testing.T) {
 	node := func(connected bool, slots []cluster.SlotRange) *cluster.Snapshot {
 		return &cluster.Snapshot{Nodes: []*cluster.Node{{Connected: connected, Flags: []string{cluster.RolePrimary}, Slots: slots}}}
 	}
-	sts := &appsv1.StatefulSet{Status: appsv1.StatefulSetStatus{UpdateRevision: "new"}}
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"}, Spec: hyperv1.ValkeySpec{Shards: 1}}
+	template := func(image string) *appsv1.StatefulSet {
+		sts := &appsv1.StatefulSet{Status: appsv1.StatefulSetStatus{UpdateRevision: "new"}}
+		sts.Spec.Template.Spec.Containers = []corev1.Container{{Name: resources.Valkey, Image: image,
+			Command: []string{"sh", "-c", "announce $HOSTNAME.vk-headless.default"}}}
+		return sts
+	}
+	sts := template("valkey:good")
 	for _, tc := range []struct {
 		name, from  string
 		main, surge *cluster.Snapshot
@@ -172,16 +179,129 @@ func TestSurgeSuperseded(t *testing.T) {
 	}{
 		{"can't start", "old", node(true, all), node(false, nil), true},
 		{"on the latest template", "new", node(true, all), node(false, nil), false},
-		{"from an operator that didn't say", "", node(true, all), node(false, nil), false},
+		{"from an operator that didn't say, on the latest template", "", node(true, all), node(false, nil), false},
 		{"running", "old", node(true, all), node(true, nil), false},
 		{"holds the shard", "old", node(true, nil), node(false, nil), false},
 	} {
-		surge := &appsv1.StatefulSet{Spec: appsv1.StatefulSetSpec{Replicas: ptr.To(int32(1))}}
+		surge := resources.SurgeStatefulSet(vk, sts, 1)
 		if tc.from != "" {
 			surge.Annotations = map[string]string{surgeRevisionAnnotation: tc.from}
 		}
-		if got := surgeSuperseded(sts, surge, tc.main, tc.surge); got != tc.want {
+		if got := surgeSuperseded(vk, sts, surge, tc.main, tc.surge); got != tc.want {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 		}
+	}
+	// v0.4.0 left no annotation.
+	old := resources.SurgeStatefulSet(vk, template("valkey:bad"), 1)
+	if !surgeSuperseded(vk, sts, old, node(true, all), node(false, nil)) {
+		t.Error("surge pods on an older template without an annotation are kept")
+	}
+	if surgeSuperseded(vk, sts, old, node(true, nil), node(false, nil)) {
+		t.Error("surge pods are removed while the main pods don't own every slot")
+	}
+}
+
+func TestSurgeServing(t *testing.T) {
+	half := func(i int) []cluster.SlotRange {
+		return []cluster.SlotRange{{Start: i * cluster.Slots / 2, End: (i+1)*cluster.Slots/2 - 1}}
+	}
+	primary := func(connected bool, state string, slots []cluster.SlotRange) *cluster.Node {
+		return &cluster.Node{Connected: connected, State: state, Flags: []string{cluster.RolePrimary}, Slots: slots}
+	}
+	replica := func(connected bool) *cluster.Node { return &cluster.Node{Connected: connected, State: "ok"} }
+	snap := func(nodes ...*cluster.Node) *cluster.Snapshot { return &cluster.Snapshot{Nodes: nodes} }
+	for _, tc := range []struct {
+		name        string
+		main, surge *cluster.Snapshot
+		want        bool
+	}{
+		{"before the failovers", snap(primary(true, "ok", half(0)), primary(true, "ok", half(1))), snap(replica(false), replica(false)), true},
+		{"a main pod is replaced", snap(replica(true), replica(false)), snap(primary(true, "ok", half(0)), primary(true, "ok", half(1))), true},
+		{"a surge pod with a shard is gone", snap(replica(true), replica(true)), snap(primary(true, "ok", half(0)), primary(false, "", half(1))), false},
+		{"the cluster is down", snap(primary(true, "fail", half(0)), primary(true, "ok", half(1))), snap(), false},
+	} {
+		if got := surgeServing(tc.main, tc.surge); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A shard that goes down during a surge rollout shows in Available.
+func TestSurgeReportsAnOutage(t *testing.T) {
+	f := newTopology(t, "9.0.1", 2, 0)
+	f.settle()
+	ctx := context.Background()
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"}}
+	sts.Spec.Replicas = ptr.To(int32(2))
+	sts.Spec.UpdateStrategy = partitioned(2)
+	for _, o := range []*appsv1.StatefulSet{sts, resources.SurgeStatefulSet(f.vk, sts, 2)} {
+		if err := f.c.Create(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	available := func() bool {
+		t.Helper()
+		vk := f.vk
+		tctx, tr := withStatusTracker(ctx, vk)
+		if _, err := f.r.reconcileSurge(tctx, vk); err != nil {
+			t.Fatal(err)
+		}
+		markProgressing(tctx, "RollingOut", "rolling")
+		setStandardConditions(vk, tr, nil)
+		return condition(t, vk, hyperv1.ValkeyConditionAvailable).Status == metav1.ConditionTrue
+	}
+	if !available() {
+		t.Error("not Available while the main pods serve every slot")
+	}
+	f.sim.Stop(f.pod("vk-1").Status.PodIP)
+	if available() {
+		t.Error("Available with a shard down")
+	}
+}
+
+// A primary is not handed over if its pod would not be replaced after it.
+func TestRepairRolloutLeavesAPrimaryItCantReplace(t *testing.T) {
+	f := newTopology(t, "9.0.1", 1, 2)
+	f.settle()
+	ctx := context.Background()
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"},
+		Status: appsv1.StatefulSetStatus{CurrentRevision: "a", UpdateRevision: "b", ObservedGeneration: 100}}
+	sts.Spec.Replicas = ptr.To(int32(3))
+	sts.Spec.UpdateStrategy = partitioned(3)
+	status := sts.Status
+	if err := f.c.Create(ctx, sts); err != nil {
+		t.Fatal(err)
+	}
+	sts.Status = status
+	if err := f.c.Status().Update(ctx, sts); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"vk-0", "vk-1", "vk-2"} {
+		pod := f.pod(name)
+		pod.Labels[appsv1.ControllerRevisionHashLabelKey] = "a"
+		if err := f.c.Update(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{Name: resources.Valkey, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+		if name == "vk-0" {
+			pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{Name: resources.Metrics,
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}})
+		} else {
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		}
+		if err := f.c.Status().Update(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := len(f.sim.Commands)
+	if err := f.r.repairRollout(ctx, f.vk); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.sim.Commands[before:]; len(got) > 0 {
+		t.Errorf("it ran %v for a pod it leaves alone", got)
+	}
+	if f.pod("vk-0") == nil {
+		t.Error("the pod is deleted")
 	}
 }
