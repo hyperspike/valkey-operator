@@ -243,6 +243,16 @@ sleep 3600`, cluster)
 // checkWrites stops the writer, checks how many writes failed and reads back
 // every acknowledged one from the cluster.
 func checkWrites(cluster, pw string) {
+	total, failed, lost := stopWriter(cluster, pw)
+	Expect(total).To(BeNumerically(">", 100))
+	Expect(failed).To(BeNumerically("<=", maxWriteFailures))
+	Expect(lost).To(BeEmpty(), "acknowledged writes that are gone")
+}
+
+// stopWriter stops the writer and reads back every write the cluster
+// acknowledged. It returns how many writes there were, how many failed, and
+// the acknowledged ones that are gone.
+func stopWriter(cluster, pw string) (total, failed int, lost []int) {
 	By("checking the writes")
 	_, err := kubectl("exec", writerPod, "--", "touch", "/tmp/stop")
 	Expect(err).NotTo(HaveOccurred())
@@ -252,7 +262,6 @@ func checkWrites(cluster, pw string) {
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(logs).To(ContainSubstring("DONE "))
 	}, time.Minute, 2*time.Second).Should(Succeed())
-	var total, failed int
 	failedKeys := map[int]bool{}
 	for _, line := range strings.Split(logs, "\n") {
 		f := strings.Fields(line)
@@ -265,30 +274,40 @@ func checkWrites(cluster, pw string) {
 			failed, _ = strconv.Atoi(f[2])
 		}
 	}
-	GinkgoWriter.Printf("writes: %d, failed: %d\n", total, failed)
-	Expect(total).To(BeNumerically(">", 100))
-	Expect(failed).To(BeNumerically("<=", maxWriteFailures), logs)
 
 	By("reading back every acknowledged write")
 	var b strings.Builder
-	want := make([]string, 0, total)
+	var acked []int
 	for i := 1; i <= total; i++ {
-		if failedKeys[i] {
-			continue
+		if !failedKeys[i] {
+			fmt.Fprintf(&b, "GET w:%d\n", i)
+			acked = append(acked, i)
 		}
-		fmt.Fprintf(&b, "GET w:%d\n", i)
-		want = append(want, strconv.Itoa(i))
 	}
 	out, err := valkeyCLI(cluster+"-0", pw, b.String())
 	Expect(err).NotTo(HaveOccurred(), out)
-	got := make([]string, 0, len(want))
-	for _, l := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
-		if !strings.HasPrefix(l, "-> Redirected") {
-			got = append(got, l)
+	got := replies(out)
+	Expect(got).To(HaveLen(len(acked)), "one reply per read")
+	for i, n := range acked {
+		if got[i] != strconv.Itoa(n) {
+			lost = append(lost, n)
 		}
 	}
-	Expect(got).To(Equal(want))
+	GinkgoWriter.Printf("writes: %d, failed: %d, lost: %d\n%s\n", total, failed, len(lost), logs)
 	_, _ = kubectl("delete", "pod", writerPod, "--ignore-not-found", "--wait=false")
+	return total, failed, lost
+}
+
+// replies are the lines valkey-cli -c printed, without the ones that report a
+// redirect it followed.
+func replies(out string) []string {
+	var lines []string
+	for _, l := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
+		if !strings.HasPrefix(l, "-> Redirected") {
+			lines = append(lines, l)
+		}
+	}
+	return lines
 }
 
 // eventReasons lists the reasons of the events recorded for the named object.
@@ -329,21 +348,32 @@ func password() string {
 	return string(pw)
 }
 
+// writeKeys writes the dataset expectKeys reads back to the named CR.
+func writeKeys(name, pw string) {
+	By(fmt.Sprintf("writing %d keys across all shards", keyCount))
+	var b strings.Builder
+	for i := 1; i <= keyCount; i++ {
+		fmt.Fprintf(&b, "SET key:%d val:%d\n", i, i)
+	}
+	out, err := valkeyCLI(name+"-0", pw, b.String())
+	Expect(err).NotTo(HaveOccurred(), out)
+}
+
 func expectAllKeys(pw string) {
+	expectKeys(clusterName, pw)
+}
+
+// expectKeys checks that the named CR serves every key writeKeys wrote, and
+// every slot.
+func expectKeys(name, pw string) {
 	By(fmt.Sprintf("checking all %d keys are still readable", keyCount))
 	var b strings.Builder
 	for i := 1; i <= keyCount; i++ {
 		fmt.Fprintf(&b, "GET key:%d\n", i)
 	}
-	out, err := valkeyCLI(clusterName+"-0", pw, b.String())
+	out, err := valkeyCLI(name+"-0", pw, b.String())
 	Expect(err).NotTo(HaveOccurred(), out)
-	// valkey-cli -c reports each redirect it follows on its own line.
-	lines := make([]string, 0, keyCount)
-	for _, l := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
-		if !strings.HasPrefix(l, "-> Redirected") {
-			lines = append(lines, l)
-		}
-	}
+	lines := replies(out)
 	head := out
 	if len(head) > 500 {
 		head = head[:500]
@@ -353,7 +383,7 @@ func expectAllKeys(pw string) {
 		Expect(v).To(Equal(fmt.Sprintf("val:%d", i+1)), "key:%d", i+1)
 	}
 
-	info, err := valkeyCLI(clusterName+"-0", pw, "", "cluster", "info")
+	info, err := valkeyCLI(name+"-0", pw, "", "cluster", "info")
 	Expect(err).NotTo(HaveOccurred())
 	Expect(info).To(ContainSubstring("cluster_state:ok"))
 	Expect(info).To(ContainSubstring("cluster_slots_assigned:16384"))
@@ -580,64 +610,84 @@ func expectNoOperatorPanics() {
 	Expect(logs).NotTo(ContainSubstring("Observed a panic"))
 }
 
-var _ = Describe("valkey-operator", Ordered, func() {
-	BeforeAll(func() {
-		projectDir, err := utils.GetProjectDir()
-		Expect(err).NotTo(HaveOccurred())
+// imagesBuilt is set once this run has built and loaded the images: the suites
+// share them.
+var imagesBuilt bool
 
-		if os.Getenv("E2E_SKIP_BUILD") == "" {
-			By("building the operator, sidecar and valkey images")
-			goarch := env("E2E_GOARCH", "amd64")
-			cmd := exec.Command("make", "docker-build-manager", "docker-build-sidecar", // #nosec G204
-				"GOARCH="+goarch,
-				"IMG_CONTROLLER="+operatorImage, "IMG_SIDECAR="+sidecarImage, "IMG_VALKEY="+valkeyImage)
-			cmd.Dir = projectDir
-			_, err = utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-			cmd = exec.Command("make", "docker-build-valkey", "IMG_VALKEY="+valkeyImage) // #nosec G204
-			cmd.Dir = projectDir
-			_, err = utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-		}
+// buildImages builds the operator, sidecar and valkey images, and loads them
+// into the cluster.
+func buildImages() {
+	if imagesBuilt {
+		return
+	}
+	projectDir, err := utils.GetProjectDir()
+	Expect(err).NotTo(HaveOccurred())
 
-		By("loading images into the cluster")
-		for _, img := range []string{operatorImage, sidecarImage, valkeyImage} {
-			Expect(utils.LoadImage(img)).To(Succeed())
-		}
-
-		By("deploying the operator")
-		cmd := exec.Command("make", "kustomize")
+	if os.Getenv("E2E_SKIP_BUILD") == "" {
+		By("building the operator, sidecar and valkey images")
+		goarch := env("E2E_GOARCH", "amd64")
+		cmd := exec.Command("make", "docker-build-manager", "docker-build-sidecar", // #nosec G204
+			"GOARCH="+goarch,
+			"IMG_CONTROLLER="+operatorImage, "IMG_SIDECAR="+sidecarImage, "IMG_VALKEY="+valkeyImage)
 		cmd.Dir = projectDir
 		_, err = utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred())
-		kustomize, err := filepath.Glob(filepath.Join(projectDir, "bin", "kustomize-*"))
+		cmd = exec.Command("make", "docker-build-valkey", "IMG_VALKEY="+valkeyImage) // #nosec G204
+		cmd.Dir = projectDir
+		_, err = utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(kustomize).NotTo(BeEmpty())
-		manifests, err := exec.Command(kustomize[0], "build", filepath.Join(projectDir, "config", "default")).Output() // #nosec G204
-		Expect(err).NotTo(HaveOccurred())
-		// Point the manifests at the images under test without touching the tree.
-		rendered := string(manifests)
-		rendered = strings.Replace(rendered, "image: localhost:5000/valkey-operator:1",
-			"image: "+operatorImage+"\n        imagePullPolicy: IfNotPresent", 1)
-		rendered = strings.ReplaceAll(rendered, `valkeyImage: ghcr.io/hyperspike/valkey:`, `valkeyImage: `+valkeyImage+` #`)
-		rendered = strings.ReplaceAll(rendered, `exporterImage: ghcr.io/hyperspike/valkey-sidecar:`, `exporterImage: `+sidecarImage+` #`)
-		Expect(rendered).To(ContainSubstring(operatorImage))
-		Expect(rendered).To(ContainSubstring(valkeyImage))
-		// --force-conflicts: the suite owns this deployment, even if the
-		// operator was previously installed another way on this cluster.
-		apply := exec.Command("kubectl", "apply", "--server-side", "--force-conflicts", "-f", "-")
-		apply.Stdin = strings.NewReader(rendered)
-		_, err = utils.Run(apply)
-		Expect(err).NotTo(HaveOccurred())
-		// The image tag doesn't change between runs, so an operator already
-		// deployed would keep running the previous build.
-		_, err = kubectl("-n", namespace, "rollout", "restart", "deploy/valkey-operator-controller-manager")
-		Expect(err).NotTo(HaveOccurred())
+	}
 
-		Eventually(func() error {
-			_, err := kubectl("-n", namespace, "rollout", "status", "deploy/valkey-operator-controller-manager", "--timeout=10s")
-			return err
-		}, 3*time.Minute, 5*time.Second).Should(Succeed())
+	By("loading images into the cluster")
+	for _, img := range []string{operatorImage, sidecarImage, valkeyImage} {
+		Expect(utils.LoadImage(img)).To(Succeed())
+	}
+	imagesBuilt = true
+}
+
+// deployOperator deploys the operator under test with the kustomize manifests.
+func deployOperator() {
+	projectDir, err := utils.GetProjectDir()
+	Expect(err).NotTo(HaveOccurred())
+	By("deploying the operator")
+	cmd := exec.Command("make", "kustomize")
+	cmd.Dir = projectDir
+	_, err = utils.Run(cmd)
+	Expect(err).NotTo(HaveOccurred())
+	kustomize, err := filepath.Glob(filepath.Join(projectDir, "bin", "kustomize-*"))
+	Expect(err).NotTo(HaveOccurred())
+	Expect(kustomize).NotTo(BeEmpty())
+	manifests, err := exec.Command(kustomize[0], "build", filepath.Join(projectDir, "config", "default")).Output() // #nosec G204
+	Expect(err).NotTo(HaveOccurred())
+	// Point the manifests at the images under test without touching the tree.
+	rendered := string(manifests)
+	rendered = strings.Replace(rendered, "image: localhost:5000/valkey-operator:1",
+		"image: "+operatorImage+"\n        imagePullPolicy: IfNotPresent", 1)
+	rendered = strings.ReplaceAll(rendered, `valkeyImage: ghcr.io/hyperspike/valkey:`, `valkeyImage: `+valkeyImage+` #`)
+	rendered = strings.ReplaceAll(rendered, `exporterImage: ghcr.io/hyperspike/valkey-sidecar:`, `exporterImage: `+sidecarImage+` #`)
+	Expect(rendered).To(ContainSubstring(operatorImage))
+	Expect(rendered).To(ContainSubstring(valkeyImage))
+	// --force-conflicts: the suite owns this deployment, even if the
+	// operator was previously installed another way on this cluster.
+	apply := exec.Command("kubectl", "apply", "--server-side", "--force-conflicts", "-f", "-")
+	apply.Stdin = strings.NewReader(rendered)
+	_, err = utils.Run(apply)
+	Expect(err).NotTo(HaveOccurred())
+	// The image tag doesn't change between runs, so an operator already
+	// deployed would keep running the previous build.
+	_, err = kubectl("-n", namespace, "rollout", "restart", "deploy/valkey-operator-controller-manager")
+	Expect(err).NotTo(HaveOccurred())
+
+	Eventually(func() error {
+		_, err := kubectl("-n", namespace, "rollout", "status", "deploy/valkey-operator-controller-manager", "--timeout=10s")
+		return err
+	}, 3*time.Minute, 5*time.Second).Should(Succeed())
+}
+
+var _ = Describe("valkey-operator", Ordered, func() {
+	BeforeAll(func() {
+		buildImages()
+		deployOperator()
 	})
 
 	AfterAll(func() {
@@ -691,13 +741,7 @@ spec:
 		waitForCluster(3)
 		expectNodeStatus(clusterName, 3, 0, false)
 
-		By(fmt.Sprintf("writing %d keys across all shards", keyCount))
-		var b strings.Builder
-		for i := 1; i <= keyCount; i++ {
-			fmt.Fprintf(&b, "SET key:%d val:%d\n", i, i)
-		}
-		out, err := valkeyCLI(clusterName+"-0", password(), b.String())
-		Expect(err).NotTo(HaveOccurred(), out)
+		writeKeys(clusterName, password())
 		expectAllKeys(password())
 	})
 

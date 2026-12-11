@@ -2,7 +2,9 @@ name: E2E
 
 # The pull-request tier (Ginkgo label "pr") creates, scales and rolls
 # clusters, restarts the operator mid-rollout, and checks the status and
-# watches; the nightly run is the whole suite.
+# watches. It runs on the oldest and the newest supported Kubernetes, next to
+# the upgrade from the last release. The nightly run is the whole suite, with
+# the failures ("chaos") too.
 on:
   pull_request:
   schedule:
@@ -20,6 +22,26 @@ jobs:
   e2e:
     runs-on: ubuntu-26.04
     timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include: >-
+          ${{ fromJSON(github.event_name == 'pull_request' && '[
+            {"suite": "pr", "labels": "pr", "kubernetes": "oldest"},
+            {"suite": "pr", "labels": "pr", "kubernetes": "newest"},
+            {"suite": "upgrade", "labels": "upgrade", "kubernetes": "newest"}
+          ]' || '[
+            {"suite": "all", "labels": "!upgrade && !chaos", "kubernetes": "oldest"},
+            {"suite": "all", "labels": "!upgrade && !chaos", "kubernetes": "newest"},
+            {"suite": "upgrade", "labels": "upgrade", "kubernetes": "newest"},
+            {"suite": "chaos", "labels": "chaos", "kubernetes": "newest"}
+          ]') }}
+    env:
+      # The oldest and the newest supported Kubernetes, as built for the kind
+      # version the action installs.
+      NODE_OLDEST: kindest/node:v1.34.11@sha256:44e222ee2132dab25ff87301682f89eb82c7880ea3a1bf543bfe9708fd08d67d
+      NODE_NEWEST: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+    name: e2e (${{ matrix.suite }}, ${{ matrix.kubernetes }} Kubernetes)
     steps:
       - uses: actions/checkout@v7
       - name: Setup Go
@@ -31,17 +53,20 @@ jobs:
         with:
           cluster_name: kind
           config: hack/kind-e2e.yaml
+          node_image: ${{ matrix.kubernetes == 'oldest' && env.NODE_OLDEST || env.NODE_NEWEST }}
       - name: Run the e2e suite
         env:
           E2E_CLUSTER_TYPE: kind
           KIND_CLUSTER: kind
           E2E_GOARCH: amd64
-          E2E_LABEL_FILTER: ${{ github.event_name == 'pull_request' && 'pr' || '' }}
+          E2E_LABEL_FILTER: ${{ matrix.labels }}
         run: make test-e2e E2E_LABEL_FILTER="$E2E_LABEL_FILTER"
       - name: Dump the cluster state
         if: failure()
         run: |
           kubectl get valkey,sts,pods,svc,pdb -A -o wide || true
           kubectl get valkey -A -o yaml || true
-          kubectl -n valkey-operator-system logs deploy/valkey-operator-controller-manager --tail=-1 || true
+          for ns in valkey-operator-system valkey-upgrade-e2e; do
+            kubectl -n "$ns" logs -l control-plane=controller-manager --tail=-1 --prefix || true
+          done
           kubectl get events -A --sort-by=.lastTimestamp | tail -200 || true

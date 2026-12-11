@@ -57,6 +57,14 @@ spec:
 | `aof` | at most about a second of writes with `everysec` | durable data |
 | `rdb+aof` | as `aof`, and keeps snapshots for backups | durable data |
 
+Replicas don't make up for `none` and `rdb` when a primary crashes. Kubernetes
+restarts its container within seconds, which is sooner than the other nodes
+call it failed (15 seconds) and promote a replica. It is then still the
+primary, with the data of its last snapshot, and its replicas copy that and
+drop the newer writes they had. Use `aof` or `rdb+aof` for data that has to
+survive a crash. Rollouts, drains and deleted pods aren't affected, as the
+primary hands over to a replica first.
+
 Changing the mode does not restart pods. The operator switches running nodes
 with `CONFIG SET`, waits until each has written its data in the new format, and
 only then updates `valkey.conf`. It turns off what the old mode wrote about two
