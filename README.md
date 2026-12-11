@@ -2,6 +2,8 @@
 
 Provision [valkey](https://valkey.io) (redis) clusters
 
+Read the documentation at [docs.hyperspike.io/valkey-operator](https://docs.hyperspike.io/valkey-operator/).
+
 ## Description
 
 This operator creates valkey clusters and makes them available to other services on the k8s cluster
