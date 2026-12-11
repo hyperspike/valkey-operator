@@ -21,6 +21,8 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/resources"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -65,15 +67,49 @@ func TestHostZonesCaches(t *testing.T) {
 		},
 	}).Build()
 	r := &ValkeyReconciler{Client: c, Scheme: s}
-	nodes := map[string]*valkeyNode{
-		"a": {host: "h1"}, "b": {host: "h1"}, "c": {host: "h2"}, "d": {},
+	pods := make([]corev1.Pod, 4)
+	for i, host := range []string{"h1", "h1", "h2", ""} {
+		pods[i].Spec.NodeName = host
 	}
 	for range 3 {
-		if diff := cmp.Diff(map[string]string{"h1": "z1", "h2": ""}, r.hostZones(context.Background(), nodes)); diff != "" {
+		if diff := cmp.Diff(map[string]string{"h1": "z1", "h2": ""}, r.hostZones(context.Background(), pods)); diff != "" {
 			t.Fatalf("zones (-want +got):\n%s", diff)
 		}
 	}
 	if gets != 2 {
 		t.Fatalf("want 2 node reads (one per host, missing one cached too), got %d", gets)
+	}
+}
+
+func TestPreserveNodesEnv(t *testing.T) {
+	existing := []corev1.EnvVar{{Name: "X"}, {Name: "VALKEY_NODES", Value: "a b c"}}
+	desired := []corev1.EnvVar{{Name: "X"}, {Name: "VALKEY_NODES", Value: "a b c d"}}
+	preserveNodesEnv(existing, desired)
+	if desired[1].Value != "a b c" {
+		t.Fatalf("multi-node to multi-node should keep the old value, got %q", desired[1].Value)
+	}
+	single := []corev1.EnvVar{{Name: "VALKEY_NODES", Value: "a"}}
+	desired = []corev1.EnvVar{{Name: "VALKEY_NODES", Value: "a b"}}
+	preserveNodesEnv(single, desired)
+	if desired[0].Value != "a b" {
+		t.Fatalf("leaving single-node mode must update the value, got %q", desired[0].Value)
+	}
+}
+
+func TestLabelsNilSafe(t *testing.T) {
+	l := resources.Labels(&hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk"}})
+	if l["app.kubernetes.io/instance"] != "vk" {
+		t.Fatalf("got %v", l)
+	}
+}
+
+func TestMergeLabelsDoesNotMutate(t *testing.T) {
+	shared := map[string]string{"team": "b"}
+	got := resources.MergeLabels(shared, map[string]string{"team": "a", "x": "y"})
+	if shared["team"] != "b" || len(shared) != 1 {
+		t.Fatalf("input was modified: %v", shared)
+	}
+	if got["team"] != "a" || got["x"] != "y" {
+		t.Fatalf("got %v", got)
 	}
 }

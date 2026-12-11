@@ -15,7 +15,7 @@ The question the audit asked: can either fire on its own against a
 persistent cluster during a network partition? It cannot, for the reasons
 below. Any change to these paths must keep these properties.
 
-## TAKEOVER in a single-cluster Valkey (`initCluster`)
+## TAKEOVER in a single-cluster Valkey (`replaceVanished`)
 
 The operator sends TAKEOVER to a replica only when **all** of these hold, in
 this order:
@@ -61,7 +61,7 @@ infers.
 
 ## FORGET
 
-- `initCluster` forgets only stale IDs (rule 3 above), and only once every
+- `replaceVanished` forgets only stale IDs (rule 3 above), and only once every
   desired pod is reachable (rule 1). It sends the FORGET to every node that
   still knows the ID in one pass, back to back, so all of them start their
   60s ban within a few milliseconds. A FORGET that fails is logged, and the

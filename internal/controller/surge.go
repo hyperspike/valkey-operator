@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/cluster"
 	"hyperspike.io/valkey-operator/internal/resources"
 )
 
@@ -159,8 +161,8 @@ const (
 
 type surgeStep struct {
 	action surgeAction
-	node   *valkeyNode
-	peer   *valkeyNode
+	node   *cluster.Node
+	peer   *cluster.Node
 	id     string
 	reason string
 }
@@ -173,26 +175,25 @@ func waitFor(format string, args ...any) surgeStep {
 // indexed by ordinal (nil for a missing pod); main pod j is paired with surge
 // pod j. updated says which main pods run the new template, and partition is
 // the main StatefulSet's.
-func planSurge(main, surge []*valkeyNode, updated map[string]bool, partition int) surgeStep { // nolint:gocyclo
+func planSurge(main, surge []*cluster.Node, updated map[string]bool, partition int) surgeStep { // nolint:gocyclo
 	n := len(surge)
 	if len(main) < n {
 		n = len(main)
 	}
-	ownsSlots := func(v *valkeyNode) bool { return v.isPrimary() && len(v.slots) > 0 }
 	for j := 0; j < n; j++ {
-		if main[j] == nil || !main[j].connected {
+		if main[j] == nil || !main[j].Connected {
 			return waitFor("main pod %d is not reachable", j)
 		}
 	}
 	allUpdated := partition == 0
 	for j := 0; j < n; j++ {
-		if !updated[main[j].name] {
+		if !updated[main[j].Name] {
 			allUpdated = false
 		}
 	}
 	allMainOwn := true
 	for j := 0; j < n; j++ {
-		if !ownsSlots(main[j]) {
+		if !main[j].OwnsSlots() {
 			allMainOwn = false
 		}
 	}
@@ -202,17 +203,17 @@ func planSurge(main, surge []*valkeyNode, updated map[string]bool, partition int
 	}
 
 	for j := 0; j < n; j++ {
-		if surge[j] == nil || !surge[j].connected {
+		if surge[j] == nil || !surge[j].Connected {
 			return waitFor("surge pod %d is not reachable", j)
 		}
 	}
 	// Every main pod knows its partner; gossip spreads it to the rest.
 	for j := 0; j < n; j++ {
 		m, s := main[j], surge[j]
-		if !m.knownIDs[s.id] && !m.knownIPs[s.ip] {
+		if !m.KnownIDs[s.ID] && !m.KnownIPs[s.IP] {
 			return surgeStep{action: surgeMeet, node: m, peer: s}
 		}
-		if !s.knownIDs[m.id] && !s.knownIPs[m.ip] {
+		if !s.KnownIDs[m.ID] && !s.KnownIPs[m.IP] {
 			return surgeStep{action: surgeMeet, node: s, peer: m}
 		}
 	}
@@ -221,18 +222,18 @@ func planSurge(main, surge []*valkeyNode, updated map[string]bool, partition int
 	live := map[string]bool{}
 	for j := 0; j < len(main); j++ {
 		if main[j] != nil {
-			live[main[j].id] = true
+			live[main[j].ID] = true
 		}
 	}
 	for j := 0; j < len(surge); j++ {
 		if surge[j] != nil {
-			live[surge[j].id] = true
+			live[surge[j].ID] = true
 		}
 	}
 	for j := 0; j < n; j++ {
-		for _, v := range []*valkeyNode{main[j], surge[j]} {
-			for id := range v.knownIDs {
-				if !live[id] && id != v.primary {
+		for _, v := range []*cluster.Node{main[j], surge[j]} {
+			for id := range v.KnownIDs {
+				if !live[id] && id != v.Primary {
 					return surgeStep{action: surgeForget, id: id}
 				}
 			}
@@ -244,18 +245,18 @@ func planSurge(main, surge []*valkeyNode, updated map[string]bool, partition int
 	for j := 0; j < n; j++ {
 		m, s := main[j], surge[j]
 		switch {
-		case ownsSlots(m) && s.primary != m.id:
+		case m.OwnsSlots() && s.Primary != m.ID:
 			return surgeStep{action: surgeReplicate, node: s, peer: m}
-		case ownsSlots(s) && m.primary != s.id:
+		case s.OwnsSlots() && m.Primary != s.ID:
 			return surgeStep{action: surgeReplicate, node: m, peer: s}
-		case !ownsSlots(m) && !ownsSlots(s):
-			return waitFor("neither %s nor %s owns slots", m.name, s.name)
+		case !m.OwnsSlots() && !s.OwnsSlots():
+			return waitFor("neither %s nor %s owns slots", m.Name, s.Name)
 		}
 	}
 	for j := 0; j < n; j++ {
-		for _, v := range []*valkeyNode{main[j], surge[j]} {
-			if !v.isPrimary() && !v.synced {
-				return waitFor("%s is still syncing", v.name)
+		for _, v := range []*cluster.Node{main[j], surge[j]} {
+			if !v.IsPrimary() && !v.Synced {
+				return waitFor("%s is still syncing", v.Name)
 			}
 		}
 	}
@@ -263,14 +264,14 @@ func planSurge(main, surge []*valkeyNode, updated map[string]bool, partition int
 	if !allUpdated {
 		// Hand every shard to its surge pod, one at a time.
 		for j := 0; j < n; j++ {
-			if ownsSlots(main[j]) {
+			if main[j].OwnsSlots() {
 				return surgeStep{action: surgeFailover, node: surge[j]}
 			}
 		}
 		// Every main pod is a synced replica: roll the next one.
 		for j := partition; j < n; j++ {
-			if !updated[main[j].name] {
-				return waitFor("%s has not been updated yet", main[j].name)
+			if !updated[main[j].Name] {
+				return waitFor("%s has not been updated yet", main[j].Name)
 			}
 		}
 		if partition > 0 {
@@ -280,7 +281,7 @@ func planSurge(main, surge []*valkeyNode, updated map[string]bool, partition int
 	}
 	// Fail back, one shard at a time.
 	for j := 0; j < n; j++ {
-		if ownsSlots(surge[j]) {
+		if surge[j].OwnsSlots() {
 			return surgeStep{action: surgeFailover, node: main[j]}
 		}
 	}
@@ -307,21 +308,19 @@ func (r *ValkeyReconciler) reconcileSurge(ctx context.Context, valkey *hyperv1.V
 		return ctrl.Result{}, err
 	}
 
-	mainNodes, closeMain, err := r.getClusterNodes(ctx, valkey, resources.SelectorLabels(valkey))
-	defer closeMain()
+	mainSnap, err := r.observe(ctx, valkey)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	surgeNodes, closeSurge, err := r.getClusterNodes(ctx, valkey, resources.ComponentSelector(valkey, resources.ValkeySurge))
-	defer closeSurge()
+	surgeSnap, err := r.observeAfresh(ctx, valkey, resources.ValkeySurge)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	byOrdinal := func(nodes map[string]*valkeyNode, count int32) []*valkeyNode {
-		out := make([]*valkeyNode, count)
+	byOrdinal := func(nodes []*cluster.Node, count int32) []*cluster.Node {
+		out := make([]*cluster.Node, count)
 		for _, n := range nodes {
-			if n.index < int(count) {
-				out[n.index] = n
+			if n.Index < int(count) {
+				out[n.Index] = n
 			}
 		}
 		return out
@@ -350,17 +349,11 @@ func (r *ValkeyReconciler) reconcileSurge(ctx context.Context, valkey *hyperv1.V
 	withReplicas := surgeCount < mainCount
 	var step surgeStep
 	if withReplicas {
-		step = planReplicaSurge(byOrdinal(mainNodes, mainCount), byOrdinal(surgeNodes, surgeCount), updated, int(partition))
+		step = planReplicaSurge(byOrdinal(mainSnap.Nodes, mainCount), byOrdinal(surgeSnap.Nodes, surgeCount), updated, int(partition))
 	} else {
-		step = planSurge(byOrdinal(mainNodes, mainCount), byOrdinal(surgeNodes, surgeCount), updated, int(partition))
+		step = planSurge(byOrdinal(mainSnap.Nodes, mainCount), byOrdinal(surgeSnap.Nodes, surgeCount), updated, int(partition))
 	}
-	all := make([]*valkeyNode, 0, len(mainNodes)+len(surgeNodes))
-	for _, n := range mainNodes {
-		all = append(all, n)
-	}
-	for _, n := range surgeNodes {
-		all = append(all, n)
-	}
+	all := slices.Concat(mainSnap.Nodes, surgeSnap.Nodes)
 	if withReplicas && step.action == surgeLower {
 		return r.stepReplicaSurge(ctx, valkey, sts, partition)
 	}
@@ -387,7 +380,7 @@ func (r *ValkeyReconciler) stepReplicaSurge(ctx context.Context, valkey *hyperv1
 }
 
 // runSurgeStep carries out one planned step and says when to come back.
-func (r *ValkeyReconciler) runSurgeStep(ctx context.Context, valkey *hyperv1.Valkey, step surgeStep, all []*valkeyNode,
+func (r *ValkeyReconciler) runSurgeStep(ctx context.Context, valkey *hyperv1.Valkey, step surgeStep, all []*cluster.Node,
 	sts, surgeSts *appsv1.StatefulSet, partition int32) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 	requeue := ctrl.Result{RequeueAfter: 3 * time.Second}
@@ -395,40 +388,39 @@ func (r *ValkeyReconciler) runSurgeStep(ctx context.Context, valkey *hyperv1.Val
 	case surgeWait:
 		logger.Info("surge rollout waiting", "reason", step.reason)
 	case surgeMeet:
-		if err := step.node.client.Do(ctx, step.node.client.B().ClusterMeet().Ip(step.peer.ip).
-			Port(int64(step.peer.port)).Build()).Error(); err != nil {
-			return ctrl.Result{}, fmt.Errorf("%s meeting %s: %w", step.node.name, step.peer.name, err)
+		if err := step.node.Meet(ctx, step.peer.IP, step.peer.Port); err != nil {
+			return ctrl.Result{}, fmt.Errorf("%s meeting %s: %w", step.node.Name, step.peer.Name, err)
 		}
-		logger.Info("surge: met", "node", step.node.name, "peer", step.peer.name)
+		logger.Info("surge: met", "node", step.node.Name, "peer", step.peer.Name)
 	case surgeReplicate:
-		if err := step.node.client.Do(ctx, step.node.client.B().ClusterReplicate().NodeId(step.peer.id).Build()).Error(); err != nil {
+		if err := step.node.Replicate(ctx, step.peer.ID); err != nil {
 			// The peer may not have gossiped to the node yet.
-			logger.Info("surge: replicate not accepted yet", "node", step.node.name, "primary", step.peer.name, "error", err.Error())
+			logger.Info("surge: replicate not accepted yet", "node", step.node.Name, "primary", step.peer.Name, "error", err.Error())
 			return requeue, nil
 		}
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Surge", "Rollout", "%s",
-			fmt.Sprintf("Configured %s as a replica of %s", step.node.name, step.peer.name))
+			fmt.Sprintf("Configured %s as a replica of %s", step.node.Name, step.peer.Name))
 	case surgeFailover:
-		if started, ok := r.failovers.get(valkey, step.node.name); ok && time.Since(started) < failoverTimeout {
-			logger.Info("surge: waiting for failover", "node", step.node.name)
+		if started, ok := r.failovers.get(valkey, step.node.Name); ok && time.Since(started) < failoverTimeout {
+			logger.Info("surge: waiting for failover", "node", step.node.Name)
 			return requeue, nil
 		} else if ok {
 			r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "FailoverTimeout", "Rollout", "%s",
-				fmt.Sprintf("Planned failover to %s did not complete within %s; retrying", step.node.name, failoverTimeout))
+				fmt.Sprintf("Planned failover to %s did not complete within %s; retrying", step.node.Name, failoverTimeout))
 		}
-		if err := step.node.client.Do(ctx, step.node.client.B().ClusterFailover().Build()).Error(); err != nil {
-			return ctrl.Result{}, fmt.Errorf("failing over to %s: %w", step.node.name, err)
+		if err := step.node.Failover(ctx); err != nil {
+			return ctrl.Result{}, fmt.Errorf("failing over to %s: %w", step.node.Name, err)
 		}
-		r.failovers.set(valkey, step.node.name)
+		r.failovers.set(valkey, step.node.Name)
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Failover", "Rollout", "%s",
-			fmt.Sprintf("Failing over to %s", step.node.name))
+			fmt.Sprintf("Failing over to %s", step.node.Name))
 	case surgeForget:
 		for _, n := range all {
-			if !n.connected || !n.knownIDs[step.id] || n.primary == step.id || n.id == step.id {
+			if !n.Connected || !n.KnownIDs[step.id] || n.Primary == step.id || n.ID == step.id {
 				continue
 			}
-			if err := n.client.Do(ctx, n.client.B().ClusterForget().NodeId(step.id).Build()).Error(); err != nil {
-				logger.Info("cluster forget failed", "node", n.name, "forget", step.id, "error", err.Error())
+			if err := n.Forget(ctx, step.id); err != nil {
+				logger.Info("cluster forget failed", "node", n.Name, "forget", step.id, "error", err.Error())
 			}
 		}
 		logger.Info("surge: forgot removed node", "id", step.id)
@@ -458,33 +450,32 @@ func (r *ValkeyReconciler) runSurgeStep(ctx context.Context, valkey *hyperv1.Val
 // surge pod j is an extra replica of shard j, the shards ordered by their
 // first slot. updated says which main pods run the new template, and
 // partition is the main StatefulSet's.
-func planReplicaSurge(main, surge []*valkeyNode, updated map[string]bool, partition int) surgeStep { // nolint:gocyclo
-	ownsSlots := func(v *valkeyNode) bool { return v.isPrimary() && len(v.slots) > 0 }
+func planReplicaSurge(main, surge []*cluster.Node, updated map[string]bool, partition int) surgeStep { // nolint:gocyclo
 	for j, m := range main {
-		if m == nil || !m.connected {
+		if m == nil || !m.Connected {
 			return waitFor("main pod %d is not reachable", j)
 		}
 	}
 	allUpdated := partition == 0
 	for _, m := range main {
-		if !updated[m.name] {
+		if !updated[m.Name] {
 			allUpdated = false
 		}
 	}
 	for j, s := range surge {
-		if s == nil || !s.connected {
+		if s == nil || !s.Connected {
 			return waitFor("surge pod %d is not reachable", j)
 		}
 	}
-	all := make([]*valkeyNode, 0, len(main)+len(surge))
+	all := make([]*cluster.Node, 0, len(main)+len(surge))
 	all = append(all, main...)
 	all = append(all, surge...)
 
 	// Every node and the first primary know each other; gossip spreads the
 	// rest.
-	var anchor *valkeyNode
+	var anchor *cluster.Node
 	for _, v := range all {
-		if ownsSlots(v) {
+		if v.OwnsSlots() {
 			anchor = v
 			break
 		}
@@ -492,7 +483,7 @@ func planReplicaSurge(main, surge []*valkeyNode, updated map[string]bool, partit
 	if anchor == nil {
 		return waitFor("no node owns slots")
 	}
-	knows := func(a, b *valkeyNode) bool { return a.knownIDs[b.id] || a.knownIPs[b.ip] }
+	knows := func(a, b *cluster.Node) bool { return a.KnownIDs[b.ID] || a.KnownIPs[b.IP] }
 	for _, v := range all {
 		if v == anchor {
 			continue
@@ -508,19 +499,19 @@ func planReplicaSurge(main, surge []*valkeyNode, updated map[string]bool, partit
 	// emptyDir has a new ID, and its old one would linger as a failed node.
 	live := map[string]bool{}
 	for _, v := range all {
-		live[v.id] = true
+		live[v.ID] = true
 	}
 	for _, v := range all {
-		for id := range v.knownIDs {
-			if !live[id] && id != v.primary {
+		for id := range v.KnownIDs {
+			if !live[id] && id != v.Primary {
 				return surgeStep{action: surgeForget, id: id}
 			}
 		}
 	}
 
-	primaries := make([]*valkeyNode, 0)
+	primaries := make([]*cluster.Node, 0)
 	for _, v := range all {
-		if ownsSlots(v) {
+		if v.OwnsSlots() {
 			primaries = append(primaries, v)
 		}
 	}
@@ -532,15 +523,15 @@ func planReplicaSurge(main, surge []*valkeyNode, updated map[string]bool, partit
 	// A main pod that came back empty joins the shard with the fewest main
 	// replicas.
 	for _, m := range main {
-		if !m.isPrimary() || ownsSlots(m) {
+		if !m.IsPrimary() || m.OwnsSlots() {
 			continue
 		}
-		var to *valkeyNode
+		var to *cluster.Node
 		least := 0
 		for _, p := range primaries {
 			n := 0
 			for _, o := range main {
-				if o.primary == p.id {
+				if o.Primary == p.ID {
 					n++
 				}
 			}
@@ -553,17 +544,17 @@ func planReplicaSurge(main, surge []*valkeyNode, updated map[string]bool, partit
 	// A surge pod an unplanned failover promoted hands its shard back to a
 	// main replica; surgeDelete never removes a primary.
 	for _, s := range surge {
-		if !ownsSlots(s) {
+		if !s.OwnsSlots() {
 			continue
 		}
 		if to := failoverCandidate(s, main, updated); to != nil {
 			return surgeStep{action: surgeFailover, node: to}
 		}
-		return waitFor("%s owns slots and has no synced main replica to fail back to", s.name)
+		return waitFor("%s owns slots and has no synced main replica to fail back to", s.Name)
 	}
 	if !allUpdated {
 		for j, s := range surge {
-			if s.primary != primaries[j].id {
+			if s.Primary != primaries[j].ID {
 				return surgeStep{action: surgeReplicate, node: s, peer: primaries[j]}
 			}
 		}
@@ -576,8 +567,8 @@ func planReplicaSurge(main, surge []*valkeyNode, updated map[string]bool, partit
 		syncing = main
 	}
 	for _, v := range syncing {
-		if !v.isPrimary() && !v.synced {
-			return waitFor("%s is still syncing", v.name)
+		if !v.IsPrimary() && !v.Synced {
+			return waitFor("%s is still syncing", v.Name)
 		}
 	}
 	if allUpdated {
@@ -588,10 +579,10 @@ func planReplicaSurge(main, surge []*valkeyNode, updated map[string]bool, partit
 }
 
 // firstSlot is the lowest slot a node owns.
-func firstSlot(v *valkeyNode) int {
-	first := clusterSlots
-	for _, r := range v.slots {
-		first = min(first, r.start)
+func firstSlot(v *cluster.Node) int {
+	first := cluster.Slots
+	for _, r := range v.Slots {
+		first = min(first, r.Start)
 	}
 	return first
 }

@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/cluster"
 	"hyperspike.io/valkey-operator/internal/resources"
 )
 
@@ -60,23 +61,6 @@ func TestMemberOfHost(t *testing.T) {
 		got, ok := g.memberOfHost(vk, host)
 		if got != want || ok != (want != "") {
 			t.Errorf("memberOfHost(%q) = %q, %t; want %q", host, got, ok, want)
-		}
-	}
-}
-
-func TestHostOf(t *testing.T) {
-	for addr, want := range map[string]string{
-		"10.0.0.1:6379@16379":                     "",
-		"10.0.0.1:6379@16379,cache-0.east.x":      "cache-0.east.x",
-		"10.0.0.1:6379@16379,cache-0.east.x,a=b":  "cache-0.east.x",
-		"10.0.0.1:6379@16379,,shard-id=abc":       "",
-		"10.0.0.1:6379@16379,shard-id=abc":        "",
-		"fd00::1:6379@16379,cache-1.west.x":       "cache-1.west.x",
-		":0@0":                                    "",
-		"10.0.0.1:6379@16379,cache-0.east.x,b=c,": "cache-0.east.x",
-	} {
-		if got := hostOf(addr); got != want {
-			t.Errorf("hostOf(%q) = %q, want %q", addr, got, want)
 		}
 	}
 }
@@ -132,13 +116,13 @@ func TestValkeyCommandForGlobal(t *testing.T) {
 
 func TestForeignPeers(t *testing.T) {
 	vk, _, g := testGlobal("east")
-	local := &valkeyNode{name: "cache-0", peers: map[string]*peerInfo{
-		"east1": {id: "east1", host: "cache-1.east.cache-headless.cache.svc.clusterset.local"},
-		"west0": {id: "west0", host: "cache-0.west.cache-headless.cache.svc.clusterset.local"},
-		"odd":   {id: "odd", host: "elsewhere.example"},
-		"bare":  {id: "bare"},
+	local := &cluster.Node{Name: "cache-0", Peers: map[string]*cluster.Peer{
+		"east1": {ID: "east1", Host: "cache-1.east.cache-headless.cache.svc.clusterset.local"},
+		"west0": {ID: "west0", Host: "cache-0.west.cache-headless.cache.svc.clusterset.local"},
+		"odd":   {ID: "odd", Host: "elsewhere.example"},
+		"bare":  {ID: "bare"},
 	}}
-	peers, members := g.foreignPeers(vk, []*valkeyNode{local})
+	peers, members := g.foreignPeers(vk, []*cluster.Node{local})
 	if _, ok := peers["east1"]; ok {
 		t.Error("a local node was reported as foreign")
 	}
@@ -153,40 +137,40 @@ func TestForeignPeers(t *testing.T) {
 
 	// A local node listed without its hostname (just restarted) is still
 	// local: it is known by its ID.
-	restarted := &valkeyNode{name: "cache-1", id: "east1r"}
-	local.peers["east1r"] = &peerInfo{id: "east1r", flags: []string{"master"}, slots: []slotRange{{0, 10}}}
-	peers, members = g.foreignPeers(vk, []*valkeyNode{local, restarted})
+	restarted := &cluster.Node{Name: "cache-1", ID: "east1r"}
+	local.Peers["east1r"] = &cluster.Peer{ID: "east1r", Flags: []string{"master"}, Slots: []cluster.SlotRange{{Start: 0, End: 10}}}
+	peers, members = g.foreignPeers(vk, []*cluster.Node{local, restarted})
 	if _, ok := peers["east1r"]; ok {
 		t.Errorf("a local node listed without a hostname was reported as foreign (member %q)", members["east1r"])
 	}
 }
 
 func TestCheckGlobalVersions(t *testing.T) {
-	if err := checkGlobalVersions([]*valkeyNode{{name: "a", majorVersion: 9}, {name: "b"}}); err != nil {
+	if err := checkGlobalVersions([]*cluster.Node{{Name: "a", MajorVersion: 9}, {Name: "b"}}); err != nil {
 		t.Errorf("Valkey 9 and unknown refused: %v", err)
 	}
-	if err := checkGlobalVersions([]*valkeyNode{{name: "a", majorVersion: 9}, {name: "b", majorVersion: 8}}); err == nil {
+	if err := checkGlobalVersions([]*cluster.Node{{Name: "a", MajorVersion: 9}, {Name: "b", MajorVersion: 8}}); err == nil {
 		t.Error("Valkey 8 accepted")
 	}
 }
 
 // primaryPeer is a primary of another member owning shard of 3.
-func primaryPeer(id string, shard int) *peerInfo {
-	return &peerInfo{id: id, host: id + ".east", flags: []string{"master"},
-		slots: []slotRange{shardSlotRange(shard, 3)}}
+func primaryPeer(id string, shard int) *cluster.Peer {
+	return &cluster.Peer{ID: id, Host: id + ".east", Flags: []string{"master"},
+		Slots: []cluster.SlotRange{cluster.ShardSlotRange(shard, 3)}}
 }
 
 func TestPlanSatellite(t *testing.T) {
-	peers := map[string]*peerInfo{
+	peers := map[string]*cluster.Peer{
 		"p0": primaryPeer("p0", 0),
 		"p1": primaryPeer("p1", 1),
 		"p2": primaryPeer("p2", 2),
 	}
-	nodes := []*valkeyNode{
-		{name: "cache-0", index: 0, primary: "p0"}, // already right
-		{name: "cache-1", index: 1},                // fresh
-		{name: "cache-2", index: 2, primary: "p0"}, // wrong shard
-		{name: "cache-3", index: 3},                // second copy of shard 0
+	nodes := []*cluster.Node{
+		{Name: "cache-0", Index: 0, Primary: "p0"}, // already right
+		{Name: "cache-1", Index: 1},                // fresh
+		{Name: "cache-2", Index: 2, Primary: "p0"}, // wrong shard
+		{Name: "cache-3", Index: 3},                // second copy of shard 0
 	}
 	plan, err := planSatellite(nodes, peers, 3)
 	if err != nil {
@@ -197,37 +181,37 @@ func TestPlanSatellite(t *testing.T) {
 		t.Fatalf("plan has %d moves, want %d", len(plan), len(want))
 	}
 	for n, p := range plan {
-		if want[n.name] != p.id {
-			t.Errorf("%s -> %s, want %s", n.name, p.id, want[n.name])
+		if want[n.Name] != p.ID {
+			t.Errorf("%s -> %s, want %s", n.Name, p.ID, want[n.Name])
 		}
 	}
 
-	peers["p1"].flags = []string{"master", "fail"}
+	peers["p1"].Flags = []string{"master", "fail"}
 	if _, err := planSatellite(nodes, peers, 3); err == nil || !strings.Contains(err.Error(), "shard 1") {
 		t.Errorf("failed primary: err = %v", err)
 	}
-	peers["p1"].flags = []string{"master"}
+	peers["p1"].Flags = []string{"master"}
 
-	owner := []*valkeyNode{{name: "cache-0", slots: []slotRange{{0, 10}}}}
+	owner := []*cluster.Node{{Name: "cache-0", Slots: []cluster.SlotRange{{Start: 0, End: 10}}}}
 	if _, err := planSatellite(owner, peers, 3); !errors.Is(err, errClusterNotReady) || !strings.Contains(err.Error(), "owns slots") {
 		t.Errorf("slot-owning satellite node: err = %v, want a not-ready wait for the fail-back", err)
 	}
 }
 
 func TestPlanHomeForeign(t *testing.T) {
-	peers := map[string]*peerInfo{
+	peers := map[string]*cluster.Peer{
 		"w0":  primaryPeer("w0", 0),
 		"w1":  primaryPeer("w1", 1),
-		"rep": {id: "rep", flags: []string{"slave"}, primary: "x"},
+		"rep": {ID: "rep", Flags: []string{"slave"}, Primary: "x"},
 	}
 	claims := map[string]homeClaim{"w0": {"west", 1, "east"}, "w1": {"west", 1, "east"}}
-	nodes := []*valkeyNode{
-		{name: "cache-0", index: 0, primary: "w0", synced: true, replOffset: 10},
-		{name: "cache-3", index: 3, primary: "w0", synced: true, replOffset: 20},
-		{name: "cache-1", index: 1, primary: "w1", synced: false},
+	nodes := []*cluster.Node{
+		{Name: "cache-0", Index: 0, Primary: "w0", Synced: true, ReplOffset: 10},
+		{Name: "cache-3", Index: 3, Primary: "w0", Synced: true, ReplOffset: 20},
+		{Name: "cache-1", Index: 1, Primary: "w1", Synced: false},
 	}
 	plan := planHomeForeign(nodes, peers, claims, false)
-	if len(plan.back) != 1 || plan.back[0].name != "cache-3" {
+	if len(plan.back) != 1 || plan.back[0].Name != "cache-3" {
 		t.Errorf("back = %v, want the most up-to-date replica cache-3", plan.back)
 	}
 	if len(plan.missing) != 1 || plan.missing[0] != "w1.east" {
@@ -240,19 +224,19 @@ func TestPlanHomeForeign(t *testing.T) {
 	// A healthy primary whose member's epoch can't be read is not touched:
 	// that member may hold a newer copy of the spec.
 	plan = planHomeForeign(nodes, peers, map[string]homeClaim{"w1": claims["w1"]}, false)
-	if len(plan.back) != 0 || len(plan.unknown) != 1 || plan.unknown[0] != peers["w0"].host {
+	if len(plan.back) != 0 || len(plan.unknown) != 1 || plan.unknown[0] != peers["w0"].Host {
 		t.Errorf("unknown epoch: plan = %+v, want w0 held", plan)
 	}
 
 	// Outside a promotion a failing foreign primary is left to Valkey's
 	// election: a plain FAILOVER would be refused, and TAKEOVER is only for
 	// a promotion.
-	peers["w0"].flags = []string{"master", "fail?"}
+	peers["w0"].Flags = []string{"master", "fail?"}
 	plan = planHomeForeign(nodes, peers, claims, false)
 	if len(plan.back)+len(plan.takeover) != 0 {
 		t.Errorf("plan = %+v, want nothing sent to a failing primary's replicas", plan)
 	}
-	if len(plan.failing) != 1 || plan.failing[0] != peers["w0"].host {
+	if len(plan.failing) != 1 || plan.failing[0] != peers["w0"].Host {
 		t.Errorf("failing = %v, want w0", plan.failing)
 	}
 
@@ -260,7 +244,7 @@ func TestPlanHomeForeign(t *testing.T) {
 	// operator still reads is a brief delay: a plain FAILOVER keeps its
 	// writes.
 	plan = planHomeForeign(nodes, peers, claims, true)
-	if len(plan.takeover) != 0 || len(plan.back) != 1 || plan.back[0].name != "cache-3" {
+	if len(plan.takeover) != 0 || len(plan.back) != 1 || plan.back[0].Name != "cache-3" {
 		t.Errorf("reachable fail?: plan = %+v, want a plain FAILOVER to cache-3", plan)
 	}
 
@@ -268,16 +252,16 @@ func TestPlanHomeForeign(t *testing.T) {
 	// replica takes it over, link down or not, and no epoch is needed from a
 	// member that is gone. With every primary in the home, a dead home never
 	// gets past fail?.
-	nodes[0].synced, nodes[1].synced = false, false
+	nodes[0].Synced, nodes[1].Synced = false, false
 	plan = planHomeForeign(nodes, peers, map[string]homeClaim{}, true)
-	if len(plan.takeover) != 1 || plan.takeover[0].name != "cache-3" {
+	if len(plan.takeover) != 1 || plan.takeover[0].Name != "cache-3" {
 		t.Errorf("unreachable fail?: takeover = %v, want cache-3", plan.takeover)
 	}
 
 	// The same once the cluster agrees it failed.
-	peers["w0"].flags = []string{"master", "fail"}
+	peers["w0"].Flags = []string{"master", "fail"}
 	plan = planHomeForeign(nodes, peers, map[string]homeClaim{}, true)
-	if len(plan.takeover) != 1 || plan.takeover[0].name != "cache-3" {
+	if len(plan.takeover) != 1 || plan.takeover[0].Name != "cache-3" {
 		t.Errorf("takeover = %v, want cache-3", plan.takeover)
 	}
 	if len(plan.failing) != 0 {
@@ -286,10 +270,10 @@ func TestPlanHomeForeign(t *testing.T) {
 
 	// A member that answers with no claim (an operator without home epochs)
 	// can't announce a newer home: its shard fails back.
-	peers["w0"].flags = []string{"master"}
-	nodes[0].synced, nodes[1].synced = true, true
+	peers["w0"].Flags = []string{"master"}
+	nodes[0].Synced, nodes[1].Synced = true, true
 	plan = planHomeForeign(nodes, peers, map[string]homeClaim{"w0": {}, "w1": claims["w1"]}, false)
-	if len(plan.back) != 1 || plan.back[0].name != "cache-3" || len(plan.unknown) != 0 {
+	if len(plan.back) != 1 || plan.back[0].Name != "cache-3" || len(plan.unknown) != 0 {
 		t.Errorf("empty claim: plan = %+v, want w0 failed back", plan)
 	}
 }
@@ -378,13 +362,13 @@ func TestFencedHome(t *testing.T) {
 		t.Errorf("effectiveHome = %s, want none", g.effectiveHome())
 	}
 	r := &ValkeyReconciler{}
-	err := r.meetHome(context.Background(), vk, g, []*valkeyNode{{name: "cache-0"}})
+	err := r.meetHome(context.Background(), vk, g, []*cluster.Node{{Name: "cache-0"}})
 	if !errors.Is(err, errClusterNotReady) || !strings.Contains(err.Error(), "disagree") {
 		t.Errorf("meetHome = %v, want a wait for the members to agree", err)
 	}
 	// Fenced, and the newest epoch names this member: it meets no one.
 	g.announcedHome = "east"
-	err = r.meetHome(context.Background(), vk, g, []*valkeyNode{{name: "cache-0"}})
+	err = r.meetHome(context.Background(), vk, g, []*cluster.Node{{Name: "cache-0"}})
 	if !errors.Is(err, errClusterNotReady) || !strings.Contains(err.Error(), "stale") {
 		t.Errorf("meetHome = %v, want a wait for the spec to catch up", err)
 	}
@@ -416,23 +400,23 @@ func TestPromoting(t *testing.T) {
 }
 
 func TestCoversAllSlotsWithForeign(t *testing.T) {
-	local := []*valkeyNode{{name: "cache-0", slots: []slotRange{{0, 8191}}}}
-	foreign := map[string]*peerInfo{
-		"w0": {id: "w0", flags: []string{"master"}, slots: []slotRange{{8192, clusterSlots - 1}}},
+	local := []*cluster.Node{{Name: "cache-0", Slots: []cluster.SlotRange{{Start: 0, End: 8191}}}}
+	foreign := map[string]*cluster.Peer{
+		"w0": {ID: "w0", Flags: []string{"master"}, Slots: []cluster.SlotRange{{Start: 8192, End: cluster.Slots - 1}}},
 	}
 	if !coversAllSlotsWithForeign(local, foreign) {
 		t.Error("local and foreign primaries own every slot, want covered")
 	}
-	foreign["w0"].slots = []slotRange{{8192, 10000}}
+	foreign["w0"].Slots = []cluster.SlotRange{{Start: 8192, End: 10000}}
 	if coversAllSlotsWithForeign(local, foreign) {
 		t.Error("slots 10001+ are owned by no reachable node, want not covered")
 	}
 }
 
 func TestOwnsSlotsInView(t *testing.T) {
-	nodes := []*valkeyNode{
-		{name: "cache-0", peers: map[string]*peerInfo{"old": {id: "old", slots: []slotRange{{0, 10}}}}},
-		{name: "cache-1", peers: map[string]*peerInfo{"gone": {id: "gone"}}},
+	nodes := []*cluster.Node{
+		{Name: "cache-0", Peers: map[string]*cluster.Peer{"old": {ID: "old", Slots: []cluster.SlotRange{{Start: 0, End: 10}}}}},
+		{Name: "cache-1", Peers: map[string]*cluster.Peer{"gone": {ID: "gone"}}},
 	}
 	if !ownsSlotsInView(nodes, "old") {
 		t.Error("old owns slots in cache-0's view")
@@ -447,11 +431,11 @@ func TestClaimTargets(t *testing.T) {
 	g.Spec.Members = append(g.Spec.Members, hyperv1.GlobalMember{Name: "north", Seeds: []string{"10.3.0.1:6379"}},
 		hyperv1.GlobalMember{Name: "south"})
 	gc := &globalContext{spec: g.Spec, member: "east"}
-	foreign := map[string]*peerInfo{
-		"w0": {id: "w0", ip: "10.2.0.1", flags: []string{"slave"}},
-		"w1": {id: "w1", ip: "10.2.0.2", flags: []string{"slave", "fail?"}},
-		"x":  {id: "x", ip: "10.9.0.1", flags: []string{"master"}},
-		"s0": {id: "s0", ip: "10.4.0.1", flags: []string{"master", "fail"}},
+	foreign := map[string]*cluster.Peer{
+		"w0": {ID: "w0", IP: "10.2.0.1", Flags: []string{"slave"}},
+		"w1": {ID: "w1", IP: "10.2.0.2", Flags: []string{"slave", "fail?"}},
+		"x":  {ID: "x", IP: "10.9.0.1", Flags: []string{"master"}},
+		"s0": {ID: "s0", IP: "10.4.0.1", Flags: []string{"master", "fail"}},
 	}
 	members := map[string]string{"w0": "west", "w1": "west", "x": "", "s0": "south"}
 	got := gc.claimTargets(vk, foreign, members)
@@ -482,14 +466,14 @@ func globalStatus(t *testing.T, c client.Client) hyperv1.ValkeyGlobalStatus {
 
 func TestReconcileHomeForeignPromotion(t *testing.T) {
 	ctx := context.Background()
-	local := []*valkeyNode{{name: "cache-0", index: 0, primary: "e0"}}
+	local := []*cluster.Node{{Name: "cache-0", Index: 0, Primary: "e0"}}
 
 	// A promotion with a shard that has no local replica does nothing.
 	r, c, g, vk := serviceExportFixture(t, false)
 	g.spec.Home, g.spec.HomeEpoch, g.member = "west", 2, "west"
-	peers := map[string]*peerInfo{
-		"e0": {id: "e0", host: "cache-0.east", flags: []string{"master", "fail"}, slots: []slotRange{{0, 5460}}},
-		"e1": {id: "e1", host: "cache-1.east", flags: []string{"master", "fail"}, slots: []slotRange{{5461, 10922}}},
+	peers := map[string]*cluster.Peer{
+		"e0": {ID: "e0", Host: "cache-0.east", Flags: []string{"master", "fail"}, Slots: []cluster.SlotRange{{Start: 0, End: 5460}}},
+		"e1": {ID: "e1", Host: "cache-1.east", Flags: []string{"master", "fail"}, Slots: []cluster.SlotRange{{Start: 5461, End: 10922}}},
 	}
 	err := r.reconcileHomeForeign(ctx, vk, g, local, peers, nil)
 	if !errors.Is(err, errClusterNotReady) || !strings.Contains(err.Error(), "cache-1.east") {
@@ -505,7 +489,7 @@ func TestReconcileHomeForeignPromotion(t *testing.T) {
 	}
 
 	// Once no other member owns slots, the epoch is recorded.
-	err = r.reconcileHomeForeign(ctx, vk, g, local, map[string]*peerInfo{}, nil)
+	err = r.reconcileHomeForeign(ctx, vk, g, local, map[string]*cluster.Peer{}, nil)
 	if err != nil {
 		t.Fatalf("no foreign owners: %v", err)
 	}
@@ -526,7 +510,7 @@ func TestReconcileHomeForeignPromotion(t *testing.T) {
 	}
 
 	// A healthy foreign primary with no readable epoch is held.
-	peers["e0"].flags = []string{"master"}
+	peers["e0"].Flags = []string{"master"}
 	err = r.reconcileHomeForeign(ctx, vk, g, local, peers, nil)
 	if !errors.Is(err, errClusterNotReady) || !strings.Contains(err.Error(), "can't be read") {
 		t.Errorf("unknown epoch: err = %v", err)
@@ -570,28 +554,16 @@ func TestGlobalKnownNodesOK(t *testing.T) {
 	}
 }
 
-func TestClusterKnownNodes(t *testing.T) {
-	if n := clusterKnownNodes("cluster_state:ok\r\ncluster_known_nodes:6\r\n"); n != 6 {
-		t.Errorf("got %d", n)
-	}
-	if n := clusterKnownNodes("cluster_state:ok\r\n"); n != -1 {
-		t.Errorf("got %d", n)
-	}
-	if ok, _ := clusterHealthy("cluster_state:ok\ncluster_slots_assigned:16384\ncluster_known_nodes:9\n", -1); !ok {
-		t.Error("negative expected count still checked")
-	}
-}
-
 func TestMemberStatuses(t *testing.T) {
 	_, _, g := testGlobal("east")
-	local := []*valkeyNode{
-		{name: "cache-0", flags: []string{"myself", "master"}, slots: []slotRange{{0, 5460}}},
-		{name: "cache-1", flags: []string{"myself", "slave"}},
+	local := []*cluster.Node{
+		{Name: "cache-0", Flags: []string{"myself", "master"}, Slots: []cluster.SlotRange{{Start: 0, End: 5460}}},
+		{Name: "cache-1", Flags: []string{"myself", "slave"}},
 	}
-	foreign := map[string]*peerInfo{
-		"w0":  {id: "w0", flags: []string{"slave"}},
-		"w1":  {id: "w1", flags: []string{"slave", "fail"}},
-		"odd": {id: "odd", flags: []string{"master"}},
+	foreign := map[string]*cluster.Peer{
+		"w0":  {ID: "w0", Flags: []string{"slave"}},
+		"w1":  {ID: "w1", Flags: []string{"slave", "fail"}},
+		"odd": {ID: "odd", Flags: []string{"master"}},
 	}
 	members := map[string]string{"w0": "west", "w1": "west", "odd": ""}
 	got := g.memberStatuses(local, foreign, members)
@@ -607,7 +579,7 @@ func TestMemberStatuses(t *testing.T) {
 			t.Errorf("member %d = %+v, want %+v", i, got[i], want[i])
 		}
 	}
-	foreign["w0"].flags = []string{"slave", "fail?"}
+	foreign["w0"].Flags = []string{"slave", "fail?"}
 	if got := g.memberStatuses(local, foreign, members); got[1].Reachable {
 		t.Error("west reachable with every node failing")
 	}

@@ -13,6 +13,7 @@ import (
 	"k8s.io/client-go/tools/events"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/cluster"
 )
 
 // TestHomeEpochDocker runs the home epoch transport against two real Valkey
@@ -31,7 +32,7 @@ func TestHomeEpochDocker(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	start := func(member string) (string, *valkeyNode) {
+	start := func(member string) (string, *cluster.Node) {
 		t.Helper()
 		name := fmt.Sprintf("vk-home-epoch-%s-%d", member, time.Now().UnixNano())
 		t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", name).Run() })
@@ -50,7 +51,7 @@ func TestHomeEpochDocker(t *testing.T) {
 			vc, err := valkeyClient.NewClient(valkeyClient.ClientOption{InitAddress: []string{addr}, ForceSingleClient: true, DisableCache: true})
 			if err == nil && vc.Do(ctx, vc.B().Ping().Build()).Error() == nil {
 				t.Cleanup(vc.Close)
-				return addr, &valkeyNode{name: member + "-0", client: vc, connected: true}
+				return addr, &cluster.Node{Name: member + "-0", Conn: cluster.NewConn(vc, func() {}), Connected: true}
 			}
 			if vc != nil {
 				vc.Close()
@@ -76,8 +77,8 @@ func TestHomeEpochDocker(t *testing.T) {
 	// Both copies agree: east is the home.
 	eastVK, east := member("east", "east", 1)
 	westVK, west := member("west", "east", 1)
-	r.reconcileHomeEpoch(ctx, westVK, west, []*valkeyNode{westNode}, nil, nil)
-	r.reconcileHomeEpoch(ctx, eastVK, east, []*valkeyNode{eastNode}, nil, nil)
+	r.reconcileHomeEpoch(ctx, westVK, west, []*cluster.Node{westNode}, nil, nil)
+	r.reconcileHomeEpoch(ctx, eastVK, east, []*cluster.Node{eastNode}, nil, nil)
 	if !east.home() || west.home() {
 		t.Fatalf("agreed: east home %t, west home %t", east.home(), west.home())
 	}
@@ -88,8 +89,8 @@ func TestHomeEpochDocker(t *testing.T) {
 	// West is promoted while east's copy stays behind: east is fenced and
 	// follows west.
 	westVK, west = member("west", "west", 2)
-	r.reconcileHomeEpoch(ctx, westVK, west, []*valkeyNode{westNode}, nil, nil)
-	r.reconcileHomeEpoch(ctx, eastVK, east, []*valkeyNode{eastNode}, nil, nil)
+	r.reconcileHomeEpoch(ctx, westVK, west, []*cluster.Node{westNode}, nil, nil)
+	r.reconcileHomeEpoch(ctx, eastVK, east, []*cluster.Node{eastNode}, nil, nil)
 	if !west.home() {
 		t.Error("west, promoted, is not the home")
 	}
@@ -99,7 +100,7 @@ func TestHomeEpochDocker(t *testing.T) {
 
 	// East's copy catches up: it is a satellite, no longer fenced.
 	eastVK, east = member("east", "west", 2)
-	r.reconcileHomeEpoch(ctx, eastVK, east, []*valkeyNode{eastNode}, nil, nil)
+	r.reconcileHomeEpoch(ctx, eastVK, east, []*cluster.Node{eastNode}, nil, nil)
 	if east.home() || east.fenced {
 		t.Errorf("updated east: home %t fenced %t", east.home(), east.fenced)
 	}

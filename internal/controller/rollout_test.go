@@ -8,6 +8,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/cluster"
 	"hyperspike.io/valkey-operator/internal/resources"
 )
 
@@ -68,51 +69,51 @@ func TestHoldRollout(t *testing.T) {
 }
 
 func TestFailoverCandidate(t *testing.T) {
-	primary := &valkeyNode{id: "p", name: "v-0", index: 0, connected: true, flags: []string{"master"}}
-	replica := func(name string, index int, offset int64, synced bool) *valkeyNode {
-		return &valkeyNode{id: name, name: name, index: index, connected: true, flags: []string{"slave"},
-			primary: "p", replOffset: offset, synced: synced}
+	primary := &cluster.Node{ID: "p", Name: "v-0", Index: 0, Connected: true, Flags: []string{"master"}}
+	replica := func(name string, index int, offset int64, synced bool) *cluster.Node {
+		return &cluster.Node{ID: name, Name: name, Index: index, Connected: true, Flags: []string{"slave"},
+			Primary: "p", ReplOffset: offset, Synced: synced}
 	}
 
 	// 0 replicas: nothing to hand over to.
-	if got := failoverCandidate(primary, []*valkeyNode{primary}, nil); got != nil {
-		t.Fatalf("no replicas: got %s", got.name)
+	if got := failoverCandidate(primary, []*cluster.Node{primary}, nil); got != nil {
+		t.Fatalf("no replicas: got %s", got.Name)
 	}
 
 	// 1 replica: it is chosen once synced, never before.
 	r1 := replica("v-3", 3, 100, false)
-	if got := failoverCandidate(primary, []*valkeyNode{primary, r1}, nil); got != nil {
+	if got := failoverCandidate(primary, []*cluster.Node{primary, r1}, nil); got != nil {
 		t.Fatalf("unsynced replica chosen")
 	}
-	r1.synced = true
-	if got := failoverCandidate(primary, []*valkeyNode{primary, r1}, nil); got != r1 {
+	r1.Synced = true
+	if got := failoverCandidate(primary, []*cluster.Node{primary, r1}, nil); got != r1 {
 		t.Fatalf("1 replica: got %v", got)
 	}
-	r1.connected = false
-	if got := failoverCandidate(primary, []*valkeyNode{primary, r1}, nil); got != nil {
+	r1.Connected = false
+	if got := failoverCandidate(primary, []*cluster.Node{primary, r1}, nil); got != nil {
 		t.Fatalf("unreachable replica chosen")
 	}
-	r1.connected = true
+	r1.Connected = true
 
 	// 2 replicas: an updated one wins over a further-ahead one, then the
 	// offset decides, then the ordinal.
 	r2 := replica("v-6", 6, 200, true)
-	nodes := make([]*valkeyNode, 0, 4)
+	nodes := make([]*cluster.Node, 0, 4)
 	nodes = append(nodes, primary, r1, r2)
 	if got := failoverCandidate(primary, nodes, map[string]bool{"v-3": true}); got != r1 {
-		t.Fatalf("updated replica: got %s", got.name)
+		t.Fatalf("updated replica: got %s", got.Name)
 	}
 	if got := failoverCandidate(primary, nodes, nil); got != r2 {
-		t.Fatalf("highest offset: got %s", got.name)
+		t.Fatalf("highest offset: got %s", got.Name)
 	}
-	r2.replOffset = 100
+	r2.ReplOffset = 100
 	if got := failoverCandidate(primary, nodes, nil); got != r1 {
-		t.Fatalf("lowest ordinal: got %s", got.name)
+		t.Fatalf("lowest ordinal: got %s", got.Name)
 	}
 
 	// A replica of another primary is never chosen.
 	other := replica("v-4", 4, 900, true)
-	other.primary = "q"
+	other.Primary = "q"
 	if got := failoverCandidate(primary, append(nodes, other), nil); got == other {
 		t.Fatalf("replica of another shard chosen")
 	}
@@ -169,13 +170,6 @@ func TestRetentionPolicyDropped(t *testing.T) {
 	v.Generation = 4
 	if retentionPolicyDropped(v) {
 		t.Fatal("new generation: want false")
-	}
-}
-
-func TestInfoFields(t *testing.T) {
-	f := infoFields("# Replication\r\nrole:slave\r\nmaster_link_status:up\r\nmaster_sync_in_progress:0\r\n")
-	if f["role"] != "slave" || f["master_link_status"] != "up" || f["master_sync_in_progress"] != "0" {
-		t.Fatalf("got %v", f)
 	}
 }
 

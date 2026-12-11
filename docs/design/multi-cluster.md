@@ -190,7 +190,7 @@ operator already works:
 * Nodes announce their pod IPs, as today (`clusterPreferredEndpointType: ip`).
   No `cluster-announce-ip` needed.
 * `CLUSTER MEET <remote pod IP>` works directly, and so does the existing
-  "peer moved, meet it at its new address" repair in `initCluster`.
+  "peer moved, meet it at its new address" repair in `PlanMeets`.
 * Seeds: either remote pod IPs, or (better) names served by Cilium's MCS-API
   support, `*.clusterset.local`. Cilium's global-service annotation
   (`service.cilium.io/global`) load-balances a ClusterIP across clusters. That
@@ -242,8 +242,8 @@ refuses:
   pod's address to `valkey-server` as `--cluster-announce-ip` and
   `--replica-announce-ip`, so a restarted node never gossips its pod IP.
 * **Addresses.** Nodes are listed under their LoadBalancer IPs, so the
-  pod-IP checks (`staleAddress` in the MEET loop and `clusterConverged`,
-  `balanceNodes`) are skipped, as for `externalAccess` LoadBalancer. The
+  pod-IP checks (`StaleAddress` in `PlanMeets` and `Converged`) are
+  skipped, as for `externalAccess` LoadBalancer. The
   operator reaches other members' nodes (claims, FORGET) at the address
   they are listed under, which is their LoadBalancer IP.
 * **Seeds** are required on every member (a CEL rule): the clusterset names
@@ -269,8 +269,8 @@ route pod IPs).
 ## Controller changes
 
 The biggest change: today the reconciler treats **every node ID that no local
-pod has as stale** and forgets it (`initCluster`: `liveIDs`/`stale`). It also
-expects `cluster_known_nodes == podCount` (`checkState`/`clusterHealthy`). A
+pod has as stale** and forgets it (`replaceVanished`, `StaleIDs`). It also
+expects `cluster_known_nodes == podCount` (`checkHealth`, `Snapshot.Unhealthy`). A
 naive member would forget the other regions on its first reconcile.
 
 ### Identifying foreign nodes

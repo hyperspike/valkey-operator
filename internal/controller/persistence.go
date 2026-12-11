@@ -431,7 +431,7 @@ func prepareNodes(ctx context.Context, clients map[string]valkeyClient.Client, d
 }
 
 // persistenceClients connects to every pod of the cluster. With want >= 0 it
-// requires exactly that many pods. The caller closes the clients.
+// requires exactly that many pods.
 func (r *ValkeyReconciler) persistenceClients(ctx context.Context, valkey *hyperv1.Valkey, want int) (map[string]valkeyClient.Client, error) {
 	podList := &corev1.PodList{}
 	if err := r.List(ctx, podList, client.InNamespace(valkey.Namespace), client.MatchingLabels(resources.SelectorLabels(valkey))); err != nil {
@@ -446,23 +446,15 @@ func (r *ValkeyReconciler) persistenceClients(ctx context.Context, valkey *hyper
 	clients := make(map[string]valkeyClient.Client, len(podList.Items))
 	for _, pod := range podList.Items {
 		if pod.Status.PodIP == "" || pod.DeletionTimestamp != nil {
-			closeClients(clients)
 			return nil, notReadyf("persistence: pod %s is not running", pod.Name)
 		}
 		vc, err := r.getClient(ctx, valkey, fmt.Sprintf("%s:%d", pod.Status.PodIP, resources.ValkeyPort))
 		if err != nil {
-			closeClients(clients)
 			return nil, notReadyf("persistence: connecting to %s: %v", pod.Name, err)
 		}
 		clients[pod.Name] = vc
 	}
 	return clients, nil
-}
-
-func closeClients(clients map[string]valkeyClient.Client) {
-	for _, vc := range clients {
-		vc.Close()
-	}
 }
 
 // initPersistenceStatus fills in status.persistence the first time
@@ -515,7 +507,6 @@ func (r *ValkeyReconciler) initPersistenceStatus(ctx context.Context, valkey *hy
 				"reading the nodes' current persistence settings: "+err.Error())
 			return err
 		}
-		defer closeClients(clients)
 		var current *hyperv1.PersistenceSpec
 		for name, vc := range clients {
 			live, err := getLivePersistence(ctx, vc)
@@ -660,7 +651,6 @@ func (r *ValkeyReconciler) reconcilePersistence(ctx context.Context, valkey *hyp
 	if err != nil {
 		return err
 	}
-	defer closeClients(clients)
 
 	// Phase one, and again at the start of phase two.
 	waiting, err := prepareNodes(ctx, clients, desired, sw)

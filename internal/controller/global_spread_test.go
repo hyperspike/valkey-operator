@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/cluster"
 	"hyperspike.io/valkey-operator/internal/resources"
 )
 
@@ -50,20 +51,20 @@ func TestPlanSpread(t *testing.T) {
 	// West's view: shard 2 belongs to west, but an election left it on
 	// east's e2, which west's cache-2 replicates and has caught up with.
 	g := spreadGlobal("west")
-	foreign := map[string]*peerInfo{
+	foreign := map[string]*cluster.Peer{
 		"e0": primaryPeer("e0", 0),
 		"n1": primaryPeer("n1", 1),
 		"e2": primaryPeer("e2", 2),
 	}
-	nodes := []*valkeyNode{
-		{id: "w0", name: "cache-0", index: 0, primary: "e0", synced: true}, // right
-		{id: "w1", name: "cache-1", index: 1},                              // fresh
-		{id: "w2", name: "cache-2", index: 2, primary: "e2", synced: true}, // belongs here
-		{id: "w3", name: "cache-3", index: 3, primary: "n1"},               // wrong shard
+	nodes := []*cluster.Node{
+		{ID: "w0", Name: "cache-0", Index: 0, Primary: "e0", Synced: true}, // right
+		{ID: "w1", Name: "cache-1", Index: 1},                              // fresh
+		{ID: "w2", Name: "cache-2", Index: 2, Primary: "e2", Synced: true}, // belongs here
+		{ID: "w3", Name: "cache-3", Index: 3, Primary: "n1"},               // wrong shard
 	}
 	claims := map[string]homeClaim{"e2": {"east", 1, "east"}}
 	plan := planSpread(g, nodes, clusterPeers(nodes, foreign), claims, 3)
-	if len(plan.failover) != 1 || plan.failover[0].name != "cache-2" {
+	if len(plan.failover) != 1 || plan.failover[0].Name != "cache-2" {
 		t.Errorf("failover = %v, want cache-2", plan.failover)
 	}
 	want := map[string]string{"cache-1": "n1", "cache-3": "e0"}
@@ -71,8 +72,8 @@ func TestPlanSpread(t *testing.T) {
 		t.Errorf("replicate = %v, want %v", plan.replicate, want)
 	}
 	for n, p := range plan.replicate {
-		if want[n.name] != p.id {
-			t.Errorf("%s -> %s, want %s", n.name, p.id, want[n.name])
+		if want[n.Name] != p.ID {
+			t.Errorf("%s -> %s, want %s", n.Name, p.ID, want[n.Name])
 		}
 	}
 	if len(plan.waiting) != 0 {
@@ -86,12 +87,12 @@ func TestPlanSpread(t *testing.T) {
 	}
 
 	// Not synced yet: wait for it.
-	nodes[2].synced = false
+	nodes[2].Synced = false
 	plan = planSpread(g, nodes, clusterPeers(nodes, foreign), claims, 3)
 	if len(plan.failover) != 0 || len(plan.waiting) != 1 || !strings.Contains(plan.waiting[0], "not a synced replica") {
 		t.Errorf("unsynced: plan = %+v", plan)
 	}
-	nodes[2].synced = true
+	nodes[2].Synced = true
 
 	// Fenced: no shard moves, replicas are still pointed right.
 	g.fenced = true
@@ -102,18 +103,18 @@ func TestPlanSpread(t *testing.T) {
 	g.fenced = false
 
 	// A failing primary is left to Valkey's election.
-	foreign["e2"].flags = []string{"master", "fail"}
+	foreign["e2"].Flags = []string{"master", "fail"}
 	plan = planSpread(g, nodes, clusterPeers(nodes, foreign), claims, 3)
 	if len(plan.failover) != 0 || len(plan.waiting) != 1 || !strings.Contains(plan.waiting[0], "shard 2 has no healthy primary") {
 		t.Errorf("failing: plan = %+v", plan)
 	}
-	foreign["e2"].flags = []string{"master"}
+	foreign["e2"].Flags = []string{"master"}
 
 	// A local node that owns slots (west's own shard) is left alone, and
 	// a shard that is already home needs nothing.
-	foreign["e2"].slots = nil
-	foreign["e2"].flags = []string{"slave"}
-	nodes[2].slots, nodes[2].flags, nodes[2].primary = []slotRange{shardSlotRange(2, 3)}, []string{"master"}, ""
+	foreign["e2"].Slots = nil
+	foreign["e2"].Flags = []string{"slave"}
+	nodes[2].Slots, nodes[2].Flags, nodes[2].Primary = []cluster.SlotRange{cluster.ShardSlotRange(2, 3)}, []string{"master"}, ""
 	plan = planSpread(g, nodes, clusterPeers(nodes, foreign), claims, 3)
 	if len(plan.failover) != 0 || len(plan.waiting) != 0 {
 		t.Errorf("settled: plan = %+v", plan)
@@ -127,44 +128,44 @@ func TestPlanSpreadLocalPrimary(t *testing.T) {
 	// East's shard 0 is on its own cache-3 (a preStop failover): it moves
 	// to cache-0, the pod it belongs on, with no claim needed.
 	g := spreadGlobal("east")
-	nodes := []*valkeyNode{
-		{id: "e0", name: "cache-0", index: 0, primary: "e3", synced: true},
-		{id: "e3", name: "cache-3", index: 3, flags: []string{"master"}, slots: []slotRange{shardSlotRange(0, 3)}},
+	nodes := []*cluster.Node{
+		{ID: "e0", Name: "cache-0", Index: 0, Primary: "e3", Synced: true},
+		{ID: "e3", Name: "cache-3", Index: 3, Flags: []string{"master"}, Slots: []cluster.SlotRange{cluster.ShardSlotRange(0, 3)}},
 	}
-	foreign := map[string]*peerInfo{"n1": primaryPeer("n1", 1), "w2": primaryPeer("w2", 2)}
+	foreign := map[string]*cluster.Peer{"n1": primaryPeer("n1", 1), "w2": primaryPeer("w2", 2)}
 	plan := planSpread(g, nodes, clusterPeers(nodes, foreign), nil, 3)
-	if len(plan.failover) != 1 || plan.failover[0].name != "cache-0" {
+	if len(plan.failover) != 1 || plan.failover[0].Name != "cache-0" {
 		t.Errorf("failover = %v, want cache-0", plan.failover)
 	}
 }
 
 func TestSlotsAssigned(t *testing.T) {
-	if slotsAssigned([]*valkeyNode{{name: "cache-0"}}, map[string]*peerInfo{"x": {id: "x", flags: []string{"master"}}}) {
+	if slotsAssigned([]*cluster.Node{{Name: "cache-0"}}, map[string]*cluster.Peer{"x": {ID: "x", Flags: []string{"master"}}}) {
 		t.Error("no node owns slots")
 	}
-	if !slotsAssigned(nil, map[string]*peerInfo{"x": primaryPeer("x", 0)}) {
+	if !slotsAssigned(nil, map[string]*cluster.Peer{"x": primaryPeer("x", 0)}) {
 		t.Error("a foreign primary owns slots")
 	}
-	if !slotsAssigned([]*valkeyNode{{name: "cache-0", slots: []slotRange{{0, 1}}}}, nil) {
+	if !slotsAssigned([]*cluster.Node{{Name: "cache-0", Slots: []cluster.SlotRange{{Start: 0, End: 1}}}}, nil) {
 		t.Error("a local node owns slots")
 	}
 }
 
 func TestForeignOwnsSlots(t *testing.T) {
-	if foreignOwnsSlots(map[string]*peerInfo{"x": {id: "x", flags: []string{"master"}}}) {
+	if foreignOwnsSlots(map[string]*cluster.Peer{"x": {ID: "x", Flags: []string{"master"}}}) {
 		t.Error("no foreign primary owns slots")
 	}
-	if !foreignOwnsSlots(map[string]*peerInfo{"x": primaryPeer("x", 0)}) {
+	if !foreignOwnsSlots(map[string]*cluster.Peer{"x": primaryPeer("x", 0)}) {
 		t.Error("a foreign primary owns slots")
 	}
 }
 
 func TestClusterSlotsAssigned(t *testing.T) {
 	info := "cluster_state:fail\r\ncluster_slots_assigned:5461\r\ncluster_slots_ok:5461\r\n"
-	if n := clusterSlotsAssigned(info); n != 5461 {
+	if n := cluster.SlotsAssigned(info); n != 5461 {
 		t.Errorf("slots assigned = %d, want 5461", n)
 	}
-	if n := clusterSlotsAssigned("cluster_state:fail\r\n"); n != 0 {
+	if n := cluster.SlotsAssigned("cluster_state:fail\r\n"); n != 0 {
 		t.Errorf("slots assigned = %d, want 0", n)
 	}
 }
@@ -258,7 +259,7 @@ func TestUpsertGlobalLBServicesKeepsDrainingPods(t *testing.T) {
 	if err := c.Delete(ctx, draining); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.announceLoadBalancer(ctx, vk, []*valkeyNode{{name: "cache-6", index: 6}}); err != nil {
+	if err := r.announceLoadBalancer(ctx, vk, []*cluster.Node{{Name: "cache-6", Index: 6}}); err != nil {
 		t.Errorf("announce = %v, want no wait for a removed pod", err)
 	}
 }
@@ -286,7 +287,7 @@ func TestAnnounceLoadBalancerWaitsForAddresses(t *testing.T) {
 		t.Errorf("ips = %v", ips)
 	}
 	// cache-1's LoadBalancer has no address yet: nothing is announced.
-	err = r.announceLoadBalancer(ctx, vk, []*valkeyNode{{name: "cache-0"}, {name: "cache-1"}})
+	err = r.announceLoadBalancer(ctx, vk, []*cluster.Node{{Name: "cache-0"}, {Name: "cache-1"}})
 	if !errors.Is(err, errClusterNotReady) || !strings.Contains(err.Error(), "cache-1") {
 		t.Errorf("err = %v, want a wait for cache-1's address", err)
 	}

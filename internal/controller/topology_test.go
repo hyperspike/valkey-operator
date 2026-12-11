@@ -1,0 +1,227 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/cluster/clustertest"
+	"hyperspike.io/valkey-operator/internal/resources"
+)
+
+// topologyFixture runs reconcileTopology against a simulated cluster whose
+// servers are the pods of a fake API server.
+type topologyFixture struct {
+	t   *testing.T
+	r   *ValkeyReconciler
+	c   client.Client
+	vk  *hyperv1.Valkey
+	sim *clustertest.Sim
+	ips int
+}
+
+func newTopology(t *testing.T, version string, shards, replicas int32) *topologyFixture {
+	t.Helper()
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"}}
+	vk.Spec.Shards, vk.Spec.Replicas, vk.Spec.AnonymousAuth = shards, replicas, true
+	r, c := hibernationFixture(t, vk)
+	r.Recorder = events.NewFakeRecorder(1000)
+	f := &topologyFixture{t: t, r: r, c: c, vk: vk, sim: clustertest.New(version)}
+	r.dial = f.sim.Dial
+	f.scale(shards)
+	return f
+}
+
+// scale starts the pods the size needs. Those beyond it stay.
+func (f *topologyFixture) scale(shards int32) {
+	f.t.Helper()
+	f.vk.Spec.Shards = shards
+	for i := range int(resources.PodCount(f.vk)) {
+		name := fmt.Sprintf("vk-%d", i)
+		if f.pod(name) == nil {
+			f.start(name)
+		}
+	}
+}
+
+func (f *topologyFixture) pod(name string) *corev1.Pod {
+	pod := &corev1.Pod{}
+	if err := f.c.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: name}, pod); err != nil {
+		return nil
+	}
+	return pod
+}
+
+func (f *topologyFixture) start(name string) {
+	f.t.Helper()
+	f.ips++
+	ip := fmt.Sprintf("10.0.0.%d", f.ips)
+	f.sim.Start(name, ip)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default",
+		Labels: resources.SelectorLabels(f.vk)}, Status: corev1.PodStatus{PodIP: ip}}
+	if err := f.c.Create(context.Background(), pod); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// stop removes a pod and its data.
+func (f *topologyFixture) stop(name string) {
+	f.t.Helper()
+	pod := f.pod(name)
+	f.sim.Stop(pod.Status.PodIP)
+	if err := f.c.Delete(context.Background(), pod); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// pass runs one reconcile's worth.
+func (f *topologyFixture) pass() error {
+	ctx, done := withSession(context.Background())
+	defer done()
+	if err := f.r.reconcileTopology(ctx, f.vk); err != nil {
+		return err
+	}
+	return f.r.checkHealth(ctx, f.vk)
+}
+
+// settle reconciles until the cluster is healthy, and once more to see that
+// nothing is left to do.
+func (f *topologyFixture) settle() {
+	f.t.Helper()
+	var err error
+	for range 60 {
+		if err = f.pass(); err == nil {
+			break
+		}
+		if !errors.Is(err, errClusterNotReady) {
+			f.t.Fatalf("reconcileTopology: %v\ncommands: %s", err, strings.Join(f.sim.Commands, "\n"))
+		}
+	}
+	if err != nil {
+		f.t.Fatalf("not settled: %v\ncommands: %s", err, strings.Join(f.sim.Commands, "\n"))
+	}
+	before := len(f.sim.Commands)
+	if err := f.pass(); err != nil || len(f.sim.Commands) != before {
+		f.t.Fatalf("a settled cluster changed: %v, commands %v", err, f.sim.Commands[before:])
+	}
+}
+
+// shape returns each shard's slots and its replica count, by primary, in
+// pod order.
+func (f *topologyFixture) shape() []string {
+	f.t.Helper()
+	snap, err := f.r.observeAfresh(context.Background(), f.vk, resources.Valkey)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	var out []string
+	for _, n := range nodeStatuses(snap) {
+		if n.Slots != "" {
+			replicas := 0
+			for _, r := range nodeStatuses(snap) {
+				if r.Primary == n.Name {
+					replicas++
+				}
+			}
+			out = append(out, fmt.Sprintf("%s %s +%d", n.Name, n.Slots, replicas))
+		}
+	}
+	return out
+}
+
+func (f *topologyFixture) want(shape ...string) {
+	f.t.Helper()
+	if got := f.shape(); !slices.Equal(got, shape) {
+		f.t.Errorf("shape:\n got %q\nwant %q", got, shape)
+	}
+}
+
+func TestTopologyBootstrap(t *testing.T) {
+	f := newTopology(t, "9.0.1", 3, 1)
+	f.settle()
+	f.want("vk-0 0-5460 +1", "vk-1 5461-10921 +1", "vk-2 10922-16383 +1")
+}
+
+func TestTopologyScales(t *testing.T) {
+	for _, version := range []string{"8.1.4", "9.0.1"} {
+		t.Run(version, func(t *testing.T) {
+			f := newTopology(t, version, 2, 1)
+			f.sim.MigrationPolls = 2
+			f.settle()
+			f.sim.Fill()
+
+			f.scale(3)
+			f.settle()
+			f.want("vk-0 0-5460 +1", "vk-1 10922-16383 +1", "vk-4 5461-10921 +1")
+			if n := f.sim.Keys(); n != 16384 {
+				t.Errorf("%d keys after growing, want 16384", n)
+			}
+
+			// Shrinking drains the pods first; they are removed afterwards.
+			f.vk.Spec.Shards = 2
+			for range 60 {
+				ctx, done := withSession(context.Background())
+				err := f.r.reconcileTopology(ctx, f.vk)
+				done()
+				if err == nil {
+					break
+				}
+			}
+			f.stop("vk-4")
+			f.stop("vk-5")
+			f.settle()
+			if n := f.sim.Keys(); n != 16384 {
+				t.Errorf("%d keys after shrinking, want 16384", n)
+			}
+			if got := f.shape(); len(got) != 2 {
+				t.Errorf("shape after shrinking = %q", got)
+			}
+		})
+	}
+}
+
+// A primary whose pod comes back without its data is replaced by its
+// replica before its old ID is forgotten.
+func TestTopologyReplacesALostPrimary(t *testing.T) {
+	f := newTopology(t, "9.0.1", 3, 1)
+	f.settle()
+	f.sim.Fill()
+	f.stop("vk-0")
+	if err := f.pass(); !errors.Is(err, errClusterNotReady) {
+		t.Fatalf("with a pod missing: %v, want not ready", err)
+	}
+	f.start("vk-0")
+	f.settle()
+	if n := f.sim.Keys(); n != 16384 {
+		t.Errorf("%d keys, want 16384", n)
+	}
+	if got := f.shape(); len(got) != 3 || !strings.HasPrefix(got[2], "vk-3 0-5460") {
+		t.Errorf("shape = %q, want vk-3 to have taken the first shard", got)
+	}
+}
+
+// Pods that all restart know each other at addresses nobody has any more.
+func TestTopologyMeetsMovedPods(t *testing.T) {
+	f := newTopology(t, "9.0.1", 3, 0)
+	f.settle()
+	for i := range 3 {
+		pod := f.pod(fmt.Sprintf("vk-%d", i))
+		to := fmt.Sprintf("10.1.0.%d", i)
+		f.sim.Move(pod.Status.PodIP, to)
+		pod.Status.PodIP = to
+		if err := f.c.Status().Update(context.Background(), pod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.settle()
+	f.want("vk-0 0-5460 +0", "vk-1 5461-10921 +0", "vk-2 10922-16383 +0")
+}
