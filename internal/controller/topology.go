@@ -24,6 +24,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
@@ -190,7 +191,7 @@ func (r *ValkeyReconciler) reconcileMembers(ctx context.Context, t *topology) er
 	r.patchGlobalStatus(ctx, t.global, func(st *hyperv1.ValkeyGlobalStatus) { st.Members = statuses })
 	for id, m := range t.members {
 		if m == "" {
-			log.FromContext(ctx).Info("leaving a node that names no member alone", "id", id, "host", t.foreign[id].Host)
+			log.FromContext(ctx).V(1).Info("leaving a node that names no member alone", "id", id, "host", t.foreign[id].Host)
 		}
 	}
 	// Before anything that moves a primary: a member whose copy of the
@@ -228,7 +229,7 @@ func (r *ValkeyReconciler) replaceVanished(ctx context.Context, t *topology) err
 		for _, n := range promote {
 			if ownsSlotsInView(t.nodes, n.Primary) {
 				delete(stale, n.Primary)
-				logger.Info("keeping a vanished primary that owns slots for an election", "id", n.Primary, "replica", n.Name)
+				logger.V(1).Info("keeping a vanished primary that owns slots for an election", "id", n.Primary, "replica", n.Name)
 			}
 		}
 		promote = nil
@@ -281,6 +282,7 @@ func (r *ValkeyReconciler) promoteReplicas(ctx context.Context, valkey *hyperv1.
 		if err := n.Takeover(ctx); err != nil {
 			return fmt.Errorf("promoting %s to replace vanished primary %s: %w", n.Name, n.Primary, err)
 		}
+		countFailover(valkey, failoverVanished)
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Failover", "Failover", "%s",
 			fmt.Sprintf("Promoted %s to replace primary %s, whose pod restarted without its data", n.Name, n.Primary))
 	}
@@ -358,6 +360,7 @@ func (r *ValkeyReconciler) choosePrimaries(ctx context.Context, t *topology) err
 			if err := p.Failover(ctx); err != nil {
 				return fmt.Errorf("failing over shard %d to %s: %w", i, p.Name, err)
 			}
+			countFailover(t.valkey, failoverPlacement)
 			r.Recorder.Eventf(t.valkey, nil, corev1.EventTypeNormal, "Failover", "Failover", "%s",
 				fmt.Sprintf("Promoted %s to primary of shard %d", p.Name, i))
 			return notReadyf("waiting for failover to %s", p.Name)
@@ -426,6 +429,7 @@ func (r *ValkeyReconciler) reshard(ctx context.Context, t *topology) error {
 }
 
 func (r *ValkeyReconciler) migrated(valkey *hyperv1.Valkey, slots int, from, to string) {
+	valkeySlotsMigrated.WithLabelValues(valkey.Namespace, valkey.Name).Add(float64(slots))
 	r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Resharding", "Reshard", "%s",
 		fmt.Sprintf("Migrated %d slots from %s to %s", slots, from, to))
 }
@@ -443,6 +447,7 @@ func (r *ValkeyReconciler) startMigration(ctx context.Context, valkey *hyperv1.V
 		// finds the job on its source; only its outcome goes unreported.
 		valkey.Status.SlotMigration = &hyperv1.SlotMigrationStatus{
 			Name: name, Source: mv.Src.Name, Target: mv.Dst.Name, Slots: int32(len(mv.Slots)), // #nosec G115 -- at most 16384
+			StartedAt: ptr.To(metav1.Now()),
 		}
 	}
 	return cluster.NotReadyIn(migrationStarted, "migrating %d slots from %s to %s", len(mv.Slots), mv.Src.Name, mv.Dst.Name)
@@ -477,7 +482,10 @@ func (r *ValkeyReconciler) checkMigration(ctx context.Context, t *topology) erro
 				m.Slots, m.Source, m.Target, job.State)
 		case job.Succeeded():
 			t.valkey.Status.SlotMigration = nil
-			r.migrated(t.valkey, int(m.Slots), m.Source, m.Target)
+			if migrationEnded(t.valkey, m) {
+				observeMigration(t.valkey, m)
+				r.migrated(t.valkey, int(m.Slots), m.Source, m.Target)
+			}
 			// The nodes were asked before it ended, maybe: plan the rest
 			// from a fresh look.
 			sessionFrom(ctx).changed()
@@ -485,7 +493,11 @@ func (r *ValkeyReconciler) checkMigration(ctx context.Context, t *topology) erro
 		default:
 			t.valkey.Status.SlotMigration = nil
 			err := fmt.Errorf("migrating %d slots from %s to %s: %s: %s", m.Slots, m.Source, m.Target, job.State, job.Message)
-			r.Recorder.Eventf(t.valkey, nil, corev1.EventTypeWarning, "ReshardFailed", "Reshard", "%s", err.Error())
+			if migrationEnded(t.valkey, m) {
+				observeMigration(t.valkey, m)
+				valkeyReshardFailures.WithLabelValues(t.valkey.Namespace, t.valkey.Name).Inc()
+				r.Recorder.Eventf(t.valkey, nil, corev1.EventTypeWarning, "ReshardFailed", "Reshard", "%s", err.Error())
+			}
 			return err
 		}
 	}

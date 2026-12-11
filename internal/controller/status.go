@@ -42,6 +42,15 @@ type statusTracker struct {
 	progressing *metav1.Condition
 	// invalid is set when the spec cannot be acted on.
 	invalid string
+	// upgrading is set while the StatefulSet holds a place in an operator
+	// upgrade (see upgrade.go).
+	upgrading bool
+	// rolloutPods is how many pods the StatefulSet's rollout has left to
+	// replace, once the reconcile got as far as applying it.
+	rolloutPods *int32
+	// serving is set when the cluster serves every key although it doesn't
+	// have its shape yet.
+	serving bool
 }
 
 // withStatusTracker starts tracking valkey's status for this reconcile.
@@ -149,10 +158,24 @@ func (r *ValkeyReconciler) finishStatus(ctx context.Context, valkey *hyperv1.Val
 	if t != nil {
 		setStandardConditions(valkey, t, rerr)
 	}
-	if err := r.patchStatus(ctx, valkey); err != nil {
-		if apierrors.IsNotFound(err) {
-			return result, rerr
-		}
+	err := r.patchStatus(ctx, valkey)
+	if apierrors.IsNotFound(err) {
+		// Gone: recording now would bring back the series the deletion's
+		// reconcile drops, for good if none comes after this one.
+		deleteValkeyMetrics(client.ObjectKeyFromObject(valkey))
+		return result, rerr
+	}
+	// The gauges show what was stored, so that an alert and kubectl agree.
+	switch {
+	case err == nil:
+		recordValkeyMetrics(valkey)
+	case t != nil:
+		stored := valkey.DeepCopy()
+		stored.Status = *t.base.Status.DeepCopy()
+		recordValkeyMetrics(stored)
+	}
+	recordRolloutPods(valkey, t)
+	if err != nil {
 		if rerr == nil {
 			// A conflict means the status was computed from a stale read:
 			// the next reconcile reads it again.
@@ -167,6 +190,9 @@ func (r *ValkeyReconciler) finishStatus(ctx context.Context, valkey *hyperv1.Val
 			// so the retry isn't terminal too.
 			return result, fmt.Errorf("updating status after %v: %w", rerr, err)
 		}
+	}
+	if rerr == nil {
+		valkeyLastSuccess.WithLabelValues(valkey.Namespace, valkey.Name).SetToCurrentTime()
 	}
 	return result, rerr
 }
@@ -214,7 +240,7 @@ func setStandardConditions(valkey *hyperv1.Valkey, t *statusTracker, rerr error)
 	}
 
 	hib := meta.FindStatusCondition(valkey.Status.Conditions, ConditionHibernated)
-	hibernating := hib != nil && hib.Reason != "Refused" && hib.Reason != "WaitingForRollout"
+	hibernating := hibernating(hib)
 
 	switch {
 	case hibernating && hib.Status == metav1.ConditionTrue:
@@ -261,7 +287,15 @@ func setStandardConditions(valkey *hyperv1.Valkey, t *statusTracker, rerr error)
 		} else if rerr != nil {
 			msg = rerr.Error()
 		}
-		set(hyperv1.ValkeyConditionAvailable, metav1.ConditionFalse, "ClusterUnhealthy", msg)
+		if t.serving {
+			// Every pod runs and answers, but the cluster doesn't have its
+			// shape yet: a new node may have yet to join, say (see
+			// Snapshot.Serving).
+			set(hyperv1.ValkeyConditionAvailable, metav1.ConditionTrue, "ClusterServing",
+				"every pod answers and the cluster owns every slot, but it does not have its shape yet")
+		} else {
+			set(hyperv1.ValkeyConditionAvailable, metav1.ConditionFalse, "ClusterUnhealthy", msg)
+		}
 		set(hyperv1.ValkeyConditionReady, metav1.ConditionFalse, "NotReady", msg)
 	}
 }

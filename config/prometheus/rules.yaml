@@ -1,0 +1,106 @@
+# Alerts on the operator and the Valkeys it manages. The valkey_ metrics are
+# defined in internal/controller/metrics.go; the rest are controller-runtime's.
+# rules_test.yaml tests them (make test-alerts).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  labels:
+    control-plane: controller-manager
+    app.kubernetes.io/name: valkey-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: controller-manager-rules
+  namespace: system
+spec:
+  groups:
+  - name: valkey-operator.valkeys
+    rules:
+    # A hibernating Valkey is down on purpose, and the metrics of a paused one
+    # are frozen.
+    - alert: ValkeyUnavailable
+      expr: >-
+        valkey_cluster_available == 0
+        unless on (namespace, name) (valkey_cluster_hibernated == 1 or valkey_cluster_paused == 1)
+      for: 5m
+      labels:
+        severity: critical
+      annotations:
+        summary: Valkey {{ $labels.namespace }}/{{ $labels.name }} is unavailable
+        description: >-
+          A node of Valkey {{ $labels.namespace }}/{{ $labels.name }} is unreachable, or some hash slots have no
+          owner, for 5 minutes. The Available condition says which.
+    - alert: ValkeyNotReady
+      expr: >-
+        valkey_cluster_ready == 0
+        unless on (namespace, name) (valkey_cluster_hibernated == 1 or valkey_cluster_paused == 1)
+      for: 1h
+      labels:
+        severity: warning
+      annotations:
+        summary: Valkey {{ $labels.namespace }}/{{ $labels.name }} has not reached its spec
+        description: >-
+          Valkey {{ $labels.namespace }}/{{ $labels.name }} has not been Ready for an hour: a change (a rollout,
+          a scale, a slot migration) is stuck or very slow. The Ready condition says what it waits for.
+    - alert: ValkeyReshardFailing
+      expr: increase(valkey_reshard_failures_total[1h]) > 2
+      labels:
+        severity: warning
+      annotations:
+        summary: Slot migrations of Valkey {{ $labels.namespace }}/{{ $labels.name }} keep failing
+        description: >-
+          The servers of Valkey {{ $labels.namespace }}/{{ $labels.name }} gave up on more than 2 slot migrations
+          in the last hour. The ReshardFailed events say why.
+    # A failed check is tried again within 30 seconds.
+    - alert: ValkeyStreamGroupFailing
+      expr: increase(valkey_stream_group_errors_total[10m]) > 5
+      for: 15m
+      labels:
+        severity: warning
+      annotations:
+        summary: Checks of ValkeyStreamGroup {{ $labels.namespace }}/{{ $labels.name }} keep failing
+        description: >-
+          The operator can't check the consumers of ValkeyStreamGroup {{ $labels.namespace }}/{{ $labels.name }},
+          so stale ones keep their pending entries. Its Ready condition says why.
+    - alert: ValkeyPaused
+      expr: valkey_cluster_paused == 1
+      for: 24h
+      labels:
+        severity: info
+      annotations:
+        summary: Valkey {{ $labels.namespace }}/{{ $labels.name }} has been paused for a day
+        description: >-
+          The operator repairs nothing on Valkey {{ $labels.namespace }}/{{ $labels.name }} until its
+          hyperspike.io/paused annotation is removed.
+  - name: valkey-operator.operator
+    rules:
+    - alert: ValkeyOperatorDown
+      expr: absent(controller_runtime_reconcile_total{controller="valkey"})
+      for: 15m
+      labels:
+        severity: critical
+      annotations:
+        summary: The Valkey operator is down
+        description: >-
+          Prometheus has seen no Valkey operator for 15 minutes. The Valkeys keep serving, but nothing repairs,
+          scales or rolls them.
+    - alert: ValkeyOperatorReconcileErrors
+      expr: >-
+        sum by (controller) (rate(controller_runtime_reconcile_errors_total{controller=~"valkey|valkeystreamgroup"}[10m]))
+        / sum by (controller) (rate(controller_runtime_reconcile_total{controller=~"valkey|valkeystreamgroup"}[10m]))
+        > 0.1
+      for: 15m
+      labels:
+        severity: warning
+      annotations:
+        summary: The Valkey operator keeps failing to reconcile
+        description: >-
+          {{ $value | humanizePercentage }} of the {{ $labels.controller }} controller's reconciles have failed for 15 minutes. The
+          Degraded condition of the Valkeys and the operator's log say why.
+    - alert: ValkeyOperatorQueueBacklog
+      expr: sum by (controller) (workqueue_depth{controller=~"valkey|valkeystreamgroup"}) > 10
+      for: 15m
+      labels:
+        severity: warning
+      annotations:
+        summary: The Valkey operator can't keep up
+        description: >-
+          {{ $value }} objects have waited for the {{ $labels.controller }} controller for 15 minutes.

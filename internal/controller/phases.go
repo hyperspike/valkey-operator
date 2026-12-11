@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -128,22 +129,60 @@ func waitServing(ctx context.Context, reason string, err error) (ctrl.Result, er
 	if !errors.Is(err, errClusterNotReady) {
 		return ctrl.Result{}, err
 	}
-	log.FromContext(ctx).Info("waiting, requeueing", "for", reason, "reason", err.Error())
+	log.FromContext(ctx).V(1).Info("waiting, requeueing", "for", reason, "reason", err.Error())
 	markProgressing(ctx, reason, err.Error())
 	return requeueFor(err), errHalt
 }
 
 // waitUnready is waitServing for a cluster that may not be serving. It clears
-// Ready, so it is never stale while the cluster changes shape.
+// Ready, so it is never stale while the cluster changes shape, and looks
+// whether the cluster serves all the same, as it does while slots migrate.
 func (r *ValkeyReconciler) waitUnready(ctx context.Context, valkey *hyperv1.Valkey, err error) (ctrl.Result, error) {
-	if !errors.Is(err, errClusterNotReady) {
+	notReady := errors.Is(err, errClusterNotReady)
+	changed := sessionFrom(ctx).wasChanged()
+	if notReady {
+		// A cluster that isn't ready is when status.nodes is most useful, so
+		// it is refreshed here as well as on the healthy path, but throttled:
+		// this path requeues every 5s and the probe dials every pod. Less
+		// so after this reconcile changed the cluster, as what it said
+		// before no longer holds, but still: a reshard changes it on every
+		// pass and requeues every second.
+		every := nodeProbeInterval
+		switch {
+		case valkey.Status.Ready:
+			// The first pass that isn't Ready probes whatever the last
+			// probe was: Available is kept from here on while the probes
+			// are throttled, so what it keeps has to have been seen.
+			every = 0
+		case changed:
+			every = nodeProbeChangedInterval
+		}
+		r.refreshNodeStatus(ctx, valkey, every)
+	}
+	// Whether it serves matters only to a Valkey that is or will be marked
+	// not Ready (see setStandardConditions). It is read from what this
+	// reconcile already saw, the probe above included, as asking would dial
+	// every pod each time. Without that, Available keeps what it said last,
+	// unless this reconcile changed the cluster since or failed: then it
+	// can't be vouched for. What it said last was seen by a probe: the
+	// first pass that isn't Ready always probes, and later ones at least
+	// every nodeProbeInterval.
+	if t := trackerFrom(ctx); t != nil && (notReady || !valkey.Status.Ready) {
+		switch snap := sessionFrom(ctx).snapshot(resources.Valkey); {
+		case snap != nil:
+			t.serving = snap.Serving(int(resources.PodCount(valkey)))
+		case changed, err != nil && !notReady:
+			// A reconcile that fails looked at nothing, and may fail like
+			// this for good: Available must not keep vouching for it.
+			t.serving = false
+		default:
+			t.serving = meta.IsStatusConditionTrue(valkey.Status.Conditions, hyperv1.ValkeyConditionAvailable)
+		}
+	}
+	if !notReady {
 		return ctrl.Result{}, err
 	}
-	log.FromContext(ctx).Info("cluster not ready, requeueing", "reason", err.Error())
-	// A cluster that isn't ready is when status.nodes is most useful, so it
-	// is refreshed here as well as on the healthy path, but throttled: this
-	// path requeues every 5s and the probe dials every pod.
-	r.refreshNodeStatus(ctx, valkey, true)
+	log.FromContext(ctx).V(1).Info("cluster not ready, requeueing", "reason", err.Error())
 	valkey.Status.Ready = false
 	markProgressing(ctx, "ClusterChanging", strings.TrimPrefix(err.Error(), errClusterNotReady.Error()+": "))
 	return requeueFor(err), errHalt
@@ -279,7 +318,19 @@ func (r *ValkeyReconciler) workloadPhase(ctx context.Context, s *scope) (ctrl.Re
 			return r.waitUnready(ctx, s.valkey, err)
 		}
 	}
-	return ctrl.Result{}, r.upsertStatefulSet(ctx, s.valkey)
+	if err := r.upsertStatefulSet(ctx, s.valkey); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.repairRollout(ctx, s.valkey); err != nil {
+		return ctrl.Result{}, err
+	}
+	if meta.IsStatusConditionTrue(s.valkey.Status.Conditions, ConditionUpgradePending) {
+		return ctrl.Result{RequeueAfter: upgradePoll}, nil
+	}
+	if s.status.upgrading {
+		return ctrl.Result{RequeueAfter: placePoll}, nil
+	}
+	return ctrl.Result{}, nil
 }
 
 // surge moves a rollout through temporary surge pods one step further.
@@ -289,9 +340,18 @@ func (r *ValkeyReconciler) surge(ctx context.Context, valkey *hyperv1.Valkey) (c
 	if err := r.reconcileStatefulSet(ctx, valkey, true); err != nil {
 		return ctrl.Result{}, err
 	}
+	if err := r.repairRollout(ctx, valkey); err != nil {
+		return ctrl.Result{}, err
+	}
 	res, err := r.reconcileSurge(ctx, valkey)
+	if t := trackerFrom(ctx); t != nil && err != nil && !errors.Is(err, errClusterNotReady) {
+		// It found the cluster serving before the step that failed, which
+		// may fail like this for good: Available must not keep vouching
+		// for it (as in waitUnready).
+		t.serving = false
+	}
 	// Primaries move to the surge pods and back during the rollout.
-	r.refreshNodeStatus(ctx, valkey, true)
+	r.refreshNodeStatus(ctx, valkey, nodeProbeInterval)
 	markProgressing(ctx, "RollingOut", "replacing the pods through temporary surge pods")
 	if err == nil {
 		err = errHalt
@@ -315,6 +375,9 @@ func (r *ValkeyReconciler) drainRemovedPods(ctx context.Context, valkey *hyperv1
 	if uerr := r.reconcileStatefulSet(ctx, valkey, true); uerr != nil {
 		return fmt.Errorf("updating the StatefulSet while its pods are drained: %w", uerr)
 	}
+	if rerr := r.repairRollout(ctx, valkey); rerr != nil {
+		return fmt.Errorf("replacing broken pods while others are drained: %w", rerr)
+	}
 	return err
 }
 
@@ -329,7 +392,7 @@ func (r *ValkeyReconciler) topologyPhase(ctx context.Context, s *scope) (ctrl.Re
 	if err := r.checkHealth(ctx, s.valkey); err != nil {
 		return r.waitUnready(ctx, s.valkey, err)
 	}
-	r.refreshNodeStatus(ctx, s.valkey, false)
+	r.refreshNodeStatus(ctx, s.valkey, 0)
 	if !s.valkey.Status.Ready {
 		markProgressing(ctx, "WaitingForHealthy", "waiting for the cluster to become healthy")
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, errHalt

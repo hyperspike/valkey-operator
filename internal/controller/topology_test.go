@@ -10,6 +10,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -93,6 +94,29 @@ func (f *topologyFixture) pass() error {
 		return err
 	}
 	return f.r.checkHealth(ctx, f.vk)
+}
+
+// serving reports whether a pass that ended in err leaves the Valkey
+// Available.
+func (f *topologyFixture) serving(err error) bool {
+	f.t.Helper()
+	vk := f.vk.DeepCopy()
+	ctx, done := withSession(context.Background())
+	defer done()
+	ctx, tr := withStatusTracker(ctx, vk)
+	// The throttled probe is due.
+	f.r.nodeProbes = nodeProbeTracker{}
+	if _, werr := f.r.waitUnready(ctx, vk, err); !errors.Is(werr, errHalt) {
+		f.t.Fatal(werr)
+	}
+	if vk.Status.Ready {
+		f.t.Error("status.ready is kept")
+	}
+	setStandardConditions(vk, tr, nil)
+	if condition(f.t, vk, hyperv1.ValkeyConditionReady).Status != metav1.ConditionFalse {
+		f.t.Error("Ready while the cluster changes shape")
+	}
+	return condition(f.t, vk, hyperv1.ValkeyConditionAvailable).Status == metav1.ConditionTrue
 }
 
 // settle reconciles until the cluster is healthy, and once more to see that
@@ -240,6 +264,9 @@ func TestReshardDoesNotWait(t *testing.T) {
 	for range 20 {
 		err := f.pass()
 		if m := f.vk.Status.SlotMigration; m != nil {
+			if !f.serving(err) {
+				t.Errorf("not Available while slots migrate (%v)", err)
+			}
 			migration = m.DeepCopy()
 			if d := requeueFor(err).RequeueAfter; d > 2*time.Second {
 				t.Errorf("comes back in %s while migrating (%v)", d, err)
@@ -264,6 +291,79 @@ func TestReshardDoesNotWait(t *testing.T) {
 	}
 	if started != 1 {
 		t.Errorf("%d migrations started, want 1: %v", started, f.sim.Commands)
+	}
+}
+
+// A cluster with a pod down, or that was never formed, isn't Available.
+func TestUnreadyClusterIsNotServing(t *testing.T) {
+	f := newTopology(t, "9.0.1", 3, 0)
+	if f.serving(notReadyf("not formed")) {
+		t.Error("Available before it has slots")
+	}
+	f.settle()
+	f.sim.Stop(f.pod("vk-1").Status.PodIP)
+	if f.serving(notReadyf("node vk-1 is not reachable yet")) {
+		t.Error("Available with a primary down")
+	}
+}
+
+// A reconcile that changed the cluster doesn't vouch for it from what an
+// earlier one said, though the throttled probe isn't due. Nor does the first
+// that isn't Ready: it probes, as what later ones keep has to have been seen.
+func TestChangedClusterIsNotServingFromStaleStatus(t *testing.T) {
+	f := newTopology(t, "9.0.1", 3, 0)
+	f.settle()
+	f.sim.Stop(f.pod("vk-1").Status.PodIP)
+
+	run := func(change, wasReady bool) bool {
+		vk := f.vk.DeepCopy()
+		vk.Status.Ready = wasReady
+		meta.SetStatusCondition(&vk.Status.Conditions, metav1.Condition{Type: hyperv1.ValkeyConditionAvailable,
+			Status: metav1.ConditionTrue, Reason: "ClusterServing"})
+		ctx, done := withSession(context.Background())
+		defer done()
+		ctx, tr := withStatusTracker(ctx, vk)
+		f.r.nodeProbes = nodeProbeTracker{}
+		f.r.nodeProbes.probed(vk, time.Now())
+		if change {
+			sessionFrom(ctx).changed()
+		}
+		if _, err := f.r.waitUnready(ctx, vk, notReadyf("node vk-1 is not reachable yet")); !errors.Is(err, errHalt) {
+			t.Fatal(err)
+		}
+		setStandardConditions(vk, tr, nil)
+		return condition(t, vk, hyperv1.ValkeyConditionAvailable).Status == metav1.ConditionTrue
+	}
+	if !run(false, false) {
+		t.Error("an unchanged cluster between probes lost the Available it had")
+	}
+	if run(true, false) {
+		t.Error("Available with a primary down, after the reconcile changed the cluster")
+	}
+	if run(false, true) {
+		t.Error("Available with a primary down, on the first pass that isn't Ready")
+	}
+}
+
+// A not-Ready Valkey whose reconcile fails before it looks at the cluster
+// doesn't keep the Available it had: it may fail like that for good.
+func TestFailedReconcileIsNotServingFromStaleStatus(t *testing.T) {
+	f := newTopology(t, "9.0.1", 3, 0)
+	f.settle()
+	vk := f.vk.DeepCopy()
+	vk.Status.Ready = false
+	meta.SetStatusCondition(&vk.Status.Conditions, metav1.Condition{Type: hyperv1.ValkeyConditionAvailable,
+		Status: metav1.ConditionTrue, Reason: "ClusterServing"})
+	ctx, done := withSession(context.Background())
+	defer done()
+	ctx, tr := withStatusTracker(ctx, vk)
+	failure := errors.New("the password Secret can't be read")
+	if _, err := f.r.waitUnready(ctx, vk, failure); !errors.Is(err, failure) {
+		t.Fatalf("got %v, want the failure", err)
+	}
+	setStandardConditions(vk, tr, failure)
+	if c := condition(t, vk, hyperv1.ValkeyConditionAvailable); c.Status == metav1.ConditionTrue {
+		t.Errorf("Available %s (%s) while every reconcile fails", c.Status, c.Reason)
 	}
 }
 

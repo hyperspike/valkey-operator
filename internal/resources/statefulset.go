@@ -282,9 +282,9 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 		for i := range sts.Spec.Template.Spec.Containers {
 			c := &sts.Spec.Template.Spec.Containers[i]
 			if c.Name == Valkey {
-				c.Env = append(c.Env, corev1.EnvVar{Name: "VALKEY_LOCAL_HOST_SUFFIX", Value: "." + o.Global.LocalDomain})
+				c.Env = append(c.Env, corev1.EnvVar{Name: LocalHostSuffixEnv, Value: "." + o.Global.LocalDomain})
 				if o.Global.LoadBalancer {
-					c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: "global-lb", MountPath: GlobalLBMountPath, ReadOnly: true})
+					c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: GlobalLBVolume, MountPath: GlobalLBMountPath, ReadOnly: true})
 				}
 			}
 		}
@@ -292,7 +292,7 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 			// Optional: the pods start before any Service has an address. Not
 			// a subPath mount, so the addresses written later show up.
 			sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, corev1.Volume{
-				Name: "global-lb",
+				Name: GlobalLBVolume,
 				VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
 					LocalObjectReference: corev1.LocalObjectReference{Name: GlobalLBConfigMapName(valkey)},
 					Optional:             ptr.To(true),
@@ -456,6 +456,13 @@ func globalLBCommand(valkey *hyperv1.Valkey, global *Global) []string {
 		`exec valkey-server "$@"`
 	return []string{"sh", "-c", script}
 }
+
+// LocalHostSuffixEnv tells a global member's pods the domain of their own
+// member, and GlobalLBVolume mounts its load balancer addresses.
+const (
+	LocalHostSuffixEnv = "VALKEY_LOCAL_HOST_SUFFIX"
+	GlobalLBVolume     = "global-lb"
+)
 
 // UserConfigHashAnnotation records a hash of the user-supplied parts of
 // valkey.conf (modules and extraConfig) on the pod template. valkey.conf is

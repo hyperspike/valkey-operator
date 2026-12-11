@@ -9,8 +9,10 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -125,6 +127,7 @@ func (r *ValkeyReconciler) startSurge(ctx context.Context, valkey *hyperv1.Valke
 		return err
 	}
 	sts := resources.SurgeStatefulSet(valkey, main, surgePodCount(valkey, main))
+	sts.Annotations = map[string]string{surgeRevisionAnnotation: main.Status.UpdateRevision}
 	if err := controllerutil.SetControllerReference(valkey, sts, r.Scheme); err != nil {
 		return err
 	}
@@ -138,6 +141,70 @@ func (r *ValkeyReconciler) startSurge(ctx context.Context, valkey *hyperv1.Valke
 	r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Surge", "Rollout", "%s",
 		fmt.Sprintf("Starting %d temporary pods (%s) %s", *sts.Spec.Replicas, sts.Name, why))
 	return nil
+}
+
+// surgeRevisionAnnotation is the revision of the main StatefulSet that the
+// surge pods were made from.
+const surgeRevisionAnnotation = "hyperspike.io/surge-revision"
+
+// surgeSuperseded reports whether the surge pods can't start and never will:
+// one of them doesn't answer and has been stuck for stuckFor (see
+// surgePodsStuck), and the template they were made from is no longer the
+// main StatefulSet's. One that only misses a probe, restarting or syncing,
+// isn't: in a surge with replicas none of them owns a slot, so nothing else
+// would keep the rollout from starting over. Nothing updates them (see
+// SurgeStatefulSet), so they have to go for the rollout to start again with
+// the new one. They may, as the main pods own every slot.
+func surgeSuperseded(valkey *hyperv1.Valkey, sts, surgeSts *appsv1.StatefulSet, mainSnap, surgeSnap *cluster.Snapshot, stuck bool) bool {
+	if !stuck {
+		return false
+	}
+	switch surgeSts.Annotations[surgeRevisionAnnotation] {
+	case sts.Status.UpdateRevision:
+		return false
+	case "":
+		// From an operator up to v0.4.0, which didn't record it. Compare the
+		// templates instead: what the stored one has besides what is built
+		// here are the API server's defaults, and don't make it another.
+		now := resources.SurgeStatefulSet(valkey, sts, ptr.Deref(surgeSts.Spec.Replicas, 0))
+		if equality.Semantic.DeepDerivative(now.Spec.Template, surgeSts.Spec.Template) {
+			return false
+		}
+	}
+	answering := surgeSnap.Connected()
+	return len(answering) < int(ptr.Deref(surgeSts.Spec.Replicas, 0)) &&
+		!slices.ContainsFunc(answering, (*cluster.Node).OwnsSlots) &&
+		cluster.CoversAllSlots(mainSnap.Connected())
+}
+
+// surgePodsStuck reports whether a surge pod has not been able to start its
+// server for stuckFor (see podStuck).
+func (r *ValkeyReconciler) surgePodsStuck(ctx context.Context, valkey *hyperv1.Valkey) (bool, error) {
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace),
+		client.MatchingLabels(resources.ComponentSelector(valkey, resources.ValkeySurge))); err != nil {
+		return false, fmt.Errorf("listing the surge pods: %w", err)
+	}
+	return slices.ContainsFunc(pods.Items, func(p corev1.Pod) bool { return stuckLong(&p) }), nil
+}
+
+// surgeServing reports whether the main and the surge pods together serve
+// every slot. A pod that is down but owns none doesn't matter: replacing those
+// is what the rollout does.
+func surgeServing(mainSnap, surgeSnap *cluster.Snapshot) bool {
+	owners := slices.DeleteFunc(slices.Concat(mainSnap.Connected(), surgeSnap.Connected()),
+		func(n *cluster.Node) bool { return !n.OwnsSlots() })
+	return cluster.CoversAllSlots(owners) &&
+		!slices.ContainsFunc(owners, func(n *cluster.Node) bool { return n.State != "ok" })
+}
+
+// deleteSurge removes the surge StatefulSet and Service.
+func (r *ValkeyReconciler) deleteSurge(ctx context.Context, valkey *hyperv1.Valkey, surgeSts *appsv1.StatefulSet) error {
+	r.failovers.clear(valkey)
+	if err := r.Delete(ctx, surgeSts); client.IgnoreNotFound(err) != nil {
+		return err
+	}
+	return client.IgnoreNotFound(r.Delete(ctx, resources.SurgeService(valkey)))
 }
 
 type surgeAction int
@@ -301,7 +368,7 @@ func (r *ValkeyReconciler) reconcileSurge(ctx context.Context, valkey *hyperv1.V
 	err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: resources.SurgeName(valkey)}, surgeSts)
 	if apierrors.IsNotFound(err) {
 		// Deleted; its pods are still stopping.
-		logger.Info("waiting for the surge pods to stop")
+		logger.V(1).Info("waiting for the surge pods to stop")
 		return requeue, nil
 	}
 	if err != nil {
@@ -315,6 +382,16 @@ func (r *ValkeyReconciler) reconcileSurge(ctx context.Context, valkey *hyperv1.V
 	surgeSnap, err := r.observeAfresh(ctx, valkey, resources.ValkeySurge)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+	// No health check runs during a surge rollout, and Available must not
+	// outlive a shard that goes down in one. Ready is the health check's
+	// to set: it is only taken away here.
+	serving := surgeServing(mainSnap, surgeSnap)
+	if t := trackerFrom(ctx); t != nil {
+		t.serving = serving
+	}
+	if !serving {
+		valkey.Status.Ready = false
 	}
 	byOrdinal := func(nodes []*cluster.Node, count int32) []*cluster.Node {
 		out := make([]*cluster.Node, count)
@@ -341,6 +418,19 @@ func (r *ValkeyReconciler) reconcileSurge(ctx context.Context, valkey *hyperv1.V
 		partition = min(*ru.Partition, mainCount)
 	}
 	if sts.Status.ObservedGeneration < sts.Generation {
+		return requeue, nil
+	}
+
+	stuck, err := r.surgePodsStuck(ctx, valkey)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if surgeSuperseded(valkey, sts, surgeSts, mainSnap, surgeSnap, stuck) {
+		if err := r.deleteSurge(ctx, valkey, surgeSts); err != nil {
+			return ctrl.Result{}, err
+		}
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Surge", "Rollout", "%s",
+			fmt.Sprintf("The pod template changed before the temporary pods (%s) started; starting over with the new one", surgeSts.Name))
 		return requeue, nil
 	}
 
@@ -374,7 +464,7 @@ func (r *ValkeyReconciler) stepReplicaSurge(ctx context.Context, valkey *hyperv1
 		return ctrl.Result{}, err
 	}
 	if reason != "" {
-		logger.Info("surge rollout waiting", "partition", partition, "reason", reason)
+		logger.V(1).Info("surge rollout waiting", "partition", partition, "reason", reason)
 	}
 	return requeue, nil
 }
@@ -386,7 +476,7 @@ func (r *ValkeyReconciler) runSurgeStep(ctx context.Context, valkey *hyperv1.Val
 	requeue := ctrl.Result{RequeueAfter: 3 * time.Second}
 	switch step.action {
 	case surgeWait:
-		logger.Info("surge rollout waiting", "reason", step.reason)
+		logger.V(1).Info("surge rollout waiting", "reason", step.reason)
 	case surgeMeet:
 		if err := step.node.Meet(ctx, step.peer.IP, step.peer.Port); err != nil {
 			return ctrl.Result{}, fmt.Errorf("%s meeting %s: %w", step.node.Name, step.peer.Name, err)
@@ -395,14 +485,14 @@ func (r *ValkeyReconciler) runSurgeStep(ctx context.Context, valkey *hyperv1.Val
 	case surgeReplicate:
 		if err := step.node.Replicate(ctx, step.peer.ID); err != nil {
 			// The peer may not have gossiped to the node yet.
-			logger.Info("surge: replicate not accepted yet", "node", step.node.Name, "primary", step.peer.Name, "error", err.Error())
+			logger.V(1).Info("surge: replicate not accepted yet", "node", step.node.Name, "primary", step.peer.Name, "error", err.Error())
 			return requeue, nil
 		}
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Surge", "Rollout", "%s",
 			fmt.Sprintf("Configured %s as a replica of %s", step.node.Name, step.peer.Name))
 	case surgeFailover:
 		if started, ok := r.failovers.get(valkey, step.node.Name); ok && time.Since(started) < failoverTimeout {
-			logger.Info("surge: waiting for failover", "node", step.node.Name)
+			logger.V(1).Info("surge: waiting for failover", "node", step.node.Name)
 			return requeue, nil
 		} else if ok {
 			r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "FailoverTimeout", "Rollout", "%s",
@@ -412,6 +502,7 @@ func (r *ValkeyReconciler) runSurgeStep(ctx context.Context, valkey *hyperv1.Val
 			return ctrl.Result{}, fmt.Errorf("failing over to %s: %w", step.node.Name, err)
 		}
 		r.failovers.set(valkey, step.node.Name)
+		countFailover(valkey, failoverRollout)
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Failover", "Rollout", "%s",
 			fmt.Sprintf("Failing over to %s", step.node.Name))
 	case surgeForget:
@@ -432,11 +523,7 @@ func (r *ValkeyReconciler) runSurgeStep(ctx context.Context, valkey *hyperv1.Val
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Rolling", "Rollout", "%s",
 			fmt.Sprintf("Replacing pod %s-%d; its shard is served by its surge pod", valkey.Name, next))
 	case surgeDelete:
-		r.failovers.clear(valkey)
-		if err := r.Delete(ctx, surgeSts); client.IgnoreNotFound(err) != nil {
-			return ctrl.Result{}, err
-		}
-		if err := r.Delete(ctx, resources.SurgeService(valkey)); client.IgnoreNotFound(err) != nil {
+		if err := r.deleteSurge(ctx, valkey, surgeSts); err != nil {
 			return ctrl.Result{}, err
 		}
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Surge", "Rollout", "%s",

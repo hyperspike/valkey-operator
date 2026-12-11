@@ -42,11 +42,13 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	k8svalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -102,6 +104,10 @@ type ValkeyReconciler struct {
 	// still hold an object the reconcile has already moved past. Unset (in
 	// tests), the Client is used.
 	APIReader client.Reader
+	// StatefulSets reads the StatefulSets of every Valkey from the manager's
+	// cache, which Owns fills anyway (see upgrading). Unset (in tests), the
+	// Client is used.
+	StatefulSets client.Reader
 
 	// zones caches each Kubernetes node's zone label (see hostZones).
 	zones zoneCache
@@ -109,6 +115,9 @@ type ValkeyReconciler struct {
 	failovers failoverTracker
 	// nodeProbes throttles the status.nodes probes (see refreshNodeStatus).
 	nodeProbes nodeProbeTracker
+	// places are the places in an operator upgrade this operator took lately
+	// (see admitTemplate).
+	places placeClaims
 	// dial replaces the connections to the nodes in tests.
 	dial cluster.Dialer
 }
@@ -139,7 +148,7 @@ type zoneEntry struct {
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups="apps",resources=statefulsets;deployments,verbs=get;list;watch;create;update;patch;delete
@@ -156,10 +165,23 @@ type zoneEntry struct {
 func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	valkey := &hyperv1.Valkey{}
 	if err := r.Get(ctx, req.NamespacedName, valkey); err != nil {
+		if apierrors.IsNotFound(err) {
+			deleteValkeyMetrics(req.NamespacedName)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	ctx, scope := newScope(ctx, valkey)
 	defer scope.close()
+	if paused, err := r.reconcilePause(ctx, valkey); err != nil || paused {
+		if apierrors.IsNotFound(err) {
+			// Deleted since the Get: see finishStatus.
+			deleteValkeyMetrics(req.NamespacedName)
+			return ctrl.Result{}, nil
+		}
+		// Only the Paused condition may be unwritten, and no gauge reads it.
+		recordValkeyMetrics(valkey)
+		return ctrl.Result{}, err
+	}
 	if err := r.validateValkeySpec(valkey); err != nil {
 		// Retrying cannot fix a spec: wait for the next edit.
 		scope.status.invalid = err.Error()
@@ -216,12 +238,9 @@ func (r *ValkeyReconciler) validateValkeySpec(valkey *hyperv1.Valkey) error {
 }
 
 func (r *ValkeyReconciler) getCACertificate(ctx context.Context, valkey *hyperv1.Valkey) (string, error) {
-	logger := log.FromContext(ctx)
-
 	cert := &certv1.Certificate{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: valkey.Name}, cert); err != nil {
-		logger.Error(err, "failed to get ca certificate")
-		return "", err
+		return "", fmt.Errorf("getting Certificate %s: %w", valkey.Name, err)
 	}
 	if cert.Status.Conditions == nil {
 		return "", nil
@@ -241,23 +260,19 @@ func (r *ValkeyReconciler) getCACertificate(ctx context.Context, valkey *hyperv1
 	tls := &corev1.Secret{}
 	err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: cert.Spec.SecretName}, tls)
 	if err != nil {
-		logger.Error(err, "failed to get tls secret")
-		return "", err
+		return "", fmt.Errorf("getting the TLS Secret %s: %w", cert.Spec.SecretName, err)
 	}
 	return string(tls.Data["ca.crt"]), nil
 }
 
 func (r *ValkeyReconciler) GetPassword(ctx context.Context, valkey *hyperv1.Valkey) (string, error) {
-	logger := log.FromContext(ctx)
-
 	if valkey.Spec.ServicePassword != nil {
 		return r.getServicePassword(ctx, valkey)
 	}
 
 	secret := &corev1.Secret{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: valkey.Name}, secret); err != nil {
-		logger.Error(err, "failed to get secret")
-		return "", err
+		return "", fmt.Errorf("getting the password Secret %s: %w", valkey.Name, err)
 	}
 	return string(secret.Data["password"]), nil
 }
@@ -294,9 +309,9 @@ func (r *ValkeyReconciler) hostZones(ctx context.Context, pods []corev1.Pod) map
 				// Say it once loudly: without zones, replicas are only
 				// spread across hosts, not zones.
 				c.warned = true
-				logger.Info("cannot read node zones; zone-aware replica placement is off", "node", host, "error", err.Error())
+				logger.Info("cannot read node zones; zone-aware replica placement is off", "Node", klog.KRef("", host), "error", err.Error())
 			} else {
-				logger.V(1).Info("cannot read node zone", "node", host, "error", err.Error())
+				logger.V(1).Info("cannot read node zone", "Node", klog.KRef("", host), "error", err.Error())
 			}
 		} else {
 			zone = k8sNode.Labels[corev1.LabelTopologyZone]
@@ -320,8 +335,6 @@ const valkeyCommandTimeout = 10 * time.Second
 // clientOption returns the credentials and TLS settings for connecting to
 // valkey; the caller fills in the addresses.
 func (r *ValkeyReconciler) clientOption(ctx context.Context, valkey *hyperv1.Valkey) (valkeyClient.ClientOption, error) {
-	logger := log.FromContext(ctx)
-
 	opt := valkeyClient.ClientOption{
 		// Spelled out rather than left to the library's defaults: a node
 		// that stops answering must fail the command, not hold the reconcile
@@ -333,15 +346,13 @@ func (r *ValkeyReconciler) clientOption(ctx context.Context, valkey *hyperv1.Val
 		var err error
 		opt.Password, err = r.clusterPassword(ctx, valkey)
 		if err != nil {
-			logger.Error(err, "failed to get password")
-			return opt, err
+			return opt, fmt.Errorf("getting the password: %w", err)
 		}
 	}
 
 	if valkey.Spec.TLS {
 		ca, err := r.getCACertificate(ctx, valkey)
 		if err != nil {
-			logger.Error(err, "failed to get ca certificate")
 			return opt, err
 		}
 		if ca == "" {
@@ -349,8 +360,7 @@ func (r *ValkeyReconciler) clientOption(ctx context.Context, valkey *hyperv1.Val
 		}
 		certpool, err := x509.SystemCertPool()
 		if err != nil {
-			logger.Error(err, "failed to get system cert pool")
-			return opt, err
+			return opt, fmt.Errorf("loading the system certificate pool: %w", err)
 		}
 		certpool.AppendCertsFromPEM([]byte(ca))
 		opt.TLSConfig = &tls.Config{
@@ -367,8 +377,6 @@ func (r *ValkeyReconciler) clientOption(ctx context.Context, valkey *hyperv1.Val
 // per node and raises no events. Services still waiting for an address are a
 // transient state (errClusterNotReady); anything else is a real error.
 func (r *ValkeyReconciler) setClusterAnnounceIp(ctx context.Context, valkey *hyperv1.Valkey) error {
-	logger := log.FromContext(ctx)
-
 	ips, pending, err := r.fetchExternalIPs(ctx, valkey)
 	if err != nil {
 		return err
@@ -383,8 +391,7 @@ func (r *ValkeyReconciler) setClusterAnnounceIp(ctx context.Context, valkey *hyp
 	sort.Strings(pods)
 	for _, podName := range pods {
 		if err := r.announceIP(ctx, valkey, podName, ips[podName]); err != nil {
-			logger.Error(err, "failed to set cluster announce ip", "pod", podName)
-			return err
+			return fmt.Errorf("announcing the LoadBalancer IP of pod %s: %w", podName, err)
 		}
 	}
 	return nil
@@ -501,13 +508,10 @@ func externalIPs(valkey *hyperv1.Valkey, svcs []corev1.Service) (map[string]stri
 }
 
 func (r *ValkeyReconciler) getServicePassword(ctx context.Context, valkey *hyperv1.Valkey) (string, error) {
-	logger := log.FromContext(ctx)
-
 	secret := &corev1.Secret{}
 	err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: resources.PasswordSecretName(valkey)}, secret)
 	if err != nil {
-		logger.Error(err, "failed to fetch secret", "name", resources.PasswordSecretName(valkey))
-		return "", err
+		return "", fmt.Errorf("getting the password Secret %s: %w", resources.PasswordSecretName(valkey), err)
 	}
 	if secret.Data == nil {
 		return "", fmt.Errorf("secret %s/%s is empty", valkey.Namespace, resources.PasswordSecretName(valkey))
@@ -571,9 +575,25 @@ func ownedKinds() []client.Object {
 	}
 }
 
+// CacheNamespaces limits a cache to the namespaces the operator works in. Nil
+// (every namespace) when there are none.
+func CacheNamespaces(namespaces []string) map[string]cache.Config {
+	if len(namespaces) == 0 {
+		return nil
+	}
+	out := map[string]cache.Config{}
+	for _, ns := range namespaces {
+		out[ns] = cache.Config{}
+	}
+	return out
+}
+
 // CacheByObject scopes the informers of ownedKinds to the operator's own
 // objects, so the operator does not hold the metadata of every Service,
 // ConfigMap and Secret in the cluster.
+//
+// In a namespace-scoped operator the manager's DefaultNamespaces apply to
+// them too.
 func CacheByObject() map[client.Object]cache.ByObject {
 	by := map[client.Object]cache.ByObject{}
 	for _, obj := range ownedKinds() {
@@ -587,6 +607,9 @@ func (r *ValkeyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// Create, Update and Patch name the same field manager as Apply does,
 	// instead of the binary's name.
 	r.Client = client.WithFieldOwner(r.Client, fieldManager)
+	if r.StatefulSets == nil {
+		r.StatefulSets = mgr.GetCache()
+	}
 	// Only spec (generation), label and annotation changes of the Valkey
 	// itself trigger a reconcile. Its status, which the reconcile writes,
 	// does not: reacting to that would reconcile again after every write.
@@ -605,7 +628,11 @@ func (r *ValkeyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	for _, obj := range ownedKinds() {
 		b = b.Owns(obj, builder.OnlyMetadata)
 	}
-	b, err := watchServicePasswords(b, mgr)
+	var namespaces []string
+	if r.GlobalConfig != nil {
+		namespaces = r.GlobalConfig.WatchNamespaces
+	}
+	b, err := watchServicePasswords(b, mgr, namespaces)
 	if err != nil {
 		return err
 	}

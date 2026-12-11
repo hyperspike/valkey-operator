@@ -25,6 +25,11 @@ const (
 	// seconds, and a probe dials every pod, waiting out the dial timeout for
 	// each one that is down.
 	nodeProbeInterval = 30 * time.Second
+
+	// nodeProbeChangedInterval is that least time for a reconcile that
+	// changed the cluster: what the last probe said no longer holds, but a
+	// reshard changes it and requeues every second.
+	nodeProbeChangedInterval = 5 * time.Second
 )
 
 // nodeProbeTracker remembers when each Valkey's nodes were last probed for
@@ -34,13 +39,13 @@ type nodeProbeTracker struct {
 	last map[types.NamespacedName]time.Time
 }
 
-// due reports whether the Valkey's nodes may be probed now, and if so
-// records that they are being probed.
-func (t *nodeProbeTracker) due(valkey *hyperv1.Valkey, now time.Time) bool {
+// due reports whether the Valkey's nodes were last probed at least every ago,
+// and if so records that they are being probed now.
+func (t *nodeProbeTracker) due(valkey *hyperv1.Valkey, now time.Time, every time.Duration) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	key := client.ObjectKeyFromObject(valkey)
-	if last, ok := t.last[key]; ok && now.Sub(last) < nodeProbeInterval {
+	if last, ok := t.last[key]; ok && now.Sub(last) < every {
 		return false
 	}
 	if t.last == nil {
@@ -62,13 +67,13 @@ func (t *nodeProbeTracker) probed(valkey *hyperv1.Valkey, now time.Time) {
 
 // refreshNodeStatus probes the nodes into valkey.Status.Nodes; the status is
 // written with the rest when the reconcile ends, and only if it changed. With
-// throttle set it skips the probe if one ran less than nodeProbeInterval ago,
-// unless this reconcile already knows what the nodes report; the caller is a
-// path that requeues quickly.
-func (r *ValkeyReconciler) refreshNodeStatus(ctx context.Context, valkey *hyperv1.Valkey, throttle bool) {
+// every set it skips the probe if one ran less than every ago, unless this
+// reconcile already knows what the nodes report; the caller is a path that
+// requeues quickly.
+func (r *ValkeyReconciler) refreshNodeStatus(ctx context.Context, valkey *hyperv1.Valkey, every time.Duration) {
 	now := time.Now()
-	if throttle && sessionFrom(ctx).snapshot(resources.Valkey) == nil {
-		if !r.nodeProbes.due(valkey, now) {
+	if every > 0 && sessionFrom(ctx).snapshot(resources.Valkey) == nil {
+		if !r.nodeProbes.due(valkey, now, every) {
 			return
 		}
 	} else {

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -20,16 +21,18 @@ func TestApplyConfigData(t *testing.T) {
 	c := cfg.Defaults()
 	err := applyConfigData(c, map[string]string{
 		"nodes": "5", "nodeStatusRefresh": "1m", "valkeyImage": "v:1", "exporterImage": "e:1",
+		"maxConcurrentUpgrades": "0",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Nodes != 5 || c.NodeStatusRefresh != time.Minute || c.ValkeyImage != "v:1" || c.SidecarImage != "e:1" {
+	if c.Nodes != 5 || c.NodeStatusRefresh != time.Minute || c.ValkeyImage != "v:1" || c.SidecarImage != "e:1" || c.MaxConcurrentUpgrades != 0 {
 		t.Fatalf("unexpected config %+v", c)
 	}
 	for _, bad := range []map[string]string{
 		{"nodes": "three"}, {"nodes": "0"}, {"nodes": "99999999999"},
 		{"nodeStatusRefresh": "soon"}, {"nodeStatusRefresh": "-1s"},
+		{"maxConcurrentUpgrades": "all"}, {"maxConcurrentUpgrades": "-1"},
 	} {
 		if err := applyConfigData(cfg.Defaults(), bad); err == nil {
 			t.Errorf("%v: expected an error", bad)
@@ -66,5 +69,38 @@ func TestLoadConfig(t *testing.T) {
 	}).Build()
 	if _, err := loadConfig(ctx, broken, "ns", "x"); err == nil {
 		t.Fatal("expected an error")
+	}
+}
+
+func TestConfigMapName(t *testing.T) {
+	t.Setenv("CONFIG_NAME", "")
+	t.Setenv("INSTANCE_NAME", "")
+	t.Setenv("APP_NAME", "")
+	for _, step := range []struct{ env, value, want string }{
+		{"", "", "valkey-operator-config"},
+		{"APP_NAME", "app", "app-config"},
+		{"INSTANCE_NAME", "release", "release-config"},
+		{"CONFIG_NAME", "release-valkey-operator-config", "release-valkey-operator-config"},
+	} {
+		if step.env != "" {
+			t.Setenv(step.env, step.value)
+		}
+		if got := configMapName(); got != step.want {
+			t.Errorf("with %s: %q, want %q", step.env, got, step.want)
+		}
+	}
+}
+
+func TestParseNamespaces(t *testing.T) {
+	for v, want := range map[string][]string{
+		"": nil, " , ": nil, "a": {"a"}, "a, b,a,": {"a", "b"},
+	} {
+		got, err := parseNamespaces(v)
+		if err != nil || !slices.Equal(got, want) {
+			t.Errorf("%q = %v, %v; want %v", v, got, err, want)
+		}
+	}
+	if _, err := parseNamespaces("a,Not_A_Namespace"); err == nil {
+		t.Error("accepted a name that can't be a namespace's")
 	}
 }

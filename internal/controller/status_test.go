@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -242,6 +244,39 @@ func TestFinishStatusRetriesAFailedPatchAfterATerminalError(t *testing.T) {
 	}
 	if !apierrors.IsConflict(err) {
 		t.Fatalf("err = %v, want it to wrap the conflict", err)
+	}
+}
+
+// A reconcile whose status isn't stored has failed, and is no success.
+func TestLastSuccessNeedsAStoredStatus(t *testing.T) {
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "last-success", Generation: 1}}
+	r, c := hibernationFixture(t, vk)
+	defer deleteValkeyMetrics(client.ObjectKeyFromObject(vk))
+	refuse := true
+	r.Client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, p client.Patch, o ...client.SubResourcePatchOption) error {
+			if refuse {
+				return errors.New("refused")
+			}
+			return cl.SubResource(sub).Patch(ctx, obj, p, o...)
+		},
+	})
+	finish := func() error {
+		live := &hyperv1.Valkey{}
+		if err := c.Get(context.Background(), client.ObjectKeyFromObject(vk), live); err != nil {
+			t.Fatal(err)
+		}
+		ctx, _ := withStatusTracker(context.Background(), live)
+		_, err := r.finishStatus(ctx, live, reconcile.Result{}, nil)
+		return err
+	}
+	last := valkeyLastSuccess.WithLabelValues(vk.Namespace, vk.Name)
+	if err := finish(); err == nil || testutil.ToFloat64(last) != 0 {
+		t.Errorf("err = %v, last success %v after a refused patch", err, testutil.ToFloat64(last))
+	}
+	refuse = false
+	if err := finish(); err != nil || testutil.ToFloat64(last) == 0 {
+		t.Errorf("err = %v, last success %v", err, testutil.ToFloat64(last))
 	}
 }
 

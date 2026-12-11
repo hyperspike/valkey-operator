@@ -42,6 +42,9 @@ type session struct {
 	// snapshots are the last observations, by the component of the pods
 	// observed. A command that changes the cluster drops them.
 	snapshots map[string]*cluster.Snapshot
+	// dirty is set once anything in this reconcile changed the cluster or
+	// its pods, so an earlier reconcile's view of it no longer holds.
+	dirty bool
 }
 
 func newSession() *session {
@@ -83,6 +86,14 @@ func (s *session) changed() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	clear(s.snapshots)
+	s.dirty = true
+}
+
+// wasChanged reports whether this reconcile changed the cluster or its pods.
+func (s *session) wasChanged() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dirty
 }
 
 func (s *session) client(addr string) valkeyClient.Client {
@@ -174,8 +185,11 @@ func (r *ValkeyReconciler) observeAfresh(ctx context.Context, valkey *hyperv1.Va
 	}
 	for _, n := range snap.Nodes {
 		if !n.Connected {
-			log.FromContext(ctx).Info("node does not answer", "node", n.Name, "error", n.Err.Error())
+			log.FromContext(ctx).V(1).Info("node does not answer", "node", n.Name, "error", n.Err.Error())
 		}
+	}
+	if component == resources.Valkey {
+		recordSlotsAssigned(valkey, snap)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

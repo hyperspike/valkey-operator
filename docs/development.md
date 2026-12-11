@@ -55,3 +55,30 @@ export REGISTRY=localhost:5000; export VERSION=1; \
     make docker-build; make docker-push; \
     make build-installer; kubectl apply -f dist/install.yaml
 ```
+
+## Tests
+
+| Command | Runs |
+|---|---|
+| `make test` | unit tests and envtest, with the race detector. `ENVTEST_K8S_VERSION` picks the Kubernetes version |
+| `make lint` | golangci-lint, and [kube-api-linter](https://github.com/kubernetes-sigs/kube-api-linter) on `api/` |
+| `make govulncheck` | known vulnerabilities in what the code calls |
+| `make test-alerts` | the Prometheus alerts, with promtool in a container |
+| `make test-e2e` | the e2e suites, on the cluster of the current kubectl context |
+
+`E2E_LABEL_FILTER` picks e2e suites: `pr` is what runs on pull requests,
+`upgrade` goes from the last release (or `E2E_UPGRADE_FROM`) to the working
+tree, and `chaos` kills, wipes and cuts off primaries. `chaos` installs
+[Chaos Mesh](https://chaos-mesh.org) and expects nodes that run containerd.
+Pull requests don't run `chaos`; the nightly run has everything.
+
+## Logging
+
+- Return an error, wrapped with what was being done
+  (`fmt.Errorf("applying the Service: %w", err)`), and don't log it as well:
+  controller-runtime logs what a reconcile returns.
+- Info is for what the operator changes: a child applied, a failover, a
+  rollout step.
+- `V(1)` is for what a reconcile finds or waits for, which would repeat on
+  every one. `--zap-log-level=debug` shows it.
+- Log Kubernetes objects with `klog.KObj` or `klog.KRef`.

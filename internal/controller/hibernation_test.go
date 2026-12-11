@@ -63,13 +63,16 @@ func TestReconcileHibernation(t *testing.T) {
 	ctx := context.Background()
 	six := int32(6)
 	sts := &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"},
-		Spec:       appsv1.StatefulSetSpec{Replicas: &six},
-		Status:     appsv1.StatefulSetStatus{Replicas: 6},
+		ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default",
+			Annotations: map[string]string{upgradingAnnotation: annotationTrue}},
+		Spec:   appsv1.StatefulSetSpec{Replicas: &six},
+		Status: appsv1.StatefulSetStatus{Replicas: 6},
 	}
 	vk := hibernatingValkey()
 	vk.Status.Ready = true
 	vk.Status.Nodes = []hyperv1.NodeStatus{{Name: "vk-0", Role: "primary", Reachable: true}}
+	meta.SetStatusCondition(&vk.Status.Conditions, metav1.Condition{Type: ConditionUpgradePending,
+		Status: metav1.ConditionTrue, Reason: "Waiting"})
 	r, c := hibernationFixture(t, vk, sts)
 
 	// The StatefulSet is scaled to zero; Hibernated waits for the pods.
@@ -84,11 +87,17 @@ func TestReconcileHibernation(t *testing.T) {
 	if *got.Spec.Replicas != 0 {
 		t.Fatalf("replicas = %d, want 0", *got.Spec.Replicas)
 	}
+	if _, ok := got.Annotations[upgradingAnnotation]; ok {
+		t.Fatal("keeps its place in an operator upgrade while hibernating")
+	}
 	if vk.Status.Ready {
 		t.Fatal("Ready still set while hibernating")
 	}
 	if vk.Status.Nodes != nil {
 		t.Fatalf("status.nodes = %+v while the pods stop, want none", vk.Status.Nodes)
+	}
+	if meta.FindStatusCondition(vk.Status.Conditions, ConditionUpgradePending) != nil {
+		t.Fatal("still waits for an upgrade while hibernating")
 	}
 	cond := meta.FindStatusCondition(vk.Status.Conditions, ConditionHibernated)
 	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "Hibernating" {

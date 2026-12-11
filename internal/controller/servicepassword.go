@@ -7,6 +7,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -37,7 +38,7 @@ const servicePasswordIndex = "spec.servicePassword.name"
 // cache of every Secret's metadata, cut down to what names it (see
 // stripSecretMetadata). A metadata watch still sees every change, because
 // each one moves the resourceVersion.
-func watchServicePasswords(b *builder.Builder, mgr ctrl.Manager) (*builder.Builder, error) {
+func watchServicePasswords(b *builder.Builder, mgr ctrl.Manager, namespaces []string) (*builder.Builder, error) {
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &hyperv1.Valkey{}, servicePasswordIndex,
 		func(o client.Object) []string {
 			v, ok := o.(*hyperv1.Valkey)
@@ -53,6 +54,8 @@ func watchServicePasswords(b *builder.Builder, mgr ctrl.Manager) (*builder.Build
 		Scheme:           mgr.GetScheme(),
 		Mapper:           mgr.GetRESTMapper(),
 		DefaultTransform: stripSecretMetadata,
+		// Nil outside a namespace-scoped operator: every namespace.
+		DefaultNamespaces: CacheNamespaces(namespaces),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("creating the password Secret cache: %w", err)
@@ -78,7 +81,7 @@ func valkeysUsingPassword(ctx context.Context, c client.Reader, s client.Object)
 	if err := c.List(ctx, valkeys, client.InNamespace(s.GetNamespace()),
 		client.MatchingFields{servicePasswordIndex: s.GetName()}); err != nil {
 		log.FromContext(ctx).Error(err, "listing the Valkeys that use a password Secret",
-			"secret", client.ObjectKeyFromObject(s))
+			"Secret", klog.KObj(s))
 		return nil
 	}
 	reqs := make([]reconcile.Request, 0, len(valkeys.Items))

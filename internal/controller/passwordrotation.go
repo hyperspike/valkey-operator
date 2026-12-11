@@ -138,7 +138,7 @@ func (r *ValkeyReconciler) rotationWaits(ctx context.Context, err error) (bool, 
 	if !errors.Is(err, errClusterNotReady) {
 		return false, err
 	}
-	log.FromContext(ctx).Info("password rotation waiting for the pods", "reason", err.Error())
+	log.FromContext(ctx).V(1).Info("password rotation waiting for the pods", "reason", err.Error())
 	markProgressing(ctx, "RotatingPassword", err.Error())
 	return true, nil
 }

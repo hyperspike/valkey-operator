@@ -19,3 +19,21 @@ jobs:
         run: go version
       - name: Test it!
         run: make V=1 test
+  # The test job above runs on the newest supported Kubernetes, the Makefile's
+  # ENVTEST_K8S_VERSION; this one on the oldest.
+  test-oldest-kubernetes:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Test it!
+        run: make V=1 test ENVTEST_K8S_VERSION=1.34.1
+  alerts:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test the Prometheus alerts
+        run: make test-alerts

@@ -272,6 +272,9 @@ spec:
                   - type
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               consumers:
                 description: |-
                   Consumers is the number of consumers in the group at the last check,

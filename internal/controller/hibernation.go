@@ -112,11 +112,23 @@ func (r *ValkeyReconciler) reconcileHibernation(ctx context.Context, valkey *hyp
 		patch := client.MergeFrom(sts.DeepCopy())
 		zero := int32(0)
 		sts.Spec.Replicas = &zero
+		// Its place in an operator upgrade goes too: with no pods it is
+		// done, and on waking its pods start on the template it has.
+		// Holding on to it, it would come back to a place that another
+		// may have taken meanwhile.
+		delete(sts.Annotations, upgradingAnnotation)
 		if err := r.Patch(ctx, sts, patch); err != nil {
 			return true, err
 		}
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Hibernating", "Hibernate", "%s",
 			fmt.Sprintf("Stopping %d pods; their volumes are kept", running))
+	} else if _, ok := sts.Annotations[upgradingAnnotation]; ok {
+		// Hibernated by an operator that kept it.
+		patch := client.MergeFrom(sts.DeepCopy())
+		delete(sts.Annotations, upgradingAnnotation)
+		if err := r.Patch(ctx, sts, patch); err != nil {
+			return true, err
+		}
 	}
 	if sts.Status.Replicas > 0 {
 		r.setHibernated(valkey, metav1.ConditionFalse, "Hibernating",
@@ -163,6 +175,8 @@ func (r *ValkeyReconciler) setHibernated(valkey *hyperv1.Valkey, status metav1.C
 		valkey.Status.Nodes = nil
 		changed = true
 	}
+	// It takes no turn in an operator upgrade either. Waking, it asks again.
+	meta.RemoveStatusCondition(&valkey.Status.Conditions, ConditionUpgradePending)
 	if changed && status == metav1.ConditionTrue {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Hibernated", "Hibernate", "%s", msg)
 	}

@@ -91,7 +91,8 @@ func main() {
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	flag.BoolVar(&installCRDs, "install-crds", true,
 		"Install and upgrade the operator's CustomResourceDefinitions at startup. "+
-			"Turn it off when something else manages them, such as OLM.")
+			"Turn it off when something else manages them, such as OLM. "+
+			"With WATCH_NAMESPACE set it is off unless given.")
 	// Production logging (JSON, info level, stack traces on errors only);
 	// --zap-devel switches to the console format for local runs. Unlike the
 	// sidecar's, this logger samples: past 100 copies of a message in a
@@ -131,6 +132,21 @@ func main() {
 		TLSOpts: tlsOpts,
 	})
 
+	namespaces, err := parseNamespaces(os.Getenv(watchNamespacesEnv))
+	if err != nil {
+		setupLog.Error(err, "unable to tell which namespaces to watch")
+		os.Exit(1)
+	}
+	if len(namespaces) > 0 {
+		setupLog.Info("working in these namespaces only", "namespaces", namespaces)
+		// The CRDs belong to the whole cluster, where other operators may
+		// rely on another version, and a Role can't grant access to them.
+		// Asking for it on the command line still does it.
+		asked := false
+		flag.Visit(func(f *flag.Flag) { asked = asked || f.Name == "install-crds" })
+		installCRDs = installCRDs && asked
+	}
+
 	ctx := ctrl.SetupSignalHandler()
 	restCfg := ctrl.GetConfigOrDie()
 	if installCRDs {
@@ -166,7 +182,8 @@ func main() {
 		},
 		// The children the Valkey controller watches are listed by label,
 		// not cluster-wide.
-		Cache:                  cache.Options{ByObject: controller.CacheByObject()},
+		Cache: cache.Options{ByObject: controller.CacheByObject(),
+			DefaultNamespaces: controller.CacheNamespaces(namespaces)},
 		Controller:             config.Controller{ReconciliationTimeout: controller.ReconciliationTimeout},
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
@@ -198,6 +215,8 @@ func main() {
 		setupLog.Error(err, "unable to load the operator configuration")
 		os.Exit(1)
 	}
+	config.OperatorVersion = Version
+	config.WatchNamespaces = namespaces
 
 	if err = (&controller.ValkeyReconciler{
 		Client:       mgr.GetClient(),

@@ -50,6 +50,7 @@ are deleted with the consumer. `status` reports the consumers and pending
 entries left, and running totals of consumers reaped and entries reclaimed or
 dropped; the same totals are exported as `valkey_stream_consumers_reaped_total`,
 `valkey_stream_pending_reclaimed_total` and `valkey_stream_pending_dropped_total`.
+Checks that failed are counted in `valkey_stream_group_errors_total`.
 
 The stream, group and `valkeyRef` can't be changed, and deleting a
 `ValkeyStreamGroup` leaves the group in Valkey as it is.

@@ -82,7 +82,9 @@ jobs:
       run: |
         platform=${{ matrix.platform }}
         echo "Building for $GOOS/$GOARCH"
-        make V=1 GOOS=${platform%/*} GOARCH=${platform#*/}
+        # REGISTRY in this workflow's environment lacks the owner, and make
+        # would compile default images into the operator that don't exist.
+        make V=1 GOOS=${platform%/*} GOARCH=${platform#*/} REGISTRY=${{ env.REGISTRY }}/${{ github.repository_owner }}
     - name: Build and push Docker image
       id: docker_build_controller
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc

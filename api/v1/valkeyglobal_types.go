@@ -116,6 +116,7 @@ type GlobalMember struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +required
 	Name string `json:"name"`
 
 	// Seeds are host:port addresses of this member's nodes that the other
@@ -125,6 +126,7 @@ type GlobalMember struct {
 	// +kubebuilder:validation:MaxItems=16
 	// +kubebuilder:validation:items:MinLength=1
 	// +optional
+	// +listType=atomic
 	Seeds []string `json:"seeds,omitempty"`
 }
 
@@ -152,6 +154,7 @@ type ValkeyGlobalSpec struct {
 	// +kubebuilder:validation:MaxItems=9
 	// +listType=map
 	// +listMapKey=name
+	// +required
 	Members []GlobalMember `json:"members"`
 
 	// Home is the member that holds every primary and alone plans the slot
@@ -161,6 +164,7 @@ type ValkeyGlobalSpec struct {
 	// replicas. With placement Spread the home only creates the slots and
 	// is the member the others meet first.
 	// +kubebuilder:validation:MinLength=1
+	// +required
 	Home string `json:"home"`
 
 	// HomeEpoch numbers the home assignments. It must increase whenever home
@@ -222,13 +226,17 @@ type ValkeyGlobalSpec struct {
 // from the Valkey cluster itself.
 type GlobalMemberStatus struct {
 	// Name of the member.
+	// +required
 	Name string `json:"name"`
 	// Nodes is how many of the member's nodes the cluster knows.
+	// +required
 	Nodes int32 `json:"nodes"`
 	// Primaries is how many of them are primaries owning slots.
+	// +required
 	Primaries int32 `json:"primaries"`
 	// Reachable is false when the member's nodes are flagged fail or
 	// pfail, or none are known.
+	// +required
 	Reachable bool `json:"reachable"`
 }
 
@@ -285,10 +293,13 @@ type ValkeyGlobalStatus struct {
 // +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 type ValkeyGlobal struct {
-	metav1.TypeMeta   `json:",inline"`
+	metav1.TypeMeta `json:",inline"`
+	// +optional
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec   ValkeyGlobalSpec   `json:"spec,omitempty"`
+	// +optional
+	Spec ValkeyGlobalSpec `json:"spec,omitempty"`
+	// +optional
 	Status ValkeyGlobalStatus `json:"status,omitempty"`
 }
 

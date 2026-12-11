@@ -6,7 +6,7 @@ cluster or a single server.
 ## Start here
 
 - [Getting started](getting-started.md): a running cluster, and how to connect to it
-- [Installation](installation.md): Helm, plain manifests and OLM, and how CRDs are upgraded
+- [Installation](installation.md): Helm, plain manifests and OLM, and how CRDs are upgraded, for a whole cluster or some namespaces
 - [Verifying releases](signing.md): checking the signatures on images, charts and manifests
 
 ## Configuring a cluster
@@ -20,7 +20,8 @@ cluster or a single server.
 
 - [Rollouts](rollouts.md): how pods are replaced without losing writes
 - [Hibernation](hibernation.md): stopping an idle cluster and keeping its data
-- [Monitoring and status](monitoring.md): metrics, conditions and what each node reports
+- [Pausing](pausing.md): keeping the operator away during maintenance by hand
+- [Monitoring and status](monitoring.md): metrics, alerts, conditions and what each node reports
 - [Stream consumer groups](stream-consumer-groups.md): cleaning up dead consumers
 
 ## Contributing

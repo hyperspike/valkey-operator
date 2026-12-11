@@ -19,6 +19,7 @@ metadata:
 data:
   nodes: "3"
   nodeStatusRefresh: "5m"
+  maxConcurrentUpgrades: "1"
   valkeyImage: "ghcr.io/hyperspike/valkey:9.2.1"
   exporterImage: "ghcr.io/hyperspike/valkey-sidecar:v0.0.51"
 ---

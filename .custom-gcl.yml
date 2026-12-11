@@ -1,0 +1,10 @@
+# golangci-lint with the kube-api-linter plugin, built by make lint-api.
+# version is the golangci-lint version; keep it at the Makefile's
+# GOLANGCI_LINT_VERSION. kube-api-linter has no releases, so it is pinned to a
+# commit.
+version: v2.15.0
+name: golangci-lint-kube-api-linter
+destination: ./bin
+plugins:
+- module: sigs.k8s.io/kube-api-linter
+  version: v0.0.0-20261030144752-d90122c89087

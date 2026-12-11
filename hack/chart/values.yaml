@@ -1,0 +1,11 @@
+# The only namespaces the operator works in; empty is all of them. It then has a
+# Role in each instead of a ClusterRole, and leaves the CRDs to you: Helm
+# installs them once and never upgrades them, so apply them with each new version.
+watchNamespaces: []
+# The operator's own ServiceMonitor and alerts (a PrometheusRule). They need the
+# Prometheus operator's CRDs, and the metrics-reader ClusterRole bound to
+# Prometheus's service account.
+monitoring:
+  enabled: false
+  # Labels Prometheus selects the two by, e.g. {release: prometheus}.
+  labels: {}

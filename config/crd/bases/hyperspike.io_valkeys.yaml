@@ -1351,6 +1351,7 @@ spec:
                   type: object
                   x-kubernetes-map-type: atomic
                 type: array
+                x-kubernetes-list-type: atomic
               issuerRef:
                 description: |-
                   IssuerRef is the cert-manager issuer that signs the server
@@ -1386,6 +1387,7 @@ spec:
                       items:
                         type: string
                       type: array
+                      x-kubernetes-list-type: atomic
                     path:
                       description: Path to the module shared library.
                       minLength: 1
@@ -1395,6 +1397,7 @@ spec:
                   - path
                   type: object
                 type: array
+                x-kubernetes-list-type: atomic
               networkPolicy:
                 description: |-
                   NetworkPolicy has the operator write an ingress policy for the Valkey
@@ -1540,6 +1543,7 @@ spec:
                           x-kubernetes-map-type: atomic
                       type: object
                     type: array
+                    x-kubernetes-list-type: atomic
                   enabled:
                     default: false
                     description: Enabled turns the policy on. Turning it off deletes
@@ -1683,6 +1687,7 @@ spec:
                           x-kubernetes-map-type: atomic
                       type: object
                     type: array
+                    x-kubernetes-list-type: atomic
                   type:
                     default: Kubernetes
                     description: Type is Kubernetes (the default), Calico or Cilium.
@@ -1753,6 +1758,7 @@ spec:
                         maxItems: 16
                         minItems: 1
                         type: array
+                        x-kubernetes-list-type: atomic
                     type: object
                 type: object
                 x-kubernetes-validations:
@@ -2457,6 +2463,7 @@ spec:
                       type: string
                   type: object
                 type: array
+                x-kubernetes-list-type: atomic
               topologySpreadConstraints:
                 description: |-
                   TopologySpreadConstraints spread the pods over topology domains,
@@ -2682,7 +2689,8 @@ spec:
                 description: |-
                   Conditions are the Valkey's standard conditions (Ready, Available,
                   Progressing, Degraded) and the feature conditions (PersistenceApplied,
-                  Hibernated, StorageSynced, PVCRetentionPolicyApplied).
+                  Hibernated, Paused, UpgradePending, StorageSynced,
+                  PVCRetentionPolicyApplied).
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -2870,6 +2878,7 @@ spec:
                         maxItems: 16
                         minItems: 1
                         type: array
+                        x-kubernetes-list-type: atomic
                     type: object
                 type: object
                 x-kubernetes-validations:
@@ -2964,6 +2973,7 @@ spec:
                             maxItems: 16
                             minItems: 1
                             type: array
+                            x-kubernetes-list-type: atomic
                         type: object
                     type: object
                     x-kubernetes-validations:
@@ -2998,6 +3008,10 @@ spec:
                   source:
                     description: Source is the pod the slots move from.
                     type: string
+                  startedAt:
+                    description: StartedAt is when the operator started the migration.
+                    format: date-time
+                    type: string
                   target:
                     description: Target is the pod the slots move to.
                     type: string
@@ -3006,6 +3020,25 @@ spec:
                 - slots
                 - source
                 - target
+                type: object
+              workload:
+                description: |-
+                  Workload is what the pods are made from. After an operator upgrade it
+                  shows which Valkeys have moved to the new version and images, and which
+                  still wait (the UpgradePending condition).
+                properties:
+                  exporterImage:
+                    description: ExporterImage is the image of the metrics exporter,
+                      when there is one.
+                    type: string
+                  operatorVersion:
+                    description: |-
+                      OperatorVersion is the version of the operator the pod template is
+                      from. It is empty when that operator did not record it.
+                    type: string
+                  valkeyImage:
+                    description: ValkeyImage is the image of the Valkey server.
+                    type: string
                 type: object
             type: object
         type: object

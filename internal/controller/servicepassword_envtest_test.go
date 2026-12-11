@@ -41,7 +41,7 @@ var _ = Describe("The user's password Secret", func() {
 		b := ctrl.NewControllerManagedBy(mgr).Named("password-watch-test").
 			For(&hyperspikeiov1.Valkey{}).
 			WithOptions(controller.Options{SkipNameValidation: ptr.To(true)})
-		b, err = watchServicePasswords(b, mgr)
+		b, err = watchServicePasswords(b, mgr, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(b.Complete(reconcile.Func(func(_ context.Context, req reconcile.Request) (reconcile.Result, error) {
 			if req.Name == "vk-user-password" {

@@ -37,6 +37,7 @@ const (
 type ValkeyRef struct {
 	// Name of the Valkey.
 	// +kubebuilder:validation:MinLength=1
+	// +required
 	Name string `json:"name"`
 }
 
@@ -84,16 +85,19 @@ type StreamReapSpec struct {
 type ValkeyStreamGroupSpec struct {
 	// ValkeyRef is the Valkey holding the stream.
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="valkeyRef is immutable"
+	// +required
 	ValkeyRef ValkeyRef `json:"valkeyRef"`
 
 	// Stream is the stream key.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="stream is immutable"
+	// +required
 	Stream string `json:"stream"`
 
 	// Group is the consumer group.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="group is immutable"
+	// +required
 	Group string `json:"group"`
 
 	// Create creates the group (and the stream, with MKSTREAM) when it does
@@ -129,6 +133,8 @@ type ValkeyStreamGroupStatus struct {
 
 	// Conditions: Ready is true once the group exists and was checked.
 	// +optional
+	// +listType=map
+	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type"`
 
 	// Consumers is the number of consumers in the group at the last check,
@@ -177,10 +183,13 @@ type ValkeyStreamGroupStatus struct {
 // +kubebuilder:printcolumn:name="Reaped",type="integer",JSONPath=".status.reaped"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 type ValkeyStreamGroup struct {
-	metav1.TypeMeta   `json:",inline"`
+	metav1.TypeMeta `json:",inline"`
+	// +optional
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec   ValkeyStreamGroupSpec   `json:"spec,omitempty"`
+	// +optional
+	Spec ValkeyStreamGroupSpec `json:"spec,omitempty"`
+	// +optional
 	Status ValkeyStreamGroupStatus `json:"status,omitempty"`
 }
 

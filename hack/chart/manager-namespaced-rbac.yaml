@@ -1,0 +1,28 @@
+{{- /* With watchNamespaces set, a Role in each of them replaces the manager's ClusterRole. */}}
+{{- range .Values.watchNamespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "valkey-operator.fullname" $ }}-manager-role
+  namespace: {{ . }}
+  labels:
+  {{- include "valkey-operator.labels" $ | nindent 4 }}
+@RULES@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "valkey-operator.fullname" $ }}-manager-rolebinding
+  namespace: {{ . }}
+  labels:
+  {{- include "valkey-operator.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: '{{ include "valkey-operator.fullname" $ }}-manager-role'
+subjects:
+- kind: ServiceAccount
+  name: '{{ include "valkey-operator.serviceAccountName" $ }}'
+  namespace: '{{ $.Release.Namespace }}'
+{{- end }}

@@ -61,8 +61,18 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	existing := &appsv1.StatefulSet{}
 	if err := r.Get(ctx, client.ObjectKeyFromObject(sts), existing); apierrors.IsNotFound(err) {
 		sessionFrom(ctx).changed()
-		_, err := r.applyChild(ctx, valkey, sts)
-		return err
+		sts.Annotations = r.appliedAnnotations(valkey)
+		if _, err := r.applyChild(ctx, valkey, sts); err != nil {
+			return err
+		}
+		if t := trackerFrom(ctx); t != nil {
+			t.rolloutPods = ptr.To(int32(0))
+		}
+		recordWorkload(valkey, sts)
+		// Created on this operator's template: nothing of its waits, also
+		// if the StatefulSet it replaces did.
+		r.setUpgradePending(valkey, "")
+		return nil
 	} else if err != nil {
 		return err
 	}
@@ -84,10 +94,31 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	if err != nil {
 		return err
 	}
+	wait, applied := "", false
 	if equality.Semantic.DeepEqual(stored.Spec.Template, existing.Spec.Template) {
 		sts = quiet
-	} else if gatedRollout(valkey) {
-		sts.Spec.UpdateStrategy = holdAll(existing)
+		if sts.Annotations, err = r.settledAnnotations(ctx, valkey, existing); err != nil {
+			return err
+		}
+	} else {
+		if sts.Annotations, wait, err = r.admitTemplate(ctx, valkey, existing, &quiet.Spec.Template); err != nil {
+			return err
+		}
+		if sts.Annotations[upgradingAnnotation] != "" && existing.Annotations[upgradingAnnotation] == "" {
+			// It took a place: give it back unless it is applied.
+			defer func() {
+				if !applied {
+					r.places.release(client.ObjectKeyFromObject(valkey))
+				}
+			}()
+		}
+		switch {
+		case wait != "":
+			sts.Spec.Template = *existing.Spec.Template.DeepCopy()
+			stored.Spec.Template = existing.Spec.Template
+		case gatedRollout(valkey):
+			sts.Spec.UpdateStrategy = holdAll(existing)
+		}
 	}
 	r.setRetentionPolicyCondition(valkey, equality.Semantic.DeepEqual(
 		resources.NormalizeRetentionPolicy(stored.Spec.PersistentVolumeClaimRetentionPolicy),
@@ -101,8 +132,29 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		// The pods are about to change under what they reported.
 		sessionFrom(ctx).changed()
 	}
-	if _, err := r.applyChild(ctx, valkey, sts); err != nil || len(changed) == 0 {
+	if _, err := r.applyChild(ctx, valkey, sts); err != nil {
 		return err
+	}
+	applied = true
+	// Only now is it what the pods are made from.
+	r.setUpgradePending(valkey, wait)
+	recordWorkload(valkey, sts)
+	if t := trackerFrom(ctx); t != nil {
+		t.upgrading = sts.Annotations[upgradingAnnotation] != ""
+		// The rollout gauge, from what was just read and applied: the
+		// steps after this one move only the partition.
+		roll := existing.DeepCopy()
+		roll.Spec.Replicas = sts.Spec.Replicas
+		if !equality.Semantic.DeepEqual(stored.Spec.Template, existing.Spec.Template) {
+			// A new template: every pod is to be replaced, though the status
+			// read before it still says none is.
+			t.rolloutPods = ptr.To(podsToReplace(roll))
+		} else {
+			t.rolloutPods = ptr.To(podsToRoll(roll))
+		}
+	}
+	if len(changed) == 0 {
+		return nil
 	}
 	r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Update", "%s",
 		fmt.Sprintf("StatefulSet %s/%s is updated (%s)", valkey.Namespace, valkey.Name, strings.Join(changed, ", ")))
@@ -306,12 +358,9 @@ func preserveNodesEnv(existing, desired []corev1.EnvVar) {
 // unset) or, with emptyDir, none; compare against that rather than
 // spec.storage.
 func (r *ValkeyReconciler) checkStorageSpec(ctx context.Context, valkey *hyperv1.Valkey, existingSts *appsv1.StatefulSet) error {
-	logger := log.FromContext(ctx)
 	if want := len(resources.VolumeClaimTemplates(valkey)); len(existingSts.Spec.VolumeClaimTemplates) != want {
-		err := fmt.Errorf("statefulset has %d volume claim templates, expected %d; volume claim templates cannot be updated in a statefulset",
+		return fmt.Errorf("statefulset has %d volume claim templates, expected %d; volume claim templates cannot be updated in a statefulset",
 			len(existingSts.Spec.VolumeClaimTemplates), want)
-		logger.Error(err, "unable to update storage in statefulset")
-		return err
 	}
 	if valkey.Spec.EmptyDir != nil {
 		// No claim template to compare; a sizeLimit or medium change is
@@ -319,11 +368,11 @@ func (r *ValkeyReconciler) checkStorageSpec(ctx context.Context, valkey *hyperv1
 		return nil
 	}
 	defaultStorageClass, err := r.defaultStorageClass(ctx)
-	if err != nil {
-		// Without the default class a claim template that leaves it unset
-		// can't be compared reliably; skip the check rather than report a
+	unknownDefault := apierrors.IsForbidden(err)
+	if err != nil && !unknownDefault {
+		// The next reconcile may know: skip the check rather than report a
 		// mismatch that isn't there.
-		logger.Error(err, "failed to look up the default storage class; skipping the storage spec check")
+		log.FromContext(ctx).Error(err, "cannot look up the default storage class; skipping the storage spec check")
 		return nil
 	}
 	currentPVCSpec := existingSts.Spec.VolumeClaimTemplates[0].Spec
@@ -332,6 +381,11 @@ func (r *ValkeyReconciler) checkStorageSpec(ctx context.Context, valkey *hyperv1
 		// The default is Filesystem
 		fs := corev1.PersistentVolumeFilesystem
 		definedPVCSpec.VolumeMode = &fs
+	}
+	if unknownDefault && (definedPVCSpec.StorageClassName == nil || currentPVCSpec.StorageClassName == nil) {
+		// An operator limited to some namespaces never knows what an unset
+		// class stands for. Everything else is still compared.
+		definedPVCSpec.StorageClassName, currentPVCSpec.StorageClassName = nil, nil
 	}
 	if definedPVCSpec.StorageClassName == nil {
 		definedPVCSpec.StorageClassName = &defaultStorageClass
@@ -366,7 +420,7 @@ func (r *ValkeyReconciler) defaultStorageClass(ctx context.Context) (string, err
 		return "", fmt.Errorf("listing storage classes: %w", err)
 	}
 	for _, sc := range storageClassList.Items {
-		if sc.Annotations["storageclass.kubernetes.io/is-default-class"] == "true" {
+		if sc.Annotations["storageclass.kubernetes.io/is-default-class"] == annotationTrue {
 			return sc.Name, nil
 		}
 	}
@@ -415,8 +469,6 @@ const ConditionStorageSynced = "StorageSynced"
 // (immutable) volume claim template. The event and log line are emitted only
 // when the condition changes, not on every reconcile.
 func (r *ValkeyReconciler) setStorageCondition(ctx context.Context, valkey *hyperv1.Valkey, current, defined corev1.PersistentVolumeClaimSpec) {
-	logger := log.FromContext(ctx)
-
 	cond := metav1.Condition{
 		Type:               ConditionStorageSynced,
 		Status:             metav1.ConditionTrue,
@@ -434,7 +486,7 @@ func (r *ValkeyReconciler) setStorageCondition(ctx context.Context, valkey *hype
 		return
 	}
 	if !inSync {
-		logger.Info("storage spec differs from the statefulset's volume claim template, which cannot be changed; keeping the existing storage",
+		log.FromContext(ctx).Info("storage spec differs from the statefulset's volume claim template, which cannot be changed; keeping the existing storage",
 			"diff", cmp.Diff(current, defined))
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "StorageSpecChanged", "Reconcile", "%s",
 			fmt.Sprintf("spec.storage differs from StatefulSet %s/%s; volume claim templates are immutable, so the existing storage is kept (see operator logs for the diff)",

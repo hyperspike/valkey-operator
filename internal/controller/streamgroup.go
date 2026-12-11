@@ -50,6 +50,7 @@ const (
 	reasonStreamGroupReady    = "Reconciled"
 	reasonValkeyNotFound      = "ValkeyNotFound"
 	reasonValkeyNotReady      = "ValkeyNotReady"
+	reasonValkeyPaused        = "ValkeyPaused"
 	reasonConnectFailed       = "ConnectFailed"
 	reasonGroupNotFound       = "GroupNotFound"
 	reasonReapFailed          = "ReapFailed"
@@ -66,7 +67,7 @@ const (
 
 // streamGroupLabels are the labels of the stream metrics: the
 // ValkeyStreamGroup's namespace and name.
-var streamGroupLabels = []string{"namespace", "name"}
+var streamGroupLabels = []string{labelNamespace, labelName}
 
 var (
 	streamConsumersReaped = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -81,10 +82,16 @@ var (
 		Name: "valkey_stream_pending_dropped_total",
 		Help: "Pending entries discarded with a reaped stream consumer.",
 	}, streamGroupLabels)
+	// Reconcile returns no error for these, so controller-runtime's metrics
+	// don't count them.
+	streamGroupErrors = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "valkey_stream_group_errors_total",
+		Help: "Checks of a ValkeyStreamGroup that failed.",
+	}, streamGroupLabels)
 )
 
 func init() {
-	metrics.Registry.MustRegister(streamConsumersReaped, streamPendingReclaimed, streamPendingDropped)
+	metrics.Registry.MustRegister(streamConsumersReaped, streamPendingReclaimed, streamPendingDropped, streamGroupErrors)
 }
 
 // ValkeyStreamGroupReconciler reconciles a ValkeyStreamGroup object: it
@@ -122,14 +129,19 @@ func (r *ValkeyStreamGroupReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	interval := durationOr(sg.Spec.Interval, defaultStreamInterval)
 
 	result, cond, err := r.reconcileGroup(ctx, sg, interval)
+	// increase() doesn't see the first failure of a series that starts at 1.
+	failures := streamGroupErrors.WithLabelValues(sg.Namespace, sg.Name)
+	failures.Add(0)
+	if err != nil {
+		failures.Inc()
+	}
 	cond.Type = streamGroupReady
 	cond.ObservedGeneration = sg.Generation
 	meta.SetStatusCondition(&sg.Status.Conditions, cond)
 	sg.Status.ObservedGeneration = sg.Generation
 	if !equality.Semantic.DeepEqual(orig.Status, sg.Status) {
 		if perr := r.Status().Patch(ctx, sg, client.MergeFrom(orig)); perr != nil {
-			logger.Error(perr, "failed to update ValkeyStreamGroup status")
-			return ctrl.Result{}, errors.Join(err, perr)
+			return ctrl.Result{}, errors.Join(err, fmt.Errorf("updating the status: %w", perr))
 		}
 	}
 	if err != nil {
@@ -141,7 +153,7 @@ func (r *ValkeyStreamGroupReconciler) Reconcile(ctx context.Context, req ctrl.Re
 // deleteStreamGroupMetrics drops the metric series of a deleted
 // ValkeyStreamGroup.
 func deleteStreamGroupMetrics(namespace, name string) {
-	for _, c := range []*prometheus.CounterVec{streamConsumersReaped, streamPendingReclaimed, streamPendingDropped} {
+	for _, c := range []*prometheus.CounterVec{streamConsumersReaped, streamPendingReclaimed, streamPendingDropped, streamGroupErrors} {
 		c.DeleteLabelValues(namespace, name)
 	}
 }
@@ -170,6 +182,9 @@ func (r *ValkeyStreamGroupReconciler) reconcileGroup(ctx context.Context, sg *hy
 			return retry, notReady(reasonValkeyNotFound, "Valkey %s not found", sg.Spec.ValkeyRef.Name), nil
 		}
 		return retry, notReady(reasonValkeyNotFound, "getting Valkey %s: %v", sg.Spec.ValkeyRef.Name, err), err
+	}
+	if paused(valkey) {
+		return retry, notReady(reasonValkeyPaused, "Valkey %s is paused", valkey.Name), nil
 	}
 	if !valkey.Status.Ready {
 		return retry, notReady(reasonValkeyNotReady, "Valkey %s is not ready", valkey.Name), nil
@@ -282,7 +297,7 @@ func (r *ValkeyStreamGroupReconciler) reap(ctx context.Context, sg *hyperv1.Valk
 		return true, err
 	}
 	if kept != "" {
-		logger.Info("not deleting stale consumer", "consumer", c.name, "reason", kept)
+		logger.V(1).Info("not deleting stale consumer", "consumer", c.name, "reason", kept)
 		return true, nil
 	}
 	now := metav1.Now()
