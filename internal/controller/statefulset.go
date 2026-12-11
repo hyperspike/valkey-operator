@@ -136,9 +136,15 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		t.upgrading = sts.Annotations[upgradingAnnotation] != ""
 		// The rollout gauge, from what was just read and applied: the
 		// steps after this one move only the partition.
-		roll := existing.DeepCopy()
-		roll.Spec.Replicas = sts.Spec.Replicas
-		t.rolloutPods = ptr.To(podsToRoll(roll))
+		if !equality.Semantic.DeepEqual(stored.Spec.Template, existing.Spec.Template) {
+			// A new template: every pod is to be replaced, though the status
+			// read before it still says none is.
+			t.rolloutPods = ptr.To(ptr.Deref(sts.Spec.Replicas, 1))
+		} else {
+			roll := existing.DeepCopy()
+			roll.Spec.Replicas = sts.Spec.Replicas
+			t.rolloutPods = ptr.To(podsToRoll(roll))
+		}
 	}
 	if len(changed) == 0 {
 		return nil

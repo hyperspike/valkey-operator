@@ -119,6 +119,10 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 	} else if seen := valkey.Status.ObservedGeneration; seen != 0 && seen != valkey.Generation {
 		// Edited while no operator ran.
 		edited = true
+	} else {
+		// A password rotation or a change of the Global bumps no generation:
+		// one that came while no operator ran shows only in the template.
+		edited = inputsChanged(&existing.Spec.Template, desired)
 	}
 	if ptr.Deref(existing.Spec.Replicas, 1) == 0 && existing.Status.Replicas == 0 {
 		// Waking from hibernation: no pod is replaced. On the old template
@@ -196,6 +200,39 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 		return now, "", nil
 	}
 	return later, "waiting for " + strings.Join(busy, ", "), nil
+}
+
+// inputsChanged reports whether the parts of a pod template that come from
+// other objects than the Valkey, and that every operator writes the same way,
+// differ between two templates: the password rotation auth.conf is at, and
+// what the Valkey's Global puts in. Such a difference is not the operator's.
+func inputsChanged(live, desired *corev1.PodTemplateSpec) bool {
+	if was := live.Annotations[resources.PasswordRevisionAnnotation]; was != "" &&
+		was != desired.Annotations[resources.PasswordRevisionAnnotation] {
+		return true
+	}
+	return globalInputs(live) != globalInputs(desired)
+}
+
+// globalInputs is what a ValkeyGlobal puts in a pod template.
+func globalInputs(t *corev1.PodTemplateSpec) string {
+	var out string
+	for _, c := range t.Spec.Containers {
+		if c.Name != resources.Valkey {
+			continue
+		}
+		for _, e := range c.Env {
+			if e.Name == resources.LocalHostSuffixEnv {
+				out = e.Value
+			}
+		}
+	}
+	for _, v := range t.Spec.Volumes {
+		if v.Name == resources.GlobalLBVolume {
+			out += "\x00lb"
+		}
+	}
+	return out
 }
 
 // stuckPods reports whether any pod of the Valkey can't start its server (see

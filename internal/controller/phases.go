@@ -138,12 +138,15 @@ func waitServing(ctx context.Context, reason string, err error) (ctrl.Result, er
 // Ready, so it is never stale while the cluster changes shape, and looks
 // whether the cluster serves all the same, as it does while slots migrate.
 func (r *ValkeyReconciler) waitUnready(ctx context.Context, valkey *hyperv1.Valkey, err error) (ctrl.Result, error) {
-	if t := trackerFrom(ctx); t != nil {
+	notReady := errors.Is(err, errClusterNotReady)
+	// Whether it serves matters only to a Valkey that is or will be marked
+	// not Ready (see setStandardConditions), and the probe dials every pod.
+	if t := trackerFrom(ctx); t != nil && (notReady || !valkey.Status.Ready) {
 		if snap, serr := r.observe(ctx, valkey); serr == nil {
 			t.serving = snap.Serving(int(resources.PodCount(valkey)))
 		}
 	}
-	if !errors.Is(err, errClusterNotReady) {
+	if !notReady {
 		return ctrl.Result{}, err
 	}
 	log.FromContext(ctx).V(1).Info("cluster not ready, requeueing", "reason", err.Error())
