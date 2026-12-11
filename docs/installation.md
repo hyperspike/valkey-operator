@@ -75,8 +75,9 @@ anything in one. Some things differ:
   the new ones yourself when you upgrade:
   `helm show crds oci://ghcr.io/hyperspike/charts/valkey-operator | kubectl apply --server-side -f -`
 - It can't read nodes or StorageClasses. `status.nodes` has no zones,
-  replicas aren't placed by zone, and a volume that can't be expanded is only
-  found out when Kubernetes refuses it.
+  replicas aren't placed by zone, and `StorageSynced` doesn't notice a
+  `spec.storage` that only changes between a named StorageClass and the
+  default one.
 
 Installing still takes the rights of a cluster admin: the CRDs, and the
 ClusterRole that lets the operator check who reads its metrics, are

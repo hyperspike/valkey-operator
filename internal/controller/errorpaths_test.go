@@ -11,6 +11,7 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -23,6 +24,7 @@ import (
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 	globalcfg "hyperspike.io/valkey-operator/cfg"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 // What a reconcile does when the API server refuses it. Whole reconciles run
@@ -187,6 +189,50 @@ func TestReconcileWithoutClusterScopedReads(t *testing.T) {
 	}
 	if d := condition(t, storedValkey(t, c, req), hyperv1.ValkeyConditionDegraded); d.Status != metav1.ConditionFalse {
 		t.Errorf("Degraded = %+v", d)
+	}
+}
+
+// An operator that may not read StorageClasses still notices a change of
+// spec.storage, other than from or to a class that is left unset.
+func TestStorageCheckWithoutStorageClasses(t *testing.T) {
+	r, _, _ := errorFixture(t, interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return forbidden("StorageClass", "")
+		},
+	})
+	storage := func(size, class string) *corev1.PersistentVolumeClaim {
+		c := &corev1.PersistentVolumeClaim{Spec: corev1.PersistentVolumeClaimSpec{Resources: corev1.VolumeResourceRequirements{
+			Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(size)}}}}
+		if class != "" {
+			c.Spec.StorageClassName = &class
+		}
+		return c
+	}
+	for _, tc := range []struct {
+		name     string
+		old, new *corev1.PersistentVolumeClaim
+		want     metav1.ConditionStatus
+	}{
+		{"same", storage("10Gi", ""), storage("10Gi", ""), metav1.ConditionTrue},
+		{"larger", storage("10Gi", ""), storage("50Gi", ""), metav1.ConditionFalse},
+		{"larger, and a class", storage("10Gi", ""), storage("50Gi", "fast"), metav1.ConditionFalse},
+		{"maybe the default class", storage("10Gi", ""), storage("10Gi", "fast"), metav1.ConditionTrue},
+		{"another class", storage("10Gi", "slow"), storage("10Gi", "fast"), metav1.ConditionFalse},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vk := &hyperv1.Valkey{Spec: hyperv1.ValkeySpec{Shards: 3, Storage: tc.old}}
+			sts := &appsv1.StatefulSet{}
+			sts.Spec.VolumeClaimTemplates = resources.VolumeClaimTemplates(vk)
+			fs := corev1.PersistentVolumeFilesystem // as the API server defaults it
+			sts.Spec.VolumeClaimTemplates[0].Spec.VolumeMode = &fs
+			vk.Spec.Storage = tc.new
+			if err := r.checkStorageSpec(context.Background(), vk, sts); err != nil {
+				t.Fatal(err)
+			}
+			if c := condition(t, vk, ConditionStorageSynced); c.Status != tc.want {
+				t.Errorf("StorageSynced = %+v, want %s", c, tc.want)
+			}
+		})
 	}
 }
 

@@ -95,6 +95,25 @@ func (f *topologyFixture) pass() error {
 	return f.r.checkHealth(ctx, f.vk)
 }
 
+// serving reports whether a pass that ended in err leaves the Valkey
+// Available.
+func (f *topologyFixture) serving(err error) bool {
+	f.t.Helper()
+	vk := f.vk.DeepCopy()
+	ctx, tr := withStatusTracker(context.Background(), vk)
+	if _, werr := f.r.waitUnready(ctx, vk, err); !errors.Is(werr, errHalt) {
+		f.t.Fatal(werr)
+	}
+	if vk.Status.Ready {
+		f.t.Error("status.ready is kept")
+	}
+	setStandardConditions(vk, tr, nil)
+	if condition(f.t, vk, hyperv1.ValkeyConditionReady).Status != metav1.ConditionFalse {
+		f.t.Error("Ready while the cluster changes shape")
+	}
+	return condition(f.t, vk, hyperv1.ValkeyConditionAvailable).Status == metav1.ConditionTrue
+}
+
 // settle reconciles until the cluster is healthy, and once more to see that
 // nothing is left to do.
 func (f *topologyFixture) settle() {
@@ -240,6 +259,9 @@ func TestReshardDoesNotWait(t *testing.T) {
 	for range 20 {
 		err := f.pass()
 		if m := f.vk.Status.SlotMigration; m != nil {
+			if !f.serving(err) {
+				t.Errorf("not Available while slots migrate (%v)", err)
+			}
 			migration = m.DeepCopy()
 			if d := requeueFor(err).RequeueAfter; d > 2*time.Second {
 				t.Errorf("comes back in %s while migrating (%v)", d, err)
@@ -264,6 +286,19 @@ func TestReshardDoesNotWait(t *testing.T) {
 	}
 	if started != 1 {
 		t.Errorf("%d migrations started, want 1: %v", started, f.sim.Commands)
+	}
+}
+
+// A cluster with a pod down, or that was never formed, isn't Available.
+func TestUnreadyClusterIsNotServing(t *testing.T) {
+	f := newTopology(t, "9.0.1", 3, 0)
+	if f.serving(notReadyf("not formed")) {
+		t.Error("Available before it has slots")
+	}
+	f.settle()
+	f.sim.Stop(f.pod("vk-1").Status.PodIP)
+	if f.serving(notReadyf("node vk-1 is not reachable yet")) {
+		t.Error("Available with a primary down")
 	}
 }
 

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -65,6 +66,35 @@ func TestPause(t *testing.T) {
 	}
 	if n := len(recorder.Events); n != 1 {
 		t.Errorf("%d events, want the pause reported once", n)
+	}
+
+	// A status that can't be written is retried, and the event sent once.
+	fresh := got.DeepCopy()
+	fresh.Status.Conditions = nil
+	if err := c.Status().Update(ctx, fresh); err != nil {
+		t.Fatal(err)
+	}
+	fail := true
+	working := r.Client
+	r.Client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, p client.Patch, o ...client.SubResourcePatchOption) error {
+			if fail {
+				return errors.New("no API server")
+			}
+			return cl.SubResource(sub).Patch(ctx, obj, p, o...)
+		},
+	})
+	sent := len(recorder.Events)
+	if _, err := r.reconcilePause(ctx, fresh.DeepCopy()); err == nil || len(recorder.Events) != sent {
+		t.Errorf("err = %v, %d events for a pause that wasn't recorded", err, len(recorder.Events)-sent)
+	}
+	fail = false
+	if _, err := r.reconcilePause(ctx, fresh); err != nil || len(recorder.Events) != sent+1 {
+		t.Errorf("err = %v, %d events, want 1", err, len(recorder.Events)-sent)
+	}
+	r.Client = working
+	if err := c.Get(ctx, req.NamespacedName, got); err != nil {
+		t.Fatal(err)
 	}
 
 	// Only "true" pauses; without it the condition goes.

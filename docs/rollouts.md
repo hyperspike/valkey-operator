@@ -29,6 +29,14 @@ healthy and every replica is in sync:
   deleted or evicted outside a rollout (a node drain, say).
   `spec.terminationGracePeriodSeconds` (default 60) bounds the handoff and
   the shutdown save.
+- A pod that can't start on the new template (its image can't be pulled, it
+  crashes, or it fits on no node) stops the rollout there. Correct the spec,
+  and the operator replaces that pod and goes on. It leaves the pod alone if
+  that could lose data: on `emptyDir`, when the server has run and the other
+  pods don't own every slot. Delete such a pod by hand if its data may go. Nor
+  can it help a pod that can't start on the template it had before the rollout
+  (that image is gone, say) while pods with a higher number still run on it:
+  make the old template work again.
 
 ## Operator upgrades
 
@@ -44,10 +52,21 @@ doesn't get healthy keeps its turn, so a bad upgrade stops at the first one.
 Only the pod template waits. The operator goes on repairing, scaling and
 failing over a Valkey that does, and a change to its spec that needs new pods
 is never held back: it takes the upgrade along. Such a change to the Valkey
-whose turn it is doesn't end the turn; being healthy on it does. Paused and
-hibernating Valkeys don't take a turn.
+whose turn it is doesn't end the turn; being healthy on it does.
+
+[Pausing](pausing.md) a Valkey in the middle of its turn, to look at what the
+upgrade broke, keeps the turn too. To let the others go on without it, take
+the turn away:
+
+```sh
+kubectl annotate statefulset my-cluster hyperspike.io/upgrading-
+```
+
+A hibernating Valkey takes no turn: its pods start on the new template when it
+wakes.
 
 Set `maxConcurrentUpgrades` in the operator's config ConfigMap (the chart's
 `config.maxConcurrentUpgrades`) to upgrade more at a time, or to `0` for no
-limit. To keep an operator upgrade from changing the images of a Valkey at
+limit. The operator reads its ConfigMap when it starts, so restart it after
+editing one by hand. To keep an operator upgrade from changing the images of a Valkey at
 all, set its `spec.image` and `spec.exporterImage`.

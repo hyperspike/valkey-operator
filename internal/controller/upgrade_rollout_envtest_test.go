@@ -174,7 +174,7 @@ var _ = Describe("An operator upgrade that changes the pod template", func() {
 		Expect(get(a.Name).Annotations).NotTo(HaveKey(upgradingAnnotation))
 	})
 
-	It("passes over a Valkey that is paused, hibernating or pins what changed", func() {
+	It("passes over a Valkey that pins what changed, but not one that is paused halfway", func() {
 		a, b := running("vk-pass-a", hyperv1.ValkeySpec{Shards: 3}), running("vk-pass-b", hyperv1.ValkeySpec{Shards: 3})
 		pinned := running("vk-pass-pinned", hyperv1.ValkeySpec{Shards: 3, Image: "valkey:mine"})
 		next := operator("v2", "valkey:2")
@@ -191,7 +191,64 @@ var _ = Describe("An operator upgrade that changes the pod template", func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(a), live)).To(Succeed())
 		live.Annotations = map[string]string{PausedAnnotation: "true"}
 		Expect(k8sClient.Update(ctx, live)).To(Succeed())
+
+		// Paused while the upgrade has it broken, it still stops the upgrade:
+		// until it was healthy on its new pods, or someone takes its place.
+		Expect(next.upgrading(ctx, b)).To(Equal([]string{"default/vk-pass-a (paused)"}))
+		Expect(reconcile(next, b).Message).To(ContainSubstring("(paused)"))
+		settle(a.Name)
+		Expect(next.upgrading(ctx, b)).To(HaveLen(1))
+		live.Status.Ready = true
+		Expect(k8sClient.Status().Update(ctx, live)).To(Succeed())
 		Expect(next.upgrading(ctx, b)).To(BeEmpty())
+		live.Status.Ready = false
+		Expect(k8sClient.Status().Update(ctx, live)).To(Succeed())
+		Expect(next.upgrading(ctx, b)).To(HaveLen(1))
+		sts := get(a.Name)
+		delete(sts.Annotations, upgradingAnnotation)
+		Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+		Expect(reconcile(next, b)).To(BeNil())
+	})
+
+	It("stays at the Valkey it broke when the operator changes again", func() {
+		a, b := running("vk-again-a", hyperv1.ValkeySpec{Shards: 3}), running("vk-again-b", hyperv1.ValkeySpec{Shards: 3})
+		Expect(reconcile(operator("v2", "valkey:2"), a)).To(BeNil())
+		settle(a.Name)
+		a.Status.Ready = false
+
+		next := operator("v3", "valkey:3")
+		Expect(reconcile(next, a).Message).To(ContainSubstring("healthy"))
+		Expect(get(a.Name).Annotations).To(HaveKey(upgradingAnnotation))
+		Expect(reconcile(next, b).Message).To(ContainSubstring("default/vk-again-a"))
+		Expect(image(b.Name)).To(Equal("valkey:1"))
+
+		// It goes on with the place it has, also if another has one too.
+		sts := get(b.Name)
+		sts.Annotations[upgradingAnnotation] = annotationTrue
+		Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+		a.Status.Ready = true
+		Expect(reconcile(next, a)).To(BeNil())
+		Expect(image(a.Name)).To(Equal("valkey:3"))
+	})
+
+	It("wakes a hibernating Valkey on the new template", func() {
+		a, b := running("vk-wake-a", hyperv1.ValkeySpec{Shards: 3}), running("vk-wake-b", hyperv1.ValkeySpec{Shards: 3})
+		next := operator("v2", "valkey:2")
+		Expect(reconcile(next, b)).To(BeNil())
+		sts := get(a.Name)
+		none := int32(0)
+		sts.Spec.Replicas = &none
+		Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+		sts.Status.Replicas, sts.Status.ReadyReplicas, sts.Status.UpdatedReplicas, sts.Status.CurrentReplicas = 0, 0, 0, 0
+		Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
+		a.Status.Ready = false
+
+		Expect(reconcile(next, a)).To(BeNil())
+		sts = get(a.Name)
+		Expect(image(a.Name)).To(Equal("valkey:2"))
+		Expect(*sts.Spec.Replicas).To(Equal(int32(3)))
+		Expect(*sts.Spec.UpdateStrategy.RollingUpdate.Partition).To(BeZero(), "the pods would start on the old template")
+		Expect(sts.Annotations).NotTo(HaveKey(upgradingAnnotation), "it replaces no pod")
 	})
 
 	It("waits for an unhealthy cluster, but not for a lone server", func() {

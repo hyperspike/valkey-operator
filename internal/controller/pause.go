@@ -37,20 +37,30 @@ func paused(valkey *hyperv1.Valkey) bool {
 // paused reads as one the operator has not acted on.
 func (r *ValkeyReconciler) reconcilePause(ctx context.Context, valkey *hyperv1.Valkey) (bool, error) {
 	if !paused(valkey) {
-		if meta.RemoveStatusCondition(&valkey.Status.Conditions, ConditionPaused) {
-			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Resumed", "Pause", "%s",
-				"Reconciling again: the "+PausedAnnotation+" annotation is gone")
+		if !meta.RemoveStatusCondition(&valkey.Status.Conditions, ConditionPaused) {
+			return false, nil
 		}
+		if err := r.patchStatus(ctx, valkey); err != nil {
+			return false, err
+		}
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Resumed", "Pause", "%s",
+			"Reconciling again: the "+PausedAnnotation+" annotation is gone")
 		return false, nil
 	}
-	if meta.SetStatusCondition(&valkey.Status.Conditions, metav1.Condition{
+	changed := meta.SetStatusCondition(&valkey.Status.Conditions, metav1.Condition{
 		Type:    ConditionPaused,
 		Status:  metav1.ConditionTrue,
 		Reason:  "Annotated",
 		Message: "the operator leaves this Valkey alone until the " + PausedAnnotation + " annotation is removed",
-	}) {
+	})
+	// The event comes after the condition that says it was sent: a write that
+	// fails is retried, and would send it again.
+	if err := r.patchStatus(ctx, valkey); err != nil {
+		return true, err
+	}
+	if changed {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Paused", "Pause", "%s",
 			"Not reconciling until the "+PausedAnnotation+" annotation is removed")
 	}
-	return true, r.patchStatus(ctx, valkey)
+	return true, nil
 }

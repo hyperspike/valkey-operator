@@ -345,11 +345,11 @@ func (r *ValkeyReconciler) checkStorageSpec(ctx context.Context, valkey *hyperv1
 		return nil
 	}
 	defaultStorageClass, err := r.defaultStorageClass(ctx)
-	if err != nil {
-		// Without the default class a claim template that leaves it unset
-		// can't be compared reliably; skip the check rather than report a
+	unknownDefault := apierrors.IsForbidden(err)
+	if err != nil && !unknownDefault {
+		// The next reconcile may know: skip the check rather than report a
 		// mismatch that isn't there.
-		log.FromContext(ctx).V(1).Info("cannot look up the default storage class; skipping the storage spec check", "error", err.Error())
+		log.FromContext(ctx).Info("cannot look up the default storage class; skipping the storage spec check", "error", err.Error())
 		return nil
 	}
 	currentPVCSpec := existingSts.Spec.VolumeClaimTemplates[0].Spec
@@ -358,6 +358,11 @@ func (r *ValkeyReconciler) checkStorageSpec(ctx context.Context, valkey *hyperv1
 		// The default is Filesystem
 		fs := corev1.PersistentVolumeFilesystem
 		definedPVCSpec.VolumeMode = &fs
+	}
+	if unknownDefault && (definedPVCSpec.StorageClassName == nil || currentPVCSpec.StorageClassName == nil) {
+		// An operator limited to some namespaces never knows what an unset
+		// class stands for. Everything else is still compared.
+		definedPVCSpec.StorageClassName, currentPVCSpec.StorageClassName = nil, nil
 	}
 	if definedPVCSpec.StorageClassName == nil {
 		definedPVCSpec.StorageClassName = &defaultStorageClass

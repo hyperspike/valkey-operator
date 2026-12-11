@@ -135,8 +135,14 @@ func waitServing(ctx context.Context, reason string, err error) (ctrl.Result, er
 }
 
 // waitUnready is waitServing for a cluster that may not be serving. It clears
-// Ready, so it is never stale while the cluster changes shape.
+// Ready, so it is never stale while the cluster changes shape, and looks
+// whether the cluster serves all the same, as it does while slots migrate.
 func (r *ValkeyReconciler) waitUnready(ctx context.Context, valkey *hyperv1.Valkey, err error) (ctrl.Result, error) {
+	if t := trackerFrom(ctx); t != nil {
+		if snap, serr := r.observe(ctx, valkey); serr == nil {
+			t.serving = snap.Serving(int(resources.PodCount(valkey)))
+		}
+	}
 	if !errors.Is(err, errClusterNotReady) {
 		return ctrl.Result{}, err
 	}
@@ -283,6 +289,9 @@ func (r *ValkeyReconciler) workloadPhase(ctx context.Context, s *scope) (ctrl.Re
 	if err := r.upsertStatefulSet(ctx, s.valkey); err != nil {
 		return ctrl.Result{}, err
 	}
+	if err := r.repairRollout(ctx, s.valkey); err != nil {
+		return ctrl.Result{}, err
+	}
 	if meta.IsStatusConditionTrue(s.valkey.Status.Conditions, ConditionUpgradePending) {
 		return ctrl.Result{RequeueAfter: upgradePoll}, nil
 	}
@@ -297,6 +306,9 @@ func (r *ValkeyReconciler) workloadPhase(ctx context.Context, s *scope) (ctrl.Re
 // until the rollout is done.
 func (r *ValkeyReconciler) surge(ctx context.Context, valkey *hyperv1.Valkey) (ctrl.Result, error) {
 	if err := r.reconcileStatefulSet(ctx, valkey, true); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.repairRollout(ctx, valkey); err != nil {
 		return ctrl.Result{}, err
 	}
 	res, err := r.reconcileSurge(ctx, valkey)
@@ -324,6 +336,9 @@ func (r *ValkeyReconciler) drainRemovedPods(ctx context.Context, valkey *hyperv1
 	// waits, or a broken pod could block its own repair.
 	if uerr := r.reconcileStatefulSet(ctx, valkey, true); uerr != nil {
 		return fmt.Errorf("updating the StatefulSet while its pods are drained: %w", uerr)
+	}
+	if rerr := r.repairRollout(ctx, valkey); rerr != nil {
+		return fmt.Errorf("replacing broken pods while others are drained: %w", rerr)
 	}
 	return err
 }

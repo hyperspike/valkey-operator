@@ -111,7 +111,14 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 		// Edited while no operator ran.
 		return now, "", nil
 	}
+	if ptr.Deref(existing.Spec.Replicas, 1) == 0 && existing.Status.Replicas == 0 {
+		// Waking from hibernation: no pod is replaced. On the old template
+		// they would start only to be rolled, or not start at all if its
+		// image is gone.
+		return now, "", nil
+	}
 
+	place := existing.Annotations[upgradingAnnotation]
 	now[upgradingAnnotation] = annotationTrue
 	if rolloutHeld(existing) || existing.Status.UpdateRevision != existing.Status.CurrentRevision {
 		// Its pods are being replaced as it is. (A scale replaces none, so
@@ -121,6 +128,11 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 	later := map[string]string{pendingUpgradeAnnotation: pending}
 	if from, ok := existing.Annotations[operatorAnnotation]; ok {
 		later[operatorAnnotation] = from
+	}
+	if place != "" {
+		// Yet another operator came before the cluster was healthy on the
+		// last one's template: it is still the one the upgrade stops at.
+		later[upgradingAnnotation] = place
 	}
 	if !valkey.Status.Ready && !pullSecretTwice(&existing.Spec.Template) {
 		if !gatedRollout(valkey) {
@@ -132,6 +144,11 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 	}
 	if pullSecretTwice(&existing.Spec.Template) {
 		// The template it has can't be applied again as it is.
+		return now, "", nil
+	}
+	if place != "" {
+		// It needs no other place than the one it has. Two that hold one
+		// would wait for each other.
 		return now, "", nil
 	}
 	busy, err := r.upgrading(ctx, valkey)
@@ -158,8 +175,9 @@ func pullSecretTwice(t *corev1.PodTemplateSpec) bool {
 	return false
 }
 
-// upgrading lists the other Valkeys that hold a place. Those that can't move
-// on because the user stopped them (paused, hibernating) don't count.
+// upgrading lists the other Valkeys that hold a place. A hibernating one
+// doesn't count, as it has no pods. A paused one does, unless it was done:
+// it may well be paused because the upgrade broke it.
 func (r *ValkeyReconciler) upgrading(ctx context.Context, self *hyperv1.Valkey) ([]string, error) {
 	namespaces := r.GlobalConfig.WatchNamespaces
 	if len(namespaces) == 0 {
@@ -182,10 +200,20 @@ func (r *ValkeyReconciler) upgrading(ctx context.Context, self *hyperv1.Valkey) 
 			other := &hyperv1.Valkey{}
 			if err := r.Get(ctx, key, other); client.IgnoreNotFound(err) != nil {
 				return nil, err
-			} else if err != nil || paused(other) {
+			} else if err != nil {
 				continue
 			}
-			out = append(out, key.String())
+			name := key.String()
+			if paused(other) {
+				// Nothing takes its place away while it is paused.
+				if done, err := r.upgradeDone(ctx, other, sts); err != nil {
+					return nil, err
+				} else if done {
+					continue
+				}
+				name += " (paused)"
+			}
+			out = append(out, name)
 		}
 	}
 	slices.Sort(out)
@@ -199,19 +227,28 @@ func (r *ValkeyReconciler) settledAnnotations(ctx context.Context, valkey *hyper
 	if existing.Annotations[upgradingAnnotation] == "" {
 		return out, nil
 	}
-	done := valkey.Status.Ready && !rolloutHeld(existing) && !statefulSetRolling(existing) &&
-		existing.Status.ReadyReplicas >= ptr.Deref(existing.Spec.Replicas, 1)
-	if done && !valkey.Spec.Standalone {
-		surging, err := r.surgeInProgress(ctx, valkey)
-		if err != nil {
-			return nil, err
-		}
-		done = !surging
+	done, err := r.upgradeDone(ctx, valkey, existing)
+	if err != nil {
+		return nil, err
 	}
 	if !done {
 		out[upgradingAnnotation] = existing.Annotations[upgradingAnnotation]
 	}
 	return out, nil
+}
+
+// upgradeDone reports whether the Valkey runs on its StatefulSet's template
+// alone, and is healthy on it.
+func (r *ValkeyReconciler) upgradeDone(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet) (bool, error) {
+	if !valkey.Status.Ready || rolloutHeld(sts) || statefulSetRolling(sts) ||
+		sts.Status.ReadyReplicas < ptr.Deref(sts.Spec.Replicas, 1) {
+		return false, nil
+	}
+	if valkey.Spec.Standalone {
+		return true, nil
+	}
+	surging, err := r.surgeInProgress(ctx, valkey)
+	return !surging, err
 }
 
 // rolloutHeld reports whether the partition still holds a rollout back.

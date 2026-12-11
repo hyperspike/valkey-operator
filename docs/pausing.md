@@ -26,7 +26,8 @@ kubectl wait valkey/my-cluster --for=condition=Paused
 Pausing stops the operator, not the cluster. The pods keep running, and
 Valkey still fails over to a replica by itself. Whatever was under way (a
 rollout, a slot migration) stays where it is and goes on from there
-afterwards. The rest of the status isn't updated meanwhile, and the Valkey's
+afterwards. If it is an [operator upgrade](rollouts.md#operator-upgrades), the
+Valkeys that wait for it keep waiting. The rest of the status isn't updated meanwhile, and the Valkey's
 [stream consumer groups](stream-consumer-groups.md) aren't cleaned up.
 
 Deleting a paused Valkey still deletes its pods: Kubernetes does that, not the

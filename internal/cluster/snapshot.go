@@ -149,6 +149,31 @@ func (s *Snapshot) Unhealthy(pods, known int) string {
 	return ""
 }
 
+// Serving reports whether the cluster serves every key although it may not
+// have the shape it should: pods pods or more run, each of them answers, and
+// those that are part of the cluster see it ok with every slot owned. A node
+// that has yet to join has no say.
+func (s *Snapshot) Serving(pods int) bool {
+	running := s.running()
+	if s.Standalone || len(running) < pods {
+		return false
+	}
+	members := 0
+	for _, n := range running {
+		if !n.Connected {
+			return false
+		}
+		if n.IsPrimary() && !n.OwnsSlots() {
+			continue
+		}
+		if n.State != "ok" || n.SlotsAssigned != Slots {
+			return false
+		}
+		members++
+	}
+	return members > 0
+}
+
 // KnownNodes returns how many nodes each running pod knows.
 func (s *Snapshot) KnownNodes() []int {
 	running := s.running()

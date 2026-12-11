@@ -45,6 +45,9 @@ type statusTracker struct {
 	// upgrading is set while the StatefulSet holds a place in an operator
 	// upgrade (see upgrade.go).
 	upgrading bool
+	// serving is set when the cluster serves every key although it doesn't
+	// have its shape yet.
+	serving bool
 }
 
 // withStatusTracker starts tracking valkey's status for this reconcile.
@@ -268,7 +271,12 @@ func setStandardConditions(valkey *hyperv1.Valkey, t *statusTracker, rerr error)
 		} else if rerr != nil {
 			msg = rerr.Error()
 		}
-		set(hyperv1.ValkeyConditionAvailable, metav1.ConditionFalse, "ClusterUnhealthy", msg)
+		if t.serving {
+			set(hyperv1.ValkeyConditionAvailable, metav1.ConditionTrue, "ClusterServing",
+				"every node is reachable and the cluster owns every slot")
+		} else {
+			set(hyperv1.ValkeyConditionAvailable, metav1.ConditionFalse, "ClusterUnhealthy", msg)
+		}
 		set(hyperv1.ValkeyConditionReady, metav1.ConditionFalse, "NotReady", msg)
 	}
 }

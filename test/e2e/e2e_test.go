@@ -333,6 +333,38 @@ func waitForRollout(name, before string, pods int) {
 	}, 20*time.Minute, 5*time.Second).Should(Succeed())
 }
 
+const noSuchImage = "localhost/no-such-valkey:0"
+
+// breakImage gives a Valkey an image that doesn't exist and waits until pod
+// can't pull it. It returns the revision the pods were on.
+func breakImage(name, pod string) string {
+	By("setting an image that can't be pulled")
+	before, err := kubectl("get", "sts", name, "-o", "jsonpath={.status.currentRevision}")
+	Expect(err).NotTo(HaveOccurred())
+	_, err = kubectl("patch", "valkey", name, "--type", "merge", "-p", fmt.Sprintf(`{"spec":{"image":%q}}`, noSuchImage))
+	Expect(err).NotTo(HaveOccurred())
+	waitForBadImage(pod)
+	return before
+}
+
+func waitForBadImage(pod string) {
+	Eventually(func(g Gomega) {
+		reason, err := kubectl("get", "pod", pod, "-o",
+			"jsonpath={.status.initContainerStatuses[*].state.waiting.reason} {.status.containerStatuses[*].state.waiting.reason}")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(reason).To(Or(ContainSubstring("ErrImagePull"), ContainSubstring("ImagePullBackOff")))
+	}, 10*time.Minute, 2*time.Second).Should(Succeed())
+}
+
+// repairImage takes the image breakImage set back, with another change so that
+// the result is a template no pod has had.
+func repairImage(name string) {
+	By("correcting the image")
+	_, err := kubectl("patch", "valkey", name, "--type", "merge",
+		"-p", `{"spec":{"image":null,"extraConfig":"# e2e repaired\n"}}`)
+	Expect(err).NotTo(HaveOccurred())
+}
+
 // podIndex is the StatefulSet ordinal of a pod.
 func podIndex(pod string) int {
 	i, err := strconv.Atoi(pod[strings.LastIndex(pod, "-")+1:])
@@ -863,6 +895,23 @@ spec:
 		Expect(eventReasons(clusterName)).NotTo(ContainSubstring("FailoverTimeout"))
 	})
 
+	It("starts a surge rollout over once a bad image is corrected", Label("pr"), func() {
+		pw := password()
+		startWriter(clusterName, pw)
+		// The surge pods take the new image first.
+		before := breakImage(clusterName, clusterName+"-surge-0")
+		repairImage(clusterName)
+		waitForRollout(clusterName, before, 3)
+		Eventually(func() error {
+			_, err := kubectl("get", "sts", clusterName+"-surge")
+			return err
+		}, 10*time.Minute, 5*time.Second).Should(HaveOccurred())
+		waitForCluster(3)
+		expectClusterNodes(clusterName, pw, 3)
+		checkWrites(clusterName, pw)
+		expectAllKeys(pw)
+	})
+
 	It("resumes a surge rollout after the operator restarts", Label("pr"), func() {
 		pw := password()
 		startWriter(clusterName, pw)
@@ -1050,6 +1099,18 @@ spec:
 		checkWrites(rolloutName, pw)
 
 		Expect(eventReasons(rolloutName)).NotTo(ContainSubstring("FailoverTimeout"))
+	})
+
+	// The pod the bad image breaks is neither Ready nor the StatefulSet
+	// controller's to replace: the operator has to.
+	It("goes on with a rollout once a bad image is corrected", Label("pr"), func() {
+		pw := crPassword(rolloutName)
+		startWriter(rolloutName, pw)
+		before := breakImage(rolloutName, rolloutName+"-5")
+		repairImage(rolloutName)
+		waitForRollout(rolloutName, before, 6)
+		waitForReady(rolloutName, 6)
+		checkWrites(rolloutName, pw)
 	})
 
 	It("hands a primary's slots over when its node is drained", func() {
@@ -1385,6 +1446,30 @@ spec:
 			`jsonpath={.status.conditions[?(@.type=="Ready")].status} {.status.conditions[?(@.type=="Degraded")].status}`)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(cond).To(Equal("True False"))
+	})
+
+	It("forms a cluster whose first image was bad", Label("pr"), func() {
+		const name = "e2e-typo"
+		DeferCleanup(func() {
+			_, _ = kubectl("delete", "valkey", name, "--ignore-not-found", "--wait=true")
+			_, _ = kubectl("delete", "pvc", "-l", "app.kubernetes.io/instance="+name, "--ignore-not-found")
+		})
+		apply := exec.Command("kubectl", "apply", "-f", "-")
+		apply.Stdin = strings.NewReader(fmt.Sprintf(`apiVersion: hyperspike.io/v1
+kind: Valkey
+metadata:
+  name: %s
+  namespace: default
+spec:
+  nodes: 3
+  image: %s
+  volumePermissions: true
+`, name, noSuchImage))
+		_, err := utils.Run(apply)
+		Expect(err).NotTo(HaveOccurred())
+		waitForBadImage(name + "-0")
+		repairImage(name)
+		waitForReady(name, 3)
 	})
 
 	It("never panics", Label("pr"), func() {

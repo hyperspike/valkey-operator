@@ -83,13 +83,13 @@ kubectl wait valkey/my-valkey --for=condition=Ready
 
 A GitOps tool should treat the Valkey as current once `observedGeneration`
 equals `metadata.generation` and `Ready` is `True`. While a change is rolled
-out the cluster stays `Available` but `Ready` is `False`, with the
+out, or slots migrate, the cluster stays `Available` but `Ready` is `False`, with the
 `Progressing` reason (`RollingOut`, say). If a reconcile fails before the
 operator acts on a new spec, `observedGeneration` stays on the last spec it
 did act on and `Ready` is `False` with reason `ReconcileError`.
 `status.ready` is deprecated: it
-only reports the last health check, as `Available` does, and stays `true`
-through a rollout. The feature conditions (`PersistenceApplied`,
+only reports the last health check. It stays `true` through a rollout, but is
+`false` while the cluster changes shape, even if it is `Available`. The feature conditions (`PersistenceApplied`,
 `Hibernated`, `StorageSynced`, `PVCRetentionPolicyApplied`) are unchanged.
 
 Two more appear only while they are true: `Paused`, while the operator

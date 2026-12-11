@@ -11,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -125,6 +126,7 @@ func (r *ValkeyReconciler) startSurge(ctx context.Context, valkey *hyperv1.Valke
 		return err
 	}
 	sts := resources.SurgeStatefulSet(valkey, main, surgePodCount(valkey, main))
+	sts.Annotations = map[string]string{surgeRevisionAnnotation: main.Status.UpdateRevision}
 	if err := controllerutil.SetControllerReference(valkey, sts, r.Scheme); err != nil {
 		return err
 	}
@@ -138,6 +140,35 @@ func (r *ValkeyReconciler) startSurge(ctx context.Context, valkey *hyperv1.Valke
 	r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Surge", "Rollout", "%s",
 		fmt.Sprintf("Starting %d temporary pods (%s) %s", *sts.Spec.Replicas, sts.Name, why))
 	return nil
+}
+
+// surgeRevisionAnnotation is the revision of the main StatefulSet that the
+// surge pods were made from.
+const surgeRevisionAnnotation = "hyperspike.io/surge-revision"
+
+// surgeSuperseded reports whether the surge pods can't start and never will:
+// one of them doesn't answer, and the template they were made from is no
+// longer the main StatefulSet's. Nothing updates them (see
+// SurgeStatefulSet), so they have to go for the rollout to start again with
+// the new one. They may, as the main pods own every slot.
+func surgeSuperseded(sts, surgeSts *appsv1.StatefulSet, mainSnap, surgeSnap *cluster.Snapshot) bool {
+	from := surgeSts.Annotations[surgeRevisionAnnotation]
+	if from == "" || from == sts.Status.UpdateRevision {
+		return false
+	}
+	answering := surgeSnap.Connected()
+	return len(answering) < int(ptr.Deref(surgeSts.Spec.Replicas, 0)) &&
+		!slices.ContainsFunc(answering, (*cluster.Node).OwnsSlots) &&
+		cluster.CoversAllSlots(mainSnap.Connected())
+}
+
+// deleteSurge removes the surge StatefulSet and Service.
+func (r *ValkeyReconciler) deleteSurge(ctx context.Context, valkey *hyperv1.Valkey, surgeSts *appsv1.StatefulSet) error {
+	r.failovers.clear(valkey)
+	if err := r.Delete(ctx, surgeSts); client.IgnoreNotFound(err) != nil {
+		return err
+	}
+	return client.IgnoreNotFound(r.Delete(ctx, resources.SurgeService(valkey)))
 }
 
 type surgeAction int
@@ -344,6 +375,15 @@ func (r *ValkeyReconciler) reconcileSurge(ctx context.Context, valkey *hyperv1.V
 		return requeue, nil
 	}
 
+	if surgeSuperseded(sts, surgeSts, mainSnap, surgeSnap) {
+		if err := r.deleteSurge(ctx, valkey, surgeSts); err != nil {
+			return ctrl.Result{}, err
+		}
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Surge", "Rollout", "%s",
+			fmt.Sprintf("The pod template changed before the temporary pods (%s) started; starting over with the new one", surgeSts.Name))
+		return requeue, nil
+	}
+
 	// The surge StatefulSet's size says which kind of surge this is: one pod
 	// per main pod, or one per shard of a cluster with replicas.
 	withReplicas := surgeCount < mainCount
@@ -433,11 +473,7 @@ func (r *ValkeyReconciler) runSurgeStep(ctx context.Context, valkey *hyperv1.Val
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Rolling", "Rollout", "%s",
 			fmt.Sprintf("Replacing pod %s-%d; its shard is served by its surge pod", valkey.Name, next))
 	case surgeDelete:
-		r.failovers.clear(valkey)
-		if err := r.Delete(ctx, surgeSts); client.IgnoreNotFound(err) != nil {
-			return ctrl.Result{}, err
-		}
-		if err := r.Delete(ctx, resources.SurgeService(valkey)); client.IgnoreNotFound(err) != nil {
+		if err := r.deleteSurge(ctx, valkey, surgeSts); err != nil {
 			return ctrl.Result{}, err
 		}
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Surge", "Rollout", "%s",
