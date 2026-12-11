@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -128,5 +129,33 @@ func TestStatefulSetRolling(t *testing.T) {
 				t.Errorf("statefulSetRolling() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// What is applied to the StatefulSet is computed from the live one, so it
+// must not come from a cache that may be behind.
+func TestStatefulSetIsReadLive(t *testing.T) {
+	for _, obj := range UncachedObjects() {
+		if _, ok := obj.(*appsv1.StatefulSet); ok {
+			return
+		}
+	}
+	t.Error("StatefulSets are read from the cache")
+}
+
+func TestRolloutHeld(t *testing.T) {
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"}}
+	ctx := context.Background()
+	r, _ := hibernationFixture(t, vk)
+	if held, err := r.rolloutHeld(ctx, vk); err != nil || held {
+		t.Errorf("without a StatefulSet: %v, %v", held, err)
+	}
+	for partition, want := range map[int32]bool{0: false, 3: true} {
+		sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"}}
+		sts.Spec.UpdateStrategy = partitioned(partition)
+		r, _ := hibernationFixture(t, vk.DeepCopy(), sts)
+		if held, err := r.rolloutHeld(ctx, vk); err != nil || held != want {
+			t.Errorf("partition %d: held = %v, %v, want %v", partition, held, err, want)
+		}
 	}
 }

@@ -83,6 +83,17 @@ func statefulSetRolling(sts *appsv1.StatefulSet) bool {
 	return sts.Status.UpdateRevision != "" && sts.Status.UpdatedReplicas < replicas
 }
 
+// rolloutHeld reports whether a held rollout still has pods to replace: its
+// partition has not reached 0.
+func (r *ValkeyReconciler) rolloutHeld(ctx context.Context, valkey *hyperv1.Valkey) (bool, error) {
+	sts := &appsv1.StatefulSet{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(valkey), sts); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	ru := sts.Spec.UpdateStrategy.RollingUpdate
+	return gatedRollout(valkey) && ru != nil && ptr.Deref(ru.Partition, 0) > 0, nil
+}
+
 // advanceRollout lowers the partition of a held rollout by one pod once
 // every pod already rolled is updated and Ready, the cluster has the expected
 // primaries, every replica is in sync, and the next pod is not a primary

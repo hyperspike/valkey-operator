@@ -63,7 +63,7 @@ func TestPlanSpread(t *testing.T) {
 		{ID: "w3", Name: "cache-3", Index: 3, Primary: "n1"},               // wrong shard
 	}
 	claims := map[string]homeClaim{"e2": {"east", 1, "east"}}
-	plan := planSpread(g, nodes, clusterPeers(nodes, foreign), claims, 3)
+	plan := planSpread(g, nodes, clusterPeers(nodes, foreign), claims, 3, false)
 	if len(plan.failover) != 1 || plan.failover[0].Name != "cache-2" {
 		t.Errorf("failover = %v, want cache-2", plan.failover)
 	}
@@ -81,14 +81,14 @@ func TestPlanSpread(t *testing.T) {
 	}
 
 	// The primary's claim can't be read: its member may be newer.
-	plan = planSpread(g, nodes, clusterPeers(nodes, foreign), nil, 3)
+	plan = planSpread(g, nodes, clusterPeers(nodes, foreign), nil, 3, false)
 	if len(plan.failover) != 0 || len(plan.waiting) != 1 || !strings.Contains(plan.waiting[0], "can't be read") {
 		t.Errorf("unknown claim: plan = %+v", plan)
 	}
 
 	// Not synced yet: wait for it.
 	nodes[2].Synced = false
-	plan = planSpread(g, nodes, clusterPeers(nodes, foreign), claims, 3)
+	plan = planSpread(g, nodes, clusterPeers(nodes, foreign), claims, 3, false)
 	if len(plan.failover) != 0 || len(plan.waiting) != 1 || !strings.Contains(plan.waiting[0], "not a synced replica") {
 		t.Errorf("unsynced: plan = %+v", plan)
 	}
@@ -96,7 +96,7 @@ func TestPlanSpread(t *testing.T) {
 
 	// Fenced: no shard moves, replicas are still pointed right.
 	g.fenced = true
-	plan = planSpread(g, nodes, clusterPeers(nodes, foreign), claims, 3)
+	plan = planSpread(g, nodes, clusterPeers(nodes, foreign), claims, 3, false)
 	if len(plan.failover) != 0 || len(plan.replicate) != 2 {
 		t.Errorf("fenced: plan = %+v, want only replicas", plan)
 	}
@@ -104,7 +104,7 @@ func TestPlanSpread(t *testing.T) {
 
 	// A failing primary is left to Valkey's election.
 	foreign["e2"].Flags = []string{"master", "fail"}
-	plan = planSpread(g, nodes, clusterPeers(nodes, foreign), claims, 3)
+	plan = planSpread(g, nodes, clusterPeers(nodes, foreign), claims, 3, false)
 	if len(plan.failover) != 0 || len(plan.waiting) != 1 || !strings.Contains(plan.waiting[0], "shard 2 has no healthy primary") {
 		t.Errorf("failing: plan = %+v", plan)
 	}
@@ -115,7 +115,7 @@ func TestPlanSpread(t *testing.T) {
 	foreign["e2"].Slots = nil
 	foreign["e2"].Flags = []string{"slave"}
 	nodes[2].Slots, nodes[2].Flags, nodes[2].Primary = []cluster.SlotRange{cluster.ShardSlotRange(2, 3)}, []string{"master"}, ""
-	plan = planSpread(g, nodes, clusterPeers(nodes, foreign), claims, 3)
+	plan = planSpread(g, nodes, clusterPeers(nodes, foreign), claims, 3, false)
 	if len(plan.failover) != 0 || len(plan.waiting) != 0 {
 		t.Errorf("settled: plan = %+v", plan)
 	}
@@ -133,9 +133,26 @@ func TestPlanSpreadLocalPrimary(t *testing.T) {
 		{ID: "e3", Name: "cache-3", Index: 3, Flags: []string{"master"}, Slots: []cluster.SlotRange{cluster.ShardSlotRange(0, 3)}},
 	}
 	foreign := map[string]*cluster.Peer{"n1": primaryPeer("n1", 1), "w2": primaryPeer("w2", 2)}
-	plan := planSpread(g, nodes, clusterPeers(nodes, foreign), nil, 3)
+	plan := planSpread(g, nodes, clusterPeers(nodes, foreign), nil, 3, false)
 	if len(plan.failover) != 1 || plan.failover[0].Name != "cache-0" {
 		t.Errorf("failover = %v, want cache-0", plan.failover)
+	}
+
+	// While the pods are rolled it stays where the rollout handed it, synced
+	// or not; a shard in another member still comes back.
+	for _, synced := range []bool{true, false} {
+		nodes[0].Synced = synced
+		plan = planSpread(g, nodes, clusterPeers(nodes, foreign), nil, 3, true)
+		if len(plan.failover) != 0 || len(plan.waiting) != 0 {
+			t.Errorf("rolling (synced %v): plan = %+v, want the shard left alone", synced, plan)
+		}
+	}
+	nodes[0].Primary, nodes[0].Synced = "w0", true
+	nodes[1].Slots, nodes[1].Flags, nodes[1].Primary = nil, []string{"slave"}, "w0"
+	foreign["w0"] = primaryPeer("w0", 0)
+	plan = planSpread(g, nodes, clusterPeers(nodes, foreign), map[string]homeClaim{"w0": {"west", 1, "east"}}, 3, true)
+	if len(plan.failover) != 1 || plan.failover[0].Name != "cache-0" {
+		t.Errorf("rolling, shard in another member: failover = %v, want cache-0", plan.failover)
 	}
 }
 

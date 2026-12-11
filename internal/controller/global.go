@@ -1103,7 +1103,12 @@ func clusterPeers(nodes []*cluster.Node, foreign map[string]*cluster.Peer) map[s
 // from a primary of another member whose claim can't be read: that member
 // may hold a newer copy of the spec. A failing primary is left to Valkey's
 // election, which a spread placement always has a majority for.
-func planSpread(g *globalContext, nodes []*cluster.Node, all map[string]*cluster.Peer, claims map[string]homeClaim, shards int) spreadPlan {
+//
+// While this member rolls its pods (rolling), a shard that is on another of
+// its pods stays there: the rollout handed it over to replace the pod it
+// belongs on (handOffPrimary), and moving it back would undo that before the
+// pod is replaced, over and over.
+func planSpread(g *globalContext, nodes []*cluster.Node, all map[string]*cluster.Peer, claims map[string]homeClaim, shards int, rolling bool) spreadPlan {
 	plan := spreadPlan{replicate: map[*cluster.Node]*cluster.Peer{}}
 	local := map[string]bool{}
 	byIndex := map[int]*cluster.Node{}
@@ -1135,6 +1140,9 @@ func planSpread(g *globalContext, nodes []*cluster.Node, all map[string]*cluster
 		if owner == nil || pod == nil || g.shardMember(s) != g.member || owner.ID == pod.ID {
 			continue
 		}
+		if rolling && local[owner.ID] {
+			continue
+		}
 		if !local[owner.ID] {
 			if _, ok := claims[owner.ID]; !ok {
 				plan.waiting = append(plan.waiting, fmt.Sprintf("shard %d belongs to member %s, but the home epoch of its primary %s can't be read", s, g.member, owner.Host))
@@ -1163,7 +1171,11 @@ func (r *ValkeyReconciler) reconcileSpread(ctx context.Context, valkey *hyperv1.
 	if !slices.ContainsFunc(slices.Collect(maps.Values(all)), func(p *cluster.Peer) bool { return p.IsPrimary() && len(p.Slots) > 0 }) {
 		return r.meetHome(ctx, valkey, g, nodes)
 	}
-	plan := planSpread(g, nodes, all, claims, int(resources.ShardCount(valkey)))
+	rolling, err := r.rolloutHeld(ctx, valkey)
+	if err != nil {
+		return err
+	}
+	plan := planSpread(g, nodes, all, claims, int(resources.ShardCount(valkey)), rolling)
 	for _, n := range plan.failover {
 		if err := n.Failover(ctx); err != nil {
 			return fmt.Errorf("moving the shard of %s back to member %s: %w", n.Name, g.member, err)

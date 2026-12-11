@@ -22,12 +22,12 @@ import (
 
 	certv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	cmetav1 "github.com/cert-manager/cert-manager/pkg/apis/meta/v1"
-	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
@@ -98,11 +98,17 @@ func (r *ValkeyReconciler) upsertServiceAccount(ctx context.Context, valkey *hyp
 // upsertServiceMonitor applies the ServiceMonitor. One of this name that the
 // Valkey doesn't control is someone else's and is left alone, and the
 // endpoints of an existing one are kept: the Valkey has no field for a scrape
-// interval or relabeling, so people set those on the object.
+// interval or relabeling, so people set those on the object. They are copied
+// as the API server has them, not through the Go type, which would drop the
+// fields of a newer CRD.
 func (r *ValkeyReconciler) upsertServiceMonitor(ctx context.Context, valkey *hyperv1.Valkey) error {
-	sm := resources.ServiceMonitor(valkey)
-	existing := &monitoringv1.ServiceMonitor{}
-	err := r.Get(ctx, client.ObjectKeyFromObject(sm), existing)
+	sm, err := r.applyConfiguration(resources.ServiceMonitor(valkey))
+	if err != nil {
+		return err
+	}
+	existing := &unstructured.Unstructured{}
+	existing.SetGroupVersionKind(sm.GroupVersionKind())
+	err = r.Get(ctx, client.ObjectKeyFromObject(sm), existing)
 	if client.IgnoreNotFound(err) != nil {
 		return err
 	}
@@ -110,8 +116,14 @@ func (r *ValkeyReconciler) upsertServiceMonitor(ctx context.Context, valkey *hyp
 		if !metav1.IsControlledBy(existing, valkey) {
 			return nil
 		}
-		if len(existing.Spec.Endpoints) > 0 {
-			sm.Spec.Endpoints = existing.Spec.Endpoints
+		endpoints, _, err := unstructured.NestedSlice(existing.Object, "spec", "endpoints")
+		if err != nil {
+			return fmt.Errorf("reading the endpoints of ServiceMonitor %s: %w", sm.GetName(), err)
+		}
+		if len(endpoints) > 0 {
+			if err := unstructured.SetNestedSlice(sm.Object, endpoints, "spec", "endpoints"); err != nil {
+				return err
+			}
 		}
 	}
 	_, err = r.applyChild(ctx, valkey, sm)

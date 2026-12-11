@@ -537,6 +537,11 @@ func UncachedObjects() []client.Object {
 		&corev1.ConfigMap{},
 		&corev1.ServiceAccount{},
 		&appsv1.Deployment{},
+		// Watched in full (Owns), but read live: what is applied (the
+		// partition that holds a rollout, the replicas of a shrink) is
+		// computed from what is there, and a forced apply has no conflict to
+		// catch a stale read with.
+		&appsv1.StatefulSet{},
 		&policyv1.PodDisruptionBudget{},
 		// Watched on metadata only (ownNetworkPolicies); reads still go
 		// straight to the API server.
