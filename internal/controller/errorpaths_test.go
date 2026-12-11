@@ -104,6 +104,9 @@ func TestReconcileForbiddenChild(t *testing.T) {
 			if v.Status.ObservedGeneration != 0 {
 				t.Error("a generation that was not acted on was observed")
 			}
+			if v.Status.Workload != nil {
+				t.Errorf("status.workload = %+v without a StatefulSet", v.Status.Workload)
+			}
 			if err := c.Get(ctx, req.NamespacedName, &appsv1.StatefulSet{}); !apierrors.IsNotFound(err) {
 				t.Errorf("the StatefulSet was created anyway (%v)", err)
 			}

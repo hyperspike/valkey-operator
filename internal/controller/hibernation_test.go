@@ -70,6 +70,8 @@ func TestReconcileHibernation(t *testing.T) {
 	vk := hibernatingValkey()
 	vk.Status.Ready = true
 	vk.Status.Nodes = []hyperv1.NodeStatus{{Name: "vk-0", Role: "primary", Reachable: true}}
+	meta.SetStatusCondition(&vk.Status.Conditions, metav1.Condition{Type: ConditionUpgradePending,
+		Status: metav1.ConditionTrue, Reason: "Waiting"})
 	r, c := hibernationFixture(t, vk, sts)
 
 	// The StatefulSet is scaled to zero; Hibernated waits for the pods.
@@ -89,6 +91,9 @@ func TestReconcileHibernation(t *testing.T) {
 	}
 	if vk.Status.Nodes != nil {
 		t.Fatalf("status.nodes = %+v while the pods stop, want none", vk.Status.Nodes)
+	}
+	if meta.FindStatusCondition(vk.Status.Conditions, ConditionUpgradePending) != nil {
+		t.Fatal("still waits for an upgrade while hibernating")
 	}
 	cond := meta.FindStatusCondition(vk.Status.Conditions, ConditionHibernated)
 	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "Hibernating" {

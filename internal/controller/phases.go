@@ -286,6 +286,9 @@ func (r *ValkeyReconciler) workloadPhase(ctx context.Context, s *scope) (ctrl.Re
 	if meta.IsStatusConditionTrue(s.valkey.Status.Conditions, ConditionUpgradePending) {
 		return ctrl.Result{RequeueAfter: upgradePoll}, nil
 	}
+	if s.status.upgrading {
+		return ctrl.Result{RequeueAfter: placePoll}, nil
+	}
 	return ctrl.Result{}, nil
 }
 

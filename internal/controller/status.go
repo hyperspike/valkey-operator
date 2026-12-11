@@ -42,6 +42,9 @@ type statusTracker struct {
 	progressing *metav1.Condition
 	// invalid is set when the spec cannot be acted on.
 	invalid string
+	// upgrading is set while the StatefulSet holds a place in an operator
+	// upgrade (see upgrade.go).
+	upgrading bool
 }
 
 // withStatusTracker starts tracking valkey's status for this reconcile.
@@ -150,9 +153,6 @@ func (r *ValkeyReconciler) finishStatus(ctx context.Context, valkey *hyperv1.Val
 		setStandardConditions(valkey, t, rerr)
 	}
 	recordValkeyMetrics(valkey)
-	if rerr == nil {
-		valkeyLastSuccess.WithLabelValues(valkey.Namespace, valkey.Name).SetToCurrentTime()
-	}
 	if err := r.patchStatus(ctx, valkey); err != nil {
 		if apierrors.IsNotFound(err) {
 			return result, rerr
@@ -171,6 +171,9 @@ func (r *ValkeyReconciler) finishStatus(ctx context.Context, valkey *hyperv1.Val
 			// so the retry isn't terminal too.
 			return result, fmt.Errorf("updating status after %v: %w", rerr, err)
 		}
+	}
+	if rerr == nil {
+		valkeyLastSuccess.WithLabelValues(valkey.Namespace, valkey.Name).SetToCurrentTime()
 	}
 	return result, rerr
 }

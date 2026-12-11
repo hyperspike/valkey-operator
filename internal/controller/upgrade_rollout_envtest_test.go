@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -137,9 +138,39 @@ var _ = Describe("An operator upgrade that changes the pod template", func() {
 		Expect(reconcile(next, c)).To(BeNil())
 		Expect(image(c.Name)).To(Equal("valkey:mine"))
 
-		// Repairing the one the upgrade broke gives its place back.
+		// Nor is the repair of the one the upgrade broke, which keeps its
+		// place until it turns out to be one.
+		a.Status.Ready = false
 		a.Spec.Image = "valkey:fixed"
 		Expect(reconcile(next, a)).To(BeNil())
+		Expect(image(a.Name)).To(Equal("valkey:fixed"))
+		Expect(get(a.Name).Annotations).To(HaveKey(upgradingAnnotation))
+		settle(a.Name)
+		Expect(reconcile(next, a)).To(BeNil())
+		Expect(get(a.Name).Annotations).To(HaveKey(upgradingAnnotation))
+		a.Status.Ready = true
+		Expect(reconcile(next, a)).To(BeNil())
+		Expect(get(a.Name).Annotations).NotTo(HaveKey(upgradingAnnotation))
+	})
+
+	It("comes back for the place a Valkey holds", func() {
+		a := running("vk-place", hyperv1.ValkeySpec{Shards: 1, Standalone: true})
+		next := operator("v2", "valkey:2")
+		phase := func() time.Duration {
+			GinkgoHelper()
+			phaseCtx, s := newScope(ctx, a)
+			defer s.close()
+			res, err := next.workloadPhase(phaseCtx, s)
+			Expect(err).NotTo(HaveOccurred())
+			return res.RequeueAfter
+		}
+		Expect(phase()).To(Equal(placePoll))
+		settle(a.Name)
+		// The workload phase goes by the health the last reconcile saw.
+		a.Status.Ready = false
+		Expect(phase()).To(Equal(placePoll))
+		a.Status.Ready = true
+		Expect(phase()).To(BeZero())
 		Expect(get(a.Name).Annotations).NotTo(HaveKey(upgradingAnnotation))
 	})
 

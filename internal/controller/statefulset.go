@@ -62,9 +62,11 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	if err := r.Get(ctx, client.ObjectKeyFromObject(sts), existing); apierrors.IsNotFound(err) {
 		sessionFrom(ctx).changed()
 		sts.Annotations = map[string]string{operatorAnnotation: r.operatorID()}
+		if _, err := r.applyChild(ctx, valkey, sts); err != nil {
+			return err
+		}
 		recordWorkload(valkey, sts)
-		_, err := r.applyChild(ctx, valkey, sts)
-		return err
+		return nil
 	} else if err != nil {
 		return err
 	}
@@ -107,8 +109,6 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 			sts.Spec.UpdateStrategy = holdAll(existing)
 		}
 	}
-	r.setUpgradePending(valkey, wait)
-	recordWorkload(valkey, sts)
 	r.setRetentionPolicyCondition(valkey, equality.Semantic.DeepEqual(
 		resources.NormalizeRetentionPolicy(stored.Spec.PersistentVolumeClaimRetentionPolicy),
 		resources.NormalizeRetentionPolicy(sts.Spec.PersistentVolumeClaimRetentionPolicy)))
@@ -121,8 +121,17 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		// The pods are about to change under what they reported.
 		sessionFrom(ctx).changed()
 	}
-	if _, err := r.applyChild(ctx, valkey, sts); err != nil || len(changed) == 0 {
+	if _, err := r.applyChild(ctx, valkey, sts); err != nil {
 		return err
+	}
+	// Only now is it what the pods are made from.
+	r.setUpgradePending(valkey, wait)
+	recordWorkload(valkey, sts)
+	if t := trackerFrom(ctx); t != nil {
+		t.upgrading = sts.Annotations[upgradingAnnotation] != ""
+	}
+	if len(changed) == 0 {
+		return nil
 	}
 	r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Update", "%s",
 		fmt.Sprintf("StatefulSet %s/%s is updated (%s)", valkey.Namespace, valkey.Name, strings.Join(changed, ", ")))

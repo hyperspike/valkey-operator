@@ -18,7 +18,7 @@ has the `namespace` and `name` of its Valkey:
 
 | Metric | Meaning |
 |---|---|
-| `valkey_cluster_ready`, `valkey_cluster_available` | 1 while the condition of that name is true |
+| `valkey_cluster_ready`, `valkey_cluster_available` | 1 while the condition of that name is true; `available` has no series while the spec is invalid, since nothing was checked |
 | `valkey_cluster_hibernated`, `valkey_cluster_paused` | 1 while the Valkey is [hibernating](hibernation.md) or [paused](pausing.md) |
 | `valkey_cluster_upgrade_pending` | 1 while it waits for its turn in an [operator upgrade](rollouts.md#operator-upgrades) |
 | `valkey_cluster_slots_assigned` | hash slots that have an owner, of 16384 |

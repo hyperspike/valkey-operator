@@ -57,6 +57,11 @@ const ConditionUpgradePending = "UpgradePending"
 // upgradePoll is how soon a waiting Valkey looks for a free place again.
 const upgradePoll = 30 * time.Second
 
+// placePoll is how soon a Valkey that holds a place is looked at again, to
+// give it back. Nothing else may bring it up: the reconcile that finds it
+// healthy has been past its StatefulSet by then.
+const placePoll = 5 * time.Second
+
 // operatorID names this operator as far as the pod templates it writes go:
 // its version, and a hash of that and the default images.
 func (r *ValkeyReconciler) operatorID() string {
@@ -84,6 +89,12 @@ func operatorVersion(id string) string {
 func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Valkey, existing *appsv1.StatefulSet, desired *corev1.PodTemplateSpec) (annotations map[string]string, wait string, err error) {
 	id := r.operatorID()
 	now := map[string]string{operatorAnnotation: id}
+	if place := existing.Annotations[upgradingAnnotation]; place != "" {
+		// A change of the user's doesn't give the place back: it may not
+		// repair what the upgrade broke. settledAnnotations does, once the
+		// cluster is healthy on it.
+		now[upgradingAnnotation] = place
+	}
 	if r.GlobalConfig.MaxConcurrentUpgrades < 1 || existing.Annotations[operatorAnnotation] == id {
 		return now, "", nil
 	}

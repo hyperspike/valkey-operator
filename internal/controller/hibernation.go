@@ -163,6 +163,8 @@ func (r *ValkeyReconciler) setHibernated(valkey *hyperv1.Valkey, status metav1.C
 		valkey.Status.Nodes = nil
 		changed = true
 	}
+	// It takes no turn in an operator upgrade either. Waking, it asks again.
+	meta.RemoveStatusCondition(&valkey.Status.Conditions, ConditionUpgradePending)
 	if changed && status == metav1.ConditionTrue {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Hibernated", "Hibernate", "%s", msg)
 	}

@@ -43,8 +43,9 @@ doesn't get healthy keeps its turn, so a bad upgrade stops at the first one.
 
 Only the pod template waits. The operator goes on repairing, scaling and
 failing over a Valkey that does, and a change to its spec that needs new pods
-is never held back: it takes the upgrade along. Paused and hibernating
-Valkeys don't take a turn.
+is never held back: it takes the upgrade along. Such a change to the Valkey
+whose turn it is doesn't end the turn; being healthy on it does. Paused and
+hibernating Valkeys don't take a turn.
 
 Set `maxConcurrentUpgrades` in the operator's config ConfigMap (the chart's
 `config.maxConcurrentUpgrades`) to upgrade more at a time, or to `0` for no

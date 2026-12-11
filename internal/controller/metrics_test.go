@@ -46,6 +46,7 @@ func TestValkeyMetrics(t *testing.T) {
 		"available": {gauge(valkeyAvailable), 1},
 		"in flight": {gauge(valkeyReshardInFlight), 1},
 		"slots":     {gauge(valkeySlotsAssigned), 100},
+		"failures":  {gauge(valkeyReshardFailures), 0},
 		"failovers": {gauge(valkeyFailovers), 1},
 		"durations": {float64(testutil.CollectAndCount(valkeyReshardDuration)), 1},
 	} {
@@ -58,6 +59,13 @@ func TestValkeyMetrics(t *testing.T) {
 	recordSlotsAssigned(vk, &cluster.Snapshot{Nodes: []*cluster.Node{{}}})
 	if got := gauge(valkeySlotsAssigned); got != 100 {
 		t.Errorf("slots = %v after no node answered", got)
+	}
+
+	// With an invalid spec nobody knows whether it is available.
+	setStandardConditions(vk, &statusTracker{invalid: "bad"}, nil)
+	recordValkeyMetrics(vk)
+	if n := testutil.CollectAndCount(valkeyAvailable); n != 0 {
+		t.Errorf("valkey_cluster_available has %d series for an invalid spec", n)
 	}
 
 	deleteValkeyMetrics(key)

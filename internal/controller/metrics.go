@@ -122,7 +122,15 @@ func recordValkeyMetrics(valkey *hyperv1.Valkey) {
 		return gaugeBool(meta.IsStatusConditionTrue(valkey.Status.Conditions, typ))
 	}
 	valkeyReady.WithLabelValues(ns, name).Set(condition(hyperv1.ValkeyConditionReady))
-	valkeyAvailable.WithLabelValues(ns, name).Set(condition(hyperv1.ValkeyConditionAvailable))
+	if c := meta.FindStatusCondition(valkey.Status.Conditions, hyperv1.ValkeyConditionAvailable); c != nil && c.Status == metav1.ConditionUnknown {
+		// Nobody looked (the spec is invalid): 0 would page for a cluster
+		// that may well be serving, and 1 would hide one that isn't.
+		valkeyAvailable.DeleteLabelValues(ns, name)
+	} else {
+		valkeyAvailable.WithLabelValues(ns, name).Set(gaugeBool(c != nil && c.Status == metav1.ConditionTrue))
+	}
+	// increase() doesn't see the first failure of a series that starts at 1.
+	valkeyReshardFailures.WithLabelValues(ns, name).Add(0)
 	hib := meta.FindStatusCondition(valkey.Status.Conditions, ConditionHibernated)
 	valkeyHibernated.WithLabelValues(ns, name).Set(gaugeBool(hibernating(hib)))
 	valkeyPaused.WithLabelValues(ns, name).Set(gaugeBool(paused(valkey)))
