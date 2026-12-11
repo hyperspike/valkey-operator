@@ -298,19 +298,22 @@ var _ = Describe("An operator upgrade that changes the pod template", func() {
 		settle(a.Name)
 		a.Status.Ready = false
 
+		// It doesn't wait to be healthy on the template that broke it: the
+		// next one may be what it needs.
 		next := operator("v3", "valkey:3")
-		Expect(reconcile(next, a).Message).To(ContainSubstring("healthy"))
+		Expect(reconcile(next, a)).To(BeNil())
+		Expect(image(a.Name)).To(Equal("valkey:3"))
 		Expect(get(a.Name).Annotations).To(HaveKey(upgradingAnnotation))
 		Expect(reconcile(next, b).Message).To(ContainSubstring("default/vk-again-a"))
 		Expect(image(b.Name)).To(Equal("valkey:1"))
 
 		// It goes on with the place it has, also if another has one too.
+		settle(a.Name)
 		sts := get(b.Name)
 		sts.Annotations[upgradingAnnotation] = annotationTrue
 		Expect(k8sClient.Update(ctx, sts)).To(Succeed())
-		a.Status.Ready = true
-		Expect(reconcile(next, a)).To(BeNil())
-		Expect(image(a.Name)).To(Equal("valkey:3"))
+		Expect(reconcile(operator("v4", "valkey:4"), a)).To(BeNil())
+		Expect(image(a.Name)).To(Equal("valkey:4"))
 	})
 
 	It("wakes a hibernating Valkey on the new template", func() {

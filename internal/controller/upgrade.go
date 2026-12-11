@@ -221,6 +221,12 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 	case pullSecretTwice(&existing.Spec.Template):
 		// The template it has can't be applied again as it is.
 		anyway = true
+	case place != "":
+		// The upgrade before left it unhealthy: waiting until it is healthy
+		// on that template could be for good, and every other Valkey waits
+		// for it. It takes no other place, and advanceRollout still holds
+		// its pods until it is safe to replace them.
+		anyway = true
 	case valkey.Status.Ready:
 	case !gatedRollout(valkey):
 		// Nothing to lose, and the new template may be what it needs.

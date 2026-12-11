@@ -152,13 +152,15 @@ func (r *ValkeyReconciler) waitUnready(ctx context.Context, valkey *hyperv1.Valk
 	// not Ready (see setStandardConditions). It is read from what this
 	// reconcile already saw, the probe above included, as asking would dial
 	// every pod each time. Without that, Available keeps what it said last,
-	// unless this reconcile changed the cluster since: then it can't be
-	// vouched for.
+	// unless this reconcile changed the cluster since or failed: then it
+	// can't be vouched for.
 	if t := trackerFrom(ctx); t != nil && (notReady || !valkey.Status.Ready) {
 		switch snap := sessionFrom(ctx).snapshot(resources.Valkey); {
 		case snap != nil:
 			t.serving = snap.Serving(int(resources.PodCount(valkey)))
-		case changed:
+		case changed, err != nil && !notReady:
+			// A reconcile that fails looked at nothing, and may fail like
+			// this for good: Available must not keep vouching for it.
 			t.serving = false
 		default:
 			t.serving = meta.IsStatusConditionTrue(valkey.Status.Conditions, hyperv1.ValkeyConditionAvailable)

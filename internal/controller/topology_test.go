@@ -340,6 +340,28 @@ func TestChangedClusterIsNotServingFromStaleStatus(t *testing.T) {
 	}
 }
 
+// A not-Ready Valkey whose reconcile fails before it looks at the cluster
+// doesn't keep the Available it had: it may fail like that for good.
+func TestFailedReconcileIsNotServingFromStaleStatus(t *testing.T) {
+	f := newTopology(t, "9.0.1", 3, 0)
+	f.settle()
+	vk := f.vk.DeepCopy()
+	vk.Status.Ready = false
+	meta.SetStatusCondition(&vk.Status.Conditions, metav1.Condition{Type: hyperv1.ValkeyConditionAvailable,
+		Status: metav1.ConditionTrue, Reason: "ClusterServing"})
+	ctx, done := withSession(context.Background())
+	defer done()
+	ctx, tr := withStatusTracker(ctx, vk)
+	failure := errors.New("the password Secret can't be read")
+	if _, err := f.r.waitUnready(ctx, vk, failure); !errors.Is(err, failure) {
+		t.Fatalf("got %v, want the failure", err)
+	}
+	setStandardConditions(vk, tr, failure)
+	if c := condition(t, vk, hyperv1.ValkeyConditionAvailable); c.Status == metav1.ConditionTrue {
+		t.Errorf("Available %s (%s) while every reconcile fails", c.Status, c.Reason)
+	}
+}
+
 // A failed migration is an error, so the Valkey is Degraded and the retry
 // backs off, and it is tried again.
 func TestReshardReportsAFailedMigration(t *testing.T) {
