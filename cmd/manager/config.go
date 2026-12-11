@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"hyperspike.io/valkey-operator/cfg"
@@ -28,6 +30,26 @@ func operatorNamespace() string {
 		}
 	}
 	return os.Getenv("OPERATOR_NAMESPACE")
+}
+
+// watchNamespacesEnv names the only namespaces the operator works in, comma
+// separated. Unset or empty is all of them.
+const watchNamespacesEnv = "WATCH_NAMESPACE"
+
+// parseNamespaces reads the value of watchNamespacesEnv.
+func parseNamespaces(v string) ([]string, error) {
+	var out []string
+	for _, ns := range strings.Split(v, ",") {
+		ns = strings.TrimSpace(ns)
+		if ns == "" || slices.Contains(out, ns) {
+			continue
+		}
+		if errs := validation.IsDNS1123Label(ns); len(errs) > 0 {
+			return nil, fmt.Errorf("%s: %q is no namespace: %s", watchNamespacesEnv, ns, strings.Join(errs, "; "))
+		}
+		out = append(out, ns)
+	}
+	return out, nil
 }
 
 // configMapName is the name of the operator's own ConfigMap.

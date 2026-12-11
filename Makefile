@@ -42,6 +42,7 @@ CILIUM_VERSION ?= 1.20.5
 CERTMANAGER_VERSION ?= v1.21.3
 VALKEY_VERSION ?= 9.2.1
 DELVE_VERSION ?= v1.27.2
+PROMETHEUS_VERSION ?= v3.17.0
 
 V ?= 0
 ifeq ($(V), 1)
@@ -77,6 +78,7 @@ help: ## Display this help.
 .PHONY: manifests
 manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and CustomResourceDefinition objects.
 	$Q$(CONTROLLER_GEN) rbac:roleName=manager-role crd webhook paths="./..." output:crd:artifacts:config=config/crd/bases
+	$Q$(GO) run ./hack/namespaced-rbac config/rbac/role.yaml config/namespaced/rbac/role.yaml
 
 .PHONY: generate
 generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.
@@ -116,6 +118,13 @@ test-e2e: ## Run the e2e scaling suite against the current kube context.
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
 	$Q$(GOLANGCI_LINT) run
+
+.PHONY: test-alerts
+test-alerts: ## Check and unit-test the operator's Prometheus alerts with promtool (in a container).
+	$Qmkdir -p $(LOCALBIN)/alerts && cp config/prometheus/rules_test.yaml $(LOCALBIN)/alerts/
+	$Qsed -n '/^  groups:/,$$p' config/prometheus/rules.yaml | sed 's/^  //' > $(LOCALBIN)/alerts/rules.generated.yaml
+	$Q$(CONTAINER_TOOL) run --rm -v $(LOCALBIN)/alerts:/alerts:ro -w /alerts --entrypoint sh prom/prometheus:$(PROMETHEUS_VERSION) \
+		-c 'promtool check rules rules.generated.yaml && promtool test rules rules_test.yaml'
 
 .PHONY: lint-fix
 lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
@@ -319,6 +328,10 @@ helm-gen: manifests kustomize helmify ## Generate Helm chart from Kustomize mani
 	$Qsed -E "s@labels\[(app\.kubernetes\.io/(name|instance))\]@labels['\1']@" valkey-operator/templates/deployment.yaml > valkey-operator/templates/deployment.yaml.tmp && mv valkey-operator/templates/deployment.yaml.tmp valkey-operator/templates/deployment.yaml
 	$Qif grep -n "''" valkey-operator/templates/deployment.yaml; then echo "helm-gen: doubled quotes in deployment.yaml"; exit 1; fi
 	$Qawk '/serviceAccountName:/{print "      {{- with .Values.controllerManager.imagePullSecrets }}";print "      imagePullSecrets:";print "        {{- toYaml . | nindent 8 }}";print "      {{- end }}"}{print}' valkey-operator/templates/deployment.yaml > valkey-operator/templates/deployment.yaml.tmp && mv valkey-operator/templates/deployment.yaml.tmp valkey-operator/templates/deployment.yaml
+
+	@# What helmify can't express: the namespace-scoped mode and monitoring
+	@# (see hack/chart/values.yaml).
+	$Qhack/chart/extend.sh valkey-operator
 
 # Set HELM_SIGN_KEY (the key's name, email or ID), HELM_KEYRING (a binary
 # secret keyring: `gpg --dearmor` an armored secret key export) and

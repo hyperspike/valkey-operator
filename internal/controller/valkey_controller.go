@@ -565,9 +565,25 @@ func ownedKinds() []client.Object {
 	}
 }
 
+// CacheNamespaces limits a cache to the namespaces the operator works in. Nil
+// (every namespace) when there are none.
+func CacheNamespaces(namespaces []string) map[string]cache.Config {
+	if len(namespaces) == 0 {
+		return nil
+	}
+	out := map[string]cache.Config{}
+	for _, ns := range namespaces {
+		out[ns] = cache.Config{}
+	}
+	return out
+}
+
 // CacheByObject scopes the informers of ownedKinds to the operator's own
 // objects, so the operator does not hold the metadata of every Service,
 // ConfigMap and Secret in the cluster.
+//
+// In a namespace-scoped operator the manager's DefaultNamespaces apply to
+// them too.
 func CacheByObject() map[client.Object]cache.ByObject {
 	by := map[client.Object]cache.ByObject{}
 	for _, obj := range ownedKinds() {
@@ -599,7 +615,11 @@ func (r *ValkeyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	for _, obj := range ownedKinds() {
 		b = b.Owns(obj, builder.OnlyMetadata)
 	}
-	b, err := watchServicePasswords(b, mgr)
+	var namespaces []string
+	if r.GlobalConfig != nil {
+		namespaces = r.GlobalConfig.WatchNamespaces
+	}
+	b, err := watchServicePasswords(b, mgr, namespaces)
 	if err != nil {
 		return err
 	}

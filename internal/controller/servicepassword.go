@@ -38,7 +38,7 @@ const servicePasswordIndex = "spec.servicePassword.name"
 // cache of every Secret's metadata, cut down to what names it (see
 // stripSecretMetadata). A metadata watch still sees every change, because
 // each one moves the resourceVersion.
-func watchServicePasswords(b *builder.Builder, mgr ctrl.Manager) (*builder.Builder, error) {
+func watchServicePasswords(b *builder.Builder, mgr ctrl.Manager, namespaces []string) (*builder.Builder, error) {
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &hyperv1.Valkey{}, servicePasswordIndex,
 		func(o client.Object) []string {
 			v, ok := o.(*hyperv1.Valkey)
@@ -54,6 +54,8 @@ func watchServicePasswords(b *builder.Builder, mgr ctrl.Manager) (*builder.Build
 		Scheme:           mgr.GetScheme(),
 		Mapper:           mgr.GetRESTMapper(),
 		DefaultTransform: stripSecretMetadata,
+		// Nil outside a namespace-scoped operator: every namespace.
+		DefaultNamespaces: CacheNamespaces(namespaces),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("creating the password Secret cache: %w", err)
