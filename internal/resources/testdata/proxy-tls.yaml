@@ -1,0 +1,683 @@
+---
+# ConfigMap
+data:
+  ping_liveness_local.sh: (698 bytes)
+  ping_readiness_local.sh: (3661 bytes)
+  prestop.sh: (3482 bytes)
+  valkey.conf: |
+    bind * -::*
+    protected-mode yes
+    tcp-backlog 511
+    timeout 0
+    tcp-keepalive 300
+    port 0
+    tls-auth-clients no
+    tls-cluster yes
+    tls-replication yes
+    tls-port 6379
+    tls-cert-file /etc/valkey/certs/tls.crt
+    tls-key-file /etc/valkey/certs/tls.key
+    tls-ca-cert-file /etc/valkey/certs/ca.crt
+    tls-auto-reload-interval 60
+    daemonize no
+    pidfile /tmp/valkey_6379.pid
+    loglevel notice
+    logfile ""
+    databases 16
+    always-show-logo yes
+    set-proc-title yes
+    proc-title-template "{title} {listen-addr} {server-mode}"
+    save 900 1
+    stop-writes-on-bgsave-error yes
+    rdbcompression yes
+    rdbchecksum yes
+    dbfilename dump.rdb
+    rdb-del-sync-files no
+    dir /data
+    replica-serve-stale-data yes
+    replica-read-only yes
+    repl-diskless-sync no
+    repl-diskless-sync-delay 5
+    repl-diskless-sync-max-replicas 0
+    repl-diskless-load disabled
+    repl-disable-tcp-nodelay no
+    replica-priority 100
+    acllog-max-len 128
+    lazyfree-lazy-eviction no
+    lazyfree-lazy-expire no
+    lazyfree-lazy-server-del no
+    replica-lazy-flush no
+    lazyfree-lazy-user-del no
+    lazyfree-lazy-user-flush no
+    oom-score-adj no
+    oom-score-adj-values 0 200 800
+    disable-thp yes
+    appendonly no
+    appendfilename "appendonly.aof"
+    appenddirname "appendonlydir"
+    appendfsync everysec
+    no-appendfsync-on-rewrite no
+    auto-aof-rewrite-percentage 100
+    auto-aof-rewrite-min-size 64mb
+    aof-load-truncated yes
+    aof-use-rdb-preamble yes
+    aof-timestamp-enabled no
+    lua-time-limit 5000
+    cluster-enabled yes
+    cluster-config-file /data/nodes.conf
+    cluster-preferred-endpoint-type hostname
+    slowlog-log-slower-than 10000
+    slowlog-max-len 128
+    latency-monitor-threshold 0
+    notify-keyspace-events ""
+    hash-max-listpack-entries 512
+    hash-max-listpack-value 64
+    list-max-listpack-size -2
+    list-compress-depth 0
+    set-max-intset-entries 512
+    zset-max-listpack-entries 128
+    zset-max-listpack-value 64
+    hll-sparse-max-bytes 3000
+    stream-node-max-bytes 4096
+    stream-node-max-entries 100
+    activerehashing yes
+    client-output-buffer-limit normal 0 0 0
+    client-output-buffer-limit replica 256mb 64mb 60
+    client-output-buffer-limit pubsub 32mb 8mb 60
+    hz 10
+    dynamic-hz yes
+    aof-rewrite-incremental-fsync yes
+    rdb-save-incremental-fsync yes
+    jemalloc-bg-thread yes
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk
+  namespace: ns
+---
+# ServiceAccount
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk
+  namespace: ns
+---
+# Service
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk
+  namespace: ns
+spec:
+  ports:
+  - name: tcp-valkey
+    port: 6379
+    protocol: TCP
+    targetPort: tcp-valkey
+  selector:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+  type: ClusterIP
+status:
+  loadBalancer: {}
+---
+# Service
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk-headless
+  namespace: ns
+spec:
+  clusterIP: None
+  ports:
+  - name: tcp-valkey
+    port: 6379
+    protocol: TCP
+    targetPort: tcp-valkey
+  - name: tcp-valkey-bus
+    port: 16379
+    protocol: TCP
+    targetPort: tcp-valkey-bus
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+  type: ClusterIP
+status:
+  loadBalancer: {}
+---
+# PodDisruptionBudget
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk
+  namespace: ns
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: valkey
+      app.kubernetes.io/instance: vk
+      app.kubernetes.io/name: valkey
+status:
+  currentHealthy: 0
+  desiredHealthy: 0
+  disruptionsAllowed: 0
+  expectedPods: 0
+---
+# StatefulSet
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk
+  namespace: ns
+spec:
+  podManagementPolicy: Parallel
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: valkey
+      app.kubernetes.io/instance: vk
+      app.kubernetes.io/name: valkey
+  serviceName: vk-headless
+  template:
+    metadata:
+      annotations:
+        note: b
+      labels:
+        app.kubernetes.io/component: valkey
+        app.kubernetes.io/instance: vk
+        app.kubernetes.io/name: valkey
+        team: a
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - podAffinityTerm:
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/component: valkey
+                  app.kubernetes.io/instance: vk
+                  app.kubernetes.io/name: valkey
+              topologyKey: kubernetes.io/hostname
+            weight: 1
+      automountServiceAccountToken: false
+      containers:
+      - command:
+        - valkey-server
+        - /valkey/etc/valkey.conf
+        - --include
+        - /valkey/auth/auth.conf
+        - --cluster-announce-hostname
+        - $(POD_NAME).vk-headless.ns.svc.cluster.local
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              apiVersion: v1
+              fieldPath: metadata.name
+        - name: VALKEY_NODES
+          value: vk-0.vk-headless vk-1.vk-headless
+        - name: VALKEY_CLUSTER_PREFERRED_ENDPOINT_TYPE
+          value: hostname
+        - name: VALKEY_AOF_ENABLED
+          value: "yes"
+        - name: VALKEY_TLS_ENABLED
+          value: "yes"
+        - name: VALKEY_PORT_NUMBER
+          value: "6379"
+        - name: VALKEY_PRESTOP_FAILOVER_WAIT
+          value: "30"
+        - name: VALKEY_TLS_AUTH_CLIENTS
+          value: "no"
+        - name: VALKEY_TLS_PORT_NUMBER
+          value: "6379"
+        - name: VALKEY_TLS_CERT_FILE
+          value: /etc/valkey/certs/tls.crt
+        - name: VALKEY_TLS_KEY_FILE
+          value: /etc/valkey/certs/tls.key
+        - name: VALKEY_TLS_CA_FILE
+          value: /etc/valkey/certs/ca.crt
+        - name: REDISCLI_AUTH
+          valueFrom:
+            secretKeyRef:
+              key: password
+              name: vk.auth-conf
+        - name: VALKEY_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              key: password
+              name: vk.auth-conf
+        - name: VALKEY_EXTERNAL_ACCESS
+          value: "yes"
+        image: valkey:default
+        imagePullPolicy: IfNotPresent
+        lifecycle:
+          preStop:
+            exec:
+              command:
+              - sh
+              - -c
+              - /scripts/prestop.sh
+        livenessProbe:
+          exec:
+            command:
+            - sh
+            - -c
+            - /scripts/ping_liveness_local.sh 5
+          failureThreshold: 5
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 6
+        name: valkey
+        ports:
+        - containerPort: 6379
+          name: tcp-valkey
+        - containerPort: 16379
+          name: tcp-valkey-bus
+        readinessProbe:
+          exec:
+            command:
+            - sh
+            - -c
+            - /scripts/ping_readiness_local.sh 1
+          failureThreshold: 5
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: 150m
+            ephemeral-storage: 2Gi
+            memory: 192Mi
+          requests:
+            cpu: 100m
+            ephemeral-storage: 50Mi
+            memory: 128Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          privileged: false
+          readOnlyRootFilesystem: true
+          runAsGroup: 1001
+          runAsNonRoot: true
+          runAsUser: 1001
+          seLinuxOptions: {}
+          seccompProfile:
+            type: RuntimeDefault
+        volumeMounts:
+        - mountPath: /scripts
+          name: scripts
+        - mountPath: /data
+          name: valkey-data
+        - mountPath: /valkey/etc
+          name: empty-dir
+          subPath: app-conf-dir
+        - mountPath: /valkey/etc/valkey.conf
+          name: valkey-conf
+          subPath: valkey.conf
+        - mountPath: /valkey/tmp
+          name: empty-dir
+          subPath: app-tmp-dir
+        - mountPath: /var/logs/valkey
+          name: empty-dir
+          subPath: app-logs-dir
+        - mountPath: /tmp
+          name: empty-dir
+          subPath: tmp-dir
+        - mountPath: /etc/valkey/certs
+          name: valkey-tls
+        - mountPath: /valkey/auth
+          name: valkey-auth
+          readOnly: true
+      enableServiceLinks: false
+      securityContext:
+        fsGroup: 1001
+        fsGroupChangePolicy: Always
+        runAsGroup: 1001
+        runAsUser: 1001
+      serviceAccountName: vk
+      terminationGracePeriodSeconds: 60
+      volumes:
+      - configMap:
+          defaultMode: 493
+          name: vk
+        name: scripts
+      - configMap:
+          name: vk
+        name: valkey-conf
+      - emptyDir: {}
+        name: empty-dir
+      - name: valkey-tls
+        secret:
+          secretName: vk-tls
+      - name: valkey-auth
+        secret:
+          secretName: vk.auth-conf
+  updateStrategy: {}
+  volumeClaimTemplates:
+  - metadata:
+      labels:
+        app.kubernetes.io/component: valkey
+        app.kubernetes.io/instance: vk
+        app.kubernetes.io/name: valkey
+        team: a
+      name: valkey-data
+    spec:
+      accessModes:
+      - ReadWriteOnce
+      resources:
+        requests:
+          storage: 8Gi
+    status: {}
+status:
+  availableReplicas: 0
+  replicas: 0
+---
+# Secret
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk
+  namespace: ns
+stringData:
+  password: pw
+---
+# Certificate
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk
+  namespace: ns
+spec:
+  commonName: vk.ns.svc
+  dnsNames:
+  - localhost
+  - vk
+  - vk.ns.svc
+  - vk.ns.svc.cluster.local
+  - vk-headless
+  - vk-headless.ns.svc
+  - vk-headless.ns.svc.cluster.local
+  - '*.vk-headless.ns.svc'
+  - '*.vk-headless.ns.svc.cluster.local'
+  - '*.vk-surge-headless.ns.svc'
+  - '*.vk-surge-headless.ns.svc.cluster.local'
+  ipAddresses:
+  - 127.0.0.1
+  issuerRef:
+    name: ca
+  secretName: vk-tls
+status: {}
+---
+# Certificate
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk-proxy
+  namespace: ns
+spec:
+  commonName: vk-proxy
+  dnsNames:
+  - vk-proxy
+  - vk-proxy.ns
+  - vk-proxy.ns.svc
+  - vk-proxy.ns.svc.cluster.local
+  - cache.example.com
+  issuerRef:
+    name: public
+  secretName: vk-proxy-tls
+status: {}
+---
+# Secret
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey-proxy
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk-proxy
+  namespace: ns
+stringData:
+  envoy.yaml: |2
+
+    node:
+      id: vk-proxy
+      cluster: vk-proxy
+    static_resources:
+      listeners:
+      - name: redis_listener
+        address:
+          socket_address:
+            address: 0.0.0.0
+            port_value: 6379
+        filter_chains:
+        - filters:
+          - name: envoy.filters.network.redis_proxy
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.network.redis_proxy.v3.RedisProxy
+              stat_prefix: egress_redis
+              settings:
+                op_timeout: 5s
+                enable_redirection: false
+              prefix_routes:
+                catch_all_route:
+                  cluster: redis_cluster
+              downstream_auth_passwords:
+              - inline_string: "new-pw"
+          transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              # Explicit: Envoy will start requiring client certs by default when a
+              # validation context is set, which would break existing clients.
+              require_client_certificate: false # @TODO mtls auth
+              common_tls_context:
+                tls_certificate_sds_secret_configs:
+                - name: server-cert
+                  sds_config:
+                    path_config_source:
+                      path: /etc/envoy/sds/server-cert.yaml
+                      watched_directory:
+                        path: /etc/envoy/sds
+                validation_context_sds_secret_config:
+                  name: server-ca
+                  sds_config:
+                    path_config_source:
+                      path: /etc/envoy/sds/server-ca.yaml
+                      watched_directory:
+                        path: /etc/envoy/sds
+      clusters:
+      - name: redis_cluster
+        # type: STRICT_DNS  # static
+        lb_policy: CLUSTER_PROVIDED
+        load_assignment:
+          cluster_name: redis_cluster
+          endpoints:
+          - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                    address: vk-0.vk-headless.ns.svc
+                    port_value: 6379
+            - endpoint:
+                address:
+                  socket_address:
+                    address: vk-1.vk-headless.ns.svc
+                    port_value: 6379
+        cluster_type:
+          name: envoy.clusters.redis
+          typed_config:
+            "@type": type.googleapis.com/google.protobuf.Struct
+            value:
+              cluster_refresh_rate: 1s
+              cluster_refresh_timeout: 4s
+        typed_extension_protocol_options:
+          envoy.filters.network.redis_proxy:
+            "@type": type.googleapis.com/google.protobuf.Struct
+            value:
+              auth_password:
+                inline_string: "old-pw"
+        transport_socket:
+          name: envoy.transport_sockets.tls
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+            common_tls_context:
+              # Inline, not SDS: Envoy loads SDS secrets only after its clusters
+              # initialize, and this cluster can't initialize without it. Only a
+              # new CA would change it, which renewals don't.
+              validation_context:
+                trusted_ca:
+                  filename: "/etc/valkey/certs/ca.crt"
+    admin:
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 8001
+  server-ca.yaml: |
+    resources:
+    - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
+      name: server-ca
+      validation_context:
+        trusted_ca:
+          filename: /etc/envoy/certs/ca.crt
+        watched_directory:
+          path: /etc/envoy/certs
+  server-cert.yaml: |
+    resources:
+    - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
+      name: server-cert
+      tls_certificate:
+        certificate_chain:
+          filename: /etc/envoy/certs/tls.crt
+        private_key:
+          filename: /etc/envoy/certs/tls.key
+        watched_directory:
+          path: /etc/envoy/certs
+---
+# Service
+metadata:
+  annotations:
+    lb: external
+  labels:
+    app.kubernetes.io/component: valkey-proxy
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk-proxy
+  namespace: ns
+spec:
+  ports:
+  - name: tcp-valkey
+    port: 6379
+    protocol: TCP
+    targetPort: tcp-valkey
+  selector:
+    app.kubernetes.io/component: valkey-proxy
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+  type: LoadBalancer
+status:
+  loadBalancer: {}
+---
+# Deployment
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey-proxy
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk-proxy
+  namespace: ns
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: valkey-proxy
+      app.kubernetes.io/instance: vk
+      app.kubernetes.io/name: valkey
+  strategy: {}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: valkey-proxy
+        app.kubernetes.io/instance: vk
+        app.kubernetes.io/name: valkey
+        team: a
+    spec:
+      containers:
+      - args:
+        - -c
+        - /etc/envoy.yaml
+        image: envoy:custom
+        name: envoy
+        ports:
+        - containerPort: 6379
+          name: tcp-valkey
+          protocol: TCP
+        resources: {}
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          runAsGroup: 101
+          runAsNonRoot: true
+          runAsUser: 101
+          seccompProfile:
+            type: RuntimeDefault
+        volumeMounts:
+        - mountPath: /etc/envoy.yaml
+          name: envoy-config
+          subPath: envoy.yaml
+        - mountPath: /etc/envoy/sds
+          name: envoy-config
+          readOnly: true
+        - mountPath: /etc/envoy/certs
+          name: envoy-certs
+        - mountPath: /etc/valkey/certs
+          name: valkey-certs
+      volumes:
+      - name: envoy-config
+        secret:
+          secretName: vk-proxy
+      - name: envoy-certs
+        secret:
+          secretName: vk-proxy-tls
+      - name: valkey-certs
+        secret:
+          secretName: vk-tls
+status: {}

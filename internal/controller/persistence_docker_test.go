@@ -211,7 +211,7 @@ func TestPersistenceSwitchKeepsDataDocker(t *testing.T) { // nolint:gocyclo
 	start(none)
 	expectKeys("restart after rdb+aof->none", "k1", "k2", "k3", "k4", "k5", "k6")
 
-	// A snapshot slower than one call's timeout is waited for across calls,
+	// A snapshot that outlasts a reconcile is waited for across calls,
 	// not started again on each.
 	if err := configSet(ctx, vc, [][2]string{{"rdb-key-save-delay", "500000"}}); err != nil {
 		t.Fatal(err)
@@ -224,7 +224,7 @@ func TestPersistenceSwitchKeepsDataDocker(t *testing.T) { // nolint:gocyclo
 	clients := map[string]valkeyClient.Client{"node": vc}
 	deadline := time.Now().Add(30 * time.Second)
 	for {
-		done, err := snapshot(ctx, clients, tracked, 50*time.Millisecond)
+		done, err := snapshot(ctx, clients, tracked)
 		if err != nil {
 			t.Fatal(err)
 		}

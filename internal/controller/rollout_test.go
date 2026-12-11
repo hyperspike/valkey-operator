@@ -1,13 +1,15 @@
 package controller
 
 import (
+	"context"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/cluster"
 )
 
 func stsWithPartition(replicas int32, partition *int32) *appsv1.StatefulSet {
@@ -19,99 +21,52 @@ func stsWithPartition(replicas int32, partition *int32) *appsv1.StatefulSet {
 	return sts
 }
 
-func TestHoldRollout(t *testing.T) {
-	emptyDir := &hyperv1.Valkey{Spec: hyperv1.ValkeySpec{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
-	partition := func(s *appsv1.StatefulSet) int32 {
-		if s.Spec.UpdateStrategy.RollingUpdate == nil || s.Spec.UpdateStrategy.RollingUpdate.Partition == nil {
-			return 0
-		}
-		return *s.Spec.UpdateStrategy.RollingUpdate.Partition
-	}
-
-	// A template change holds every existing pod.
-	desired := &appsv1.StatefulSet{}
-	holdRollout(emptyDir, stsWithPartition(6, nil), desired, []string{"image"})
-	if got := partition(desired); got != 6 {
-		t.Fatalf("template change: partition = %d, want 6", got)
-	}
-
-	// A mid-rollout partition is kept when only the size changes.
-	two := int32(2)
-	desired = &appsv1.StatefulSet{}
-	holdRollout(emptyDir, stsWithPartition(6, &two), desired, []string{"replicas", "pvcRetentionPolicy"})
-	if got := partition(desired); got != 2 {
-		t.Fatalf("non-template change: partition = %d, want 2", got)
-	}
-
-	// A PVC-backed cluster is gated too: primaries must be failed over first.
-	desired = &appsv1.StatefulSet{}
-	holdRollout(&hyperv1.Valkey{}, stsWithPartition(6, nil), desired, []string{"image"})
-	if got := partition(desired); got != 6 {
-		t.Fatalf("PVC cluster: partition = %d, want 6", got)
-	}
-
-	// A standalone server on a volume has nothing to wait for or hand over to.
-	desired = &appsv1.StatefulSet{}
-	holdRollout(&hyperv1.Valkey{Spec: hyperv1.ValkeySpec{Standalone: true}}, stsWithPartition(1, nil), desired, []string{"image"})
-	if desired.Spec.UpdateStrategy.RollingUpdate != nil {
-		t.Fatalf("PVC-backed standalone got a partition")
-	}
-
-	// A standalone server on an emptyDir is still paced.
-	desired = &appsv1.StatefulSet{}
-	holdRollout(&hyperv1.Valkey{Spec: hyperv1.ValkeySpec{Standalone: true, EmptyDir: &corev1.EmptyDirVolumeSource{}}},
-		stsWithPartition(1, nil), desired, []string{"image"})
-	if got := partition(desired); got != 1 {
-		t.Fatalf("emptyDir standalone: partition = %d, want 1", got)
-	}
-}
-
 func TestFailoverCandidate(t *testing.T) {
-	primary := &valkeyNode{id: "p", name: "v-0", index: 0, connected: true, flags: []string{"master"}}
-	replica := func(name string, index int, offset int64, synced bool) *valkeyNode {
-		return &valkeyNode{id: name, name: name, index: index, connected: true, flags: []string{"slave"},
-			primary: "p", replOffset: offset, synced: synced}
+	primary := &cluster.Node{ID: "p", Name: "v-0", Index: 0, Connected: true, Flags: []string{"master"}}
+	replica := func(name string, index int, offset int64, synced bool) *cluster.Node {
+		return &cluster.Node{ID: name, Name: name, Index: index, Connected: true, Flags: []string{"slave"},
+			Primary: "p", ReplOffset: offset, Synced: synced}
 	}
 
 	// 0 replicas: nothing to hand over to.
-	if got := failoverCandidate(primary, []*valkeyNode{primary}, nil); got != nil {
-		t.Fatalf("no replicas: got %s", got.name)
+	if got := failoverCandidate(primary, []*cluster.Node{primary}, nil); got != nil {
+		t.Fatalf("no replicas: got %s", got.Name)
 	}
 
 	// 1 replica: it is chosen once synced, never before.
 	r1 := replica("v-3", 3, 100, false)
-	if got := failoverCandidate(primary, []*valkeyNode{primary, r1}, nil); got != nil {
+	if got := failoverCandidate(primary, []*cluster.Node{primary, r1}, nil); got != nil {
 		t.Fatalf("unsynced replica chosen")
 	}
-	r1.synced = true
-	if got := failoverCandidate(primary, []*valkeyNode{primary, r1}, nil); got != r1 {
+	r1.Synced = true
+	if got := failoverCandidate(primary, []*cluster.Node{primary, r1}, nil); got != r1 {
 		t.Fatalf("1 replica: got %v", got)
 	}
-	r1.connected = false
-	if got := failoverCandidate(primary, []*valkeyNode{primary, r1}, nil); got != nil {
+	r1.Connected = false
+	if got := failoverCandidate(primary, []*cluster.Node{primary, r1}, nil); got != nil {
 		t.Fatalf("unreachable replica chosen")
 	}
-	r1.connected = true
+	r1.Connected = true
 
 	// 2 replicas: an updated one wins over a further-ahead one, then the
 	// offset decides, then the ordinal.
 	r2 := replica("v-6", 6, 200, true)
-	nodes := make([]*valkeyNode, 0, 4)
+	nodes := make([]*cluster.Node, 0, 4)
 	nodes = append(nodes, primary, r1, r2)
 	if got := failoverCandidate(primary, nodes, map[string]bool{"v-3": true}); got != r1 {
-		t.Fatalf("updated replica: got %s", got.name)
+		t.Fatalf("updated replica: got %s", got.Name)
 	}
 	if got := failoverCandidate(primary, nodes, nil); got != r2 {
-		t.Fatalf("highest offset: got %s", got.name)
+		t.Fatalf("highest offset: got %s", got.Name)
 	}
-	r2.replOffset = 100
+	r2.ReplOffset = 100
 	if got := failoverCandidate(primary, nodes, nil); got != r1 {
-		t.Fatalf("lowest ordinal: got %s", got.name)
+		t.Fatalf("lowest ordinal: got %s", got.Name)
 	}
 
 	// A replica of another primary is never chosen.
 	other := replica("v-4", 4, 900, true)
-	other.primary = "q"
+	other.Primary = "q"
 	if got := failoverCandidate(primary, append(nodes, other), nil); got == other {
 		t.Fatalf("replica of another shard chosen")
 	}
@@ -133,62 +88,6 @@ func TestFailoverTracker(t *testing.T) {
 	tr.clear(v)
 	if _, ok := tr.get(v, "v-0"); ok {
 		t.Fatal("failover not cleared")
-	}
-}
-
-func TestPreStopFailoverWait(t *testing.T) {
-	grace := func(s int64) *hyperv1.Valkey {
-		return &hyperv1.Valkey{Spec: hyperv1.ValkeySpec{TerminationGracePeriodSeconds: &s}}
-	}
-	if got := terminationGracePeriod(&hyperv1.Valkey{}); got != 60 {
-		t.Fatalf("default grace = %d, want 60", got)
-	}
-	for _, c := range []struct{ grace, want int64 }{{60, 30}, {120, 30}, {20, 10}, {1, 1}} {
-		if got := preStopFailoverWait(grace(c.grace)); got != c.want {
-			t.Fatalf("grace %d: wait = %d, want %d", c.grace, got, c.want)
-		}
-	}
-}
-
-func TestExporterChange(t *testing.T) {
-	base := corev1.Container{Name: Metrics, Image: "x", Env: []corev1.EnvVar{{Name: "A", Value: "1"}}}
-	other := base
-	other.Env = []corev1.EnvVar{{Name: "A", Value: "2"}}
-	if got := exporterChange([]corev1.Container{base}, []corev1.Container{other}); got != "exporter env" {
-		t.Fatalf("env change: got %q", got)
-	}
-	tls := base
-	tls.VolumeMounts = []corev1.VolumeMount{{Name: "tls", MountPath: "/certs"}}
-	if got := exporterChange([]corev1.Container{base}, []corev1.Container{tls}); got != "exporter volumeMounts" {
-		t.Fatalf("volume mount change: got %q", got)
-	}
-	if got := exporterChange([]corev1.Container{base}, []corev1.Container{base}); got != "" {
-		t.Fatalf("no change: got %q", got)
-	}
-}
-
-func TestRetentionPolicyDropped(t *testing.T) {
-	v := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Generation: 3}}
-	if retentionPolicyDropped(v) {
-		t.Fatal("no condition: want false")
-	}
-	v.Status.Conditions = []metav1.Condition{{
-		Type: ConditionPVCRetentionPolicyApplied, Status: metav1.ConditionFalse, ObservedGeneration: 3,
-	}}
-	if !retentionPolicyDropped(v) {
-		t.Fatal("dropped for this generation: want true")
-	}
-	// A spec edit gets one more attempt.
-	v.Generation = 4
-	if retentionPolicyDropped(v) {
-		t.Fatal("new generation: want false")
-	}
-}
-
-func TestInfoFields(t *testing.T) {
-	f := infoFields("# Replication\r\nrole:slave\r\nmaster_link_status:up\r\nmaster_sync_in_progress:0\r\n")
-	if f["role"] != "slave" || f["master_link_status"] != "up" || f["master_sync_in_progress"] != "0" {
-		t.Fatalf("got %v", f)
 	}
 }
 
@@ -229,6 +128,51 @@ func TestStatefulSetRolling(t *testing.T) {
 			tc.mutate(sts)
 			if got := statefulSetRolling(sts); got != tc.want {
 				t.Errorf("statefulSetRolling() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// What is applied to the StatefulSet is computed from the live one, so it
+// must not come from a cache that may be behind.
+func TestStatefulSetIsReadLive(t *testing.T) {
+	for _, obj := range UncachedObjects() {
+		if _, ok := obj.(*appsv1.StatefulSet); ok {
+			return
+		}
+	}
+	t.Error("StatefulSets are read from the cache")
+}
+
+func TestRolloutUnfinished(t *testing.T) {
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"}}
+	ctx := context.Background()
+	r, _ := hibernationFixture(t, vk)
+	if got, err := r.rolloutUnfinished(ctx, vk); err != nil || got {
+		t.Errorf("without a StatefulSet: %v, %v", got, err)
+	}
+	done := appsv1.StatefulSetStatus{ObservedGeneration: 2, CurrentRevision: "b", UpdateRevision: "b", UpdatedReplicas: 3}
+	lastPod := appsv1.StatefulSetStatus{ObservedGeneration: 2, CurrentRevision: "a", UpdateRevision: "b", UpdatedReplicas: 2}
+	unobserved := lastPod
+	unobserved.ObservedGeneration = 1
+	for _, tc := range []struct {
+		name      string
+		partition int32
+		status    appsv1.StatefulSetStatus
+		want      bool
+	}{
+		{"held", 3, lastPod, true},
+		{"partition just lowered to 0", 0, unobserved, true},
+		{"replacing the last pod", 0, lastPod, true},
+		{"done", 0, done, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default", Generation: 2}, Status: tc.status}
+			sts.Spec.Replicas = ptr.To(int32(3))
+			sts.Spec.UpdateStrategy = partitioned(tc.partition)
+			r, _ := hibernationFixture(t, vk.DeepCopy(), sts)
+			if got, err := r.rolloutUnfinished(ctx, vk); err != nil || got != tc.want {
+				t.Errorf("got %v, %v, want %v", got, err, tc.want)
 			}
 		})
 	}

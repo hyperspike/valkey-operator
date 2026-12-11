@@ -202,7 +202,7 @@ Several valkey-io behaviours apply on top of the current StatefulSet model, and 
 - **Guarded takeover (M).** Covered by 0.14 above: a `Degraded/AwaitingManualTakeover` condition plus a resourceVersion-checked annotation for persistent shards without quorum.
 - **`shutdown-on-sigterm failover` on Valkey ≥ 9.0 (S–M).** It complements or replaces `prestop.sh`, which also avoids OT's Istio preStop failure ([OT #2000](https://github.com/OT-CONTAINER-KIT/redis-operator/issues/2000)) and matters given open issue #458 on Istio. Derive `terminationGracePeriodSeconds` from `cluster-manual-failover-timeout` plus headroom.
 - **Internal ACL users and two-phase password rotation (L).** Separate `_operator`/`_replication`/`_exporter` users, which removes the single shared password that 0.9 only hides.
-- **mTLS (M–L).** Optional client-cert auth with certificate-to-ACL-user mapping, closing the `@TODO mtls auth` at 1884 and `tls-auth-clients no` ([scripts/valkey.conf:191-199](../internal/controller/scripts/valkey.conf)).
+- **mTLS (M–L).** Optional client-cert auth with certificate-to-ACL-user mapping, closing the `@TODO mtls auth` at 1884 and `tls-auth-clients no` ([scripts/valkey.conf:191-199](../internal/resources/scripts/valkey.conf)).
 - **Hostname announce (M).** Use it with TLS SANs that cover pod FQDNs. The current TLS `ServerName: valkey.Name` plus IP announce is the combination valkey-io flags with `TLSEndpointWarning`.
 - **The live-config allowlist (S).** Apply via CONFIG SET without rolling pods. hyperspike already does this for persistence mode, so the pattern exists.
 

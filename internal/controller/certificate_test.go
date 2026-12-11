@@ -17,7 +17,7 @@ import (
 )
 
 // A label removed from the Valkey must be removed from its Certificate too.
-func TestApplyCertificateSyncsLabels(t *testing.T) {
+func TestApplyChildSyncsLabels(t *testing.T) {
 	s := runtime.NewScheme()
 	if err := hyperv1.AddToScheme(s); err != nil {
 		t.Fatal(err)
@@ -36,10 +36,10 @@ func TestApplyCertificateSyncsLabels(t *testing.T) {
 			Spec:       certv1.CertificateSpec{SecretName: "vk-tls", CommonName: "vk"},
 		}
 	}
-	if _, err := r.applyCertificate(ctx, vk, desired(map[string]string{"app": "vk", "team": "a"})); err != nil {
+	if _, err := r.applyChild(ctx, vk, desired(map[string]string{"app": "vk", "team": "a"})); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.applyCertificate(ctx, vk, desired(map[string]string{"app": "vk"})); err != nil {
+	if _, err := r.applyChild(ctx, vk, desired(map[string]string{"app": "vk"})); err != nil {
 		t.Fatal(err)
 	}
 
@@ -49,62 +49,6 @@ func TestApplyCertificateSyncsLabels(t *testing.T) {
 	}
 	if diff := cmp.Diff(map[string]string{"app": "vk"}, cert.Labels); diff != "" {
 		t.Fatalf("certificate labels (-want +got):\n%s", diff)
-	}
-}
-
-//nolint:staticcheck // SA1019: covers the deprecated issuer fields.
-func TestIssuerRefs(t *testing.T) {
-	ref := &hyperv1.IssuerRef{Name: "pca", Kind: "AWSPCAClusterIssuer", Group: "awspca.cert-manager.io"}
-	want := cmetav1.IssuerReference{Name: "pca", Kind: "AWSPCAClusterIssuer", Group: "awspca.cert-manager.io"}
-	cases := []struct {
-		name          string
-		spec          hyperv1.ValkeySpec
-		server, proxy cmetav1.IssuerReference
-	}{
-		{
-			name:   "deprecated fields",
-			spec:   hyperv1.ValkeySpec{CertIssuer: "ca", CertIssuerType: "ClusterIssuer"},
-			server: cmetav1.IssuerReference{Name: "ca", Kind: "ClusterIssuer"},
-			proxy:  cmetav1.IssuerReference{Name: "ca", Kind: "ClusterIssuer"},
-		},
-		{
-			name: "deprecated external access fields",
-			spec: hyperv1.ValkeySpec{CertIssuer: "ca", CertIssuerType: "ClusterIssuer",
-				ExternalAccess: &hyperv1.ExternalAccess{CertIssuer: "public", CertIssuerType: "Issuer"}},
-			server: cmetav1.IssuerReference{Name: "ca", Kind: "ClusterIssuer"},
-			proxy:  cmetav1.IssuerReference{Name: "public", Kind: "Issuer"},
-		},
-		{
-			name:   "issuerRef",
-			spec:   hyperv1.ValkeySpec{IssuerRef: ref, CertIssuerType: "ClusterIssuer"},
-			server: want,
-			proxy:  want,
-		},
-		{
-			name: "issuerRef with external access defaults",
-			spec: hyperv1.ValkeySpec{IssuerRef: ref, CertIssuerType: "ClusterIssuer",
-				ExternalAccess: &hyperv1.ExternalAccess{CertIssuerType: "ClusterIssuer"}},
-			server: want,
-			proxy:  want,
-		},
-		{
-			name: "external access issuerRef",
-			spec: hyperv1.ValkeySpec{CertIssuer: "ca", CertIssuerType: "ClusterIssuer",
-				ExternalAccess: &hyperv1.ExternalAccess{IssuerRef: &hyperv1.IssuerRef{Name: "public"}}},
-			server: cmetav1.IssuerReference{Name: "ca", Kind: "ClusterIssuer"},
-			proxy:  cmetav1.IssuerReference{Name: "public"},
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			vk := &hyperv1.Valkey{Spec: tc.spec}
-			if diff := cmp.Diff(tc.server, serverIssuerRef(vk)); diff != "" {
-				t.Errorf("server issuer (-want +got):\n%s", diff)
-			}
-			if diff := cmp.Diff(tc.proxy, proxyIssuerRef(vk)); diff != "" {
-				t.Errorf("proxy issuer (-want +got):\n%s", diff)
-			}
-		})
 	}
 }
 

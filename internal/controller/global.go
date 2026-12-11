@@ -55,12 +55,13 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/cluster"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 // +kubebuilder:rbac:groups=hyperspike.io,resources=valkeyglobals,verbs=get;list;watch
@@ -148,15 +149,19 @@ func (g *globalContext) effectiveHome() string {
 	return g.spec.Home
 }
 
-// headlessDomain is the clusterset name of a member's headless Service.
-func headlessDomain(valkey *hyperv1.Valkey, member, domain string) string {
-	return fmt.Sprintf("%s.%s-headless.%s.svc.%s", member, valkey.Name, valkey.Namespace, domain)
-}
-
 // localDomain is the clusterset domain this member's pods announce
 // themselves under: a pod's hostname is <pod>.<localDomain>.
 func (g *globalContext) localDomain(valkey *hyperv1.Valkey) string {
-	return headlessDomain(valkey, g.member, g.spec.ClusterSetDomain)
+	return resources.HeadlessDomain(valkey, g.member, g.spec.ClusterSetDomain)
+}
+
+// view is what the pod template needs of the global context; nil for a
+// Valkey that is not global.
+func (g *globalContext) view(valkey *hyperv1.Valkey) *resources.Global {
+	if g == nil {
+		return nil
+	}
+	return &resources.Global{LocalDomain: g.localDomain(valkey), LoadBalancer: g.loadBalancer()}
 }
 
 // memberOfHost returns the member a node belongs to, from the hostname it
@@ -193,8 +198,8 @@ func (g *globalContext) memberSeeds(valkey *hyperv1.Valkey, member string) []str
 			return m.Seeds
 		}
 		return []string{net.JoinHostPort(
-			fmt.Sprintf("%s-0.%s", valkey.Name, headlessDomain(valkey, m.Name, g.spec.ClusterSetDomain)),
-			strconv.Itoa(ValkeyPort))}
+			fmt.Sprintf("%s-0.%s", valkey.Name, resources.HeadlessDomain(valkey, m.Name, g.spec.ClusterSetDomain)),
+			strconv.Itoa(resources.ValkeyPort))}
 	}
 	return nil
 }
@@ -292,14 +297,14 @@ func (r *ValkeyReconciler) patchGlobalStatus(ctx context.Context, g *globalConte
 // memberStatuses reports each member as this cluster sees it: its own
 // nodes from the local view, the others' from the peers the local nodes
 // list. A member is reachable while any of its nodes is not failing.
-func (g *globalContext) memberStatuses(local []*valkeyNode, foreign map[string]*peerInfo, members map[string]string) []hyperv1.GlobalMemberStatus {
+func (g *globalContext) memberStatuses(local []*cluster.Node, foreign map[string]*cluster.Peer, members map[string]string) []hyperv1.GlobalMemberStatus {
 	out := make([]hyperv1.GlobalMemberStatus, 0, len(g.spec.Members))
 	for _, m := range g.spec.Members {
 		st := hyperv1.GlobalMemberStatus{Name: m.Name}
 		if m.Name == g.member {
 			for _, n := range local {
 				st.Nodes++
-				if n.isPrimary() && len(n.slots) > 0 {
+				if n.IsPrimary() && len(n.Slots) > 0 {
 					st.Primaries++
 				}
 			}
@@ -310,11 +315,11 @@ func (g *globalContext) memberStatuses(local []*valkeyNode, foreign map[string]*
 					continue
 				}
 				st.Nodes++
-				if p.failing() {
+				if p.Failing() {
 					continue
 				}
 				st.Reachable = true
-				if p.isPrimary() && len(p.slots) > 0 {
+				if p.IsPrimary() && len(p.Slots) > 0 {
 					st.Primaries++
 				}
 			}
@@ -381,7 +386,7 @@ func (r *ValkeyReconciler) upsertServiceExport(ctx context.Context, valkey *hype
 	export.SetName(valkey.Name + "-headless")
 	export.SetNamespace(valkey.Namespace)
 	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, export, func() error {
-		export.SetLabels(mergeLabels(export.GetLabels(), labels(valkey)))
+		export.SetLabels(resources.MergeLabels(export.GetLabels(), resources.Labels(valkey)))
 		return controllerutil.SetControllerReference(valkey, export, r.Scheme)
 	})
 	if err != nil {
@@ -395,63 +400,29 @@ func (r *ValkeyReconciler) upsertServiceExport(ctx context.Context, valkey *hype
 	return nil
 }
 
-// peerInfo is one entry of a node's CLUSTER NODES.
-type peerInfo struct {
-	id      string
-	ip      string
-	host    string
-	flags   []string
-	primary string
-	slots   []slotRange
-}
-
-func (p *peerInfo) isPrimary() bool { return slices.Contains(p.flags, "master") }
-
-func (p *peerInfo) failing() bool {
-	return p.failed() || slices.Contains(p.flags, "fail?")
-}
-
-// failed reports a failure the cluster agreed on (fail), not one node's
-// suspicion (fail?, PFAIL), which a brief network delay can raise.
-func (p *peerInfo) failed() bool { return slices.Contains(p.flags, "fail") }
-
-// hostOf returns the hostname of a CLUSTER NODES address,
-// ip:port@cport[,hostname[,aux=value...]], or "".
-func hostOf(addr string) string {
-	_, rest, ok := strings.Cut(addr, ",")
-	if !ok {
-		return ""
-	}
-	host, _, _ := strings.Cut(rest, ",")
-	if strings.Contains(host, "=") {
-		return ""
-	}
-	return host
-}
-
 // foreignPeers returns, by ID, the peers the local nodes list that are not
 // this member's: other members' nodes, and nodes whose hostname names no
 // member (member ""). Handshakes are not listed. A local node's ID is never
 // foreign, whatever hostname a peer lists it under: right after a restart a
 // peer may not have its hostname yet.
-func (g *globalContext) foreignPeers(valkey *hyperv1.Valkey, nodes []*valkeyNode) (map[string]*peerInfo, map[string]string) {
+func (g *globalContext) foreignPeers(valkey *hyperv1.Valkey, nodes []*cluster.Node) (map[string]*cluster.Peer, map[string]string) {
 	local := make(map[string]bool, len(nodes))
 	for _, n := range nodes {
-		if n.id != "" {
-			local[n.id] = true
+		if n.ID != "" {
+			local[n.ID] = true
 		}
 	}
-	peers := map[string]*peerInfo{}
+	peers := map[string]*cluster.Peer{}
 	members := map[string]string{}
 	for _, n := range nodes {
-		for id, p := range n.peers {
+		for id, p := range n.Peers {
 			if local[id] {
 				continue
 			}
 			if _, seen := members[id]; seen {
 				continue
 			}
-			m, ok := g.memberOfHost(valkey, p.host)
+			m, ok := g.memberOfHost(valkey, p.Host)
 			if ok && m == g.member {
 				continue
 			}
@@ -465,24 +436,24 @@ func (g *globalContext) foreignPeers(valkey *hyperv1.Valkey, nodes []*valkeyNode
 // coversAllSlotsWithForeign reports whether the local reachable nodes and
 // the other members' primaries own every slot between them, so that a local
 // node left out (an unreachable pod being removed) owns none.
-func coversAllSlotsWithForeign(nodes []*valkeyNode, foreign map[string]*peerInfo) bool {
-	owned := make([]slotRange, 0)
+func coversAllSlotsWithForeign(nodes []*cluster.Node, foreign map[string]*cluster.Peer) bool {
+	owned := make([]cluster.SlotRange, 0)
 	for _, n := range nodes {
-		owned = append(owned, n.slots...)
+		owned = append(owned, n.Slots...)
 	}
 	for _, p := range foreign {
-		if p.isPrimary() {
-			owned = append(owned, p.slots...)
+		if p.IsPrimary() {
+			owned = append(owned, p.Slots...)
 		}
 	}
-	return ownsAll(owned, []slotRange{{0, clusterSlots - 1}})
+	return cluster.OwnsAll(owned, []cluster.SlotRange{{Start: 0, End: cluster.Slots - 1}})
 }
 
 // ownsSlotsInView reports whether any node's CLUSTER NODES shows the node
 // id owning slots.
-func ownsSlotsInView(nodes []*valkeyNode, id string) bool {
+func ownsSlotsInView(nodes []*cluster.Node, id string) bool {
 	for _, n := range nodes {
-		if p := n.peers[id]; p != nil && len(p.slots) > 0 {
+		if p := n.Peers[id]; p != nil && len(p.Slots) > 0 {
 			return true
 		}
 	}
@@ -491,11 +462,11 @@ func ownsSlotsInView(nodes []*valkeyNode, id string) bool {
 
 // checkGlobalVersions refuses nodes older than the global minimum. A node
 // whose version is unknown (0) is let through: INFO may just have failed.
-func checkGlobalVersions(nodes []*valkeyNode) error {
+func checkGlobalVersions(nodes []*cluster.Node) error {
 	for _, n := range nodes {
-		if n.majorVersion > 0 && n.majorVersion < hyperv1.GlobalMinMajorVersion {
+		if n.MajorVersion > 0 && n.MajorVersion < hyperv1.GlobalMinMajorVersion {
 			return notReadyf("%s runs Valkey %d; a global Valkey needs %d or later",
-				n.name, n.majorVersion, hyperv1.GlobalMinMajorVersion)
+				n.Name, n.MajorVersion, hyperv1.GlobalMinMajorVersion)
 		}
 	}
 	return nil
@@ -503,13 +474,13 @@ func checkGlobalVersions(nodes []*valkeyNode) error {
 
 // shardOwner returns the primary among peers that owns slot, if any is
 // healthy.
-func shardOwner(peers map[string]*peerInfo, slot int) *peerInfo {
+func shardOwner(peers map[string]*cluster.Peer, slot int) *cluster.Peer {
 	for _, p := range peers {
-		if !p.isPrimary() || p.failing() {
+		if !p.IsPrimary() || p.Failing() {
 			continue
 		}
-		for _, r := range p.slots {
-			if r.start <= slot && slot <= r.end {
+		for _, r := range p.Slots {
+			if r.Start <= slot && slot <= r.End {
 				return p
 			}
 		}
@@ -523,18 +494,18 @@ func shardOwner(peers map[string]*peerInfo, slot int) *peerInfo {
 // primary yet. A local node that owns slots holds the satellite back: one
 // can win an election when a home primary dies, and the home fails the shard
 // back, so the satellite waits for that rather than act on it.
-func planSatellite(nodes []*valkeyNode, peers map[string]*peerInfo, shards int) (map[*valkeyNode]*peerInfo, error) {
-	out := map[*valkeyNode]*peerInfo{}
+func planSatellite(nodes []*cluster.Node, peers map[string]*cluster.Peer, shards int) (map[*cluster.Node]*cluster.Peer, error) {
+	out := map[*cluster.Node]*cluster.Peer{}
 	for _, n := range nodes {
-		if len(n.slots) > 0 {
-			return nil, notReadyf("%s owns slots; waiting for the home to fail its shard back", n.name)
+		if len(n.Slots) > 0 {
+			return nil, notReadyf("%s owns slots; waiting for the home to fail its shard back", n.Name)
 		}
-		shard := n.index % shards
-		want := shardOwner(peers, shardSlotRange(shard, shards).start)
+		shard := n.Index % shards
+		want := shardOwner(peers, cluster.ShardSlotRange(shard, shards).Start)
 		if want == nil {
 			return nil, notReadyf("no primary owns shard %d yet", shard)
 		}
-		if n.primary != want.id {
+		if n.Primary != want.ID {
 			out[n] = want
 		}
 	}
@@ -545,10 +516,10 @@ func planSatellite(nodes []*valkeyNode, peers map[string]*peerInfo, shards int) 
 type homePlan struct {
 	// back are local synced replicas of healthy foreign primaries, to fail
 	// over to (CLUSTER FAILOVER, which the old primary agrees to).
-	back []*valkeyNode
+	back []*cluster.Node
 	// takeover are local replicas of failing foreign primaries, to promote
 	// without them (CLUSTER FAILOVER TAKEOVER). Only during a promotion.
-	takeover []*valkeyNode
+	takeover []*cluster.Node
 	// missing are foreign primaries with no local candidate.
 	missing []string
 	// failing are failing foreign primaries left to Valkey's election,
@@ -572,52 +543,52 @@ func (p homePlan) empty() bool {
 // Valkey's own election. claims holds the foreign primaries whose epoch was read, an
 // empty claim for one that announces none (its operator predates epochs, so
 // it can't announce a newer home).
-func planHomeForeign(nodes []*valkeyNode, peers map[string]*peerInfo, claims map[string]homeClaim, promoting bool) homePlan {
+func planHomeForeign(nodes []*cluster.Node, peers map[string]*cluster.Peer, claims map[string]homeClaim, promoting bool) homePlan {
 	var plan homePlan
 	ids := make([]string, 0, len(peers))
 	for id, p := range peers {
-		if p.isPrimary() && len(p.slots) > 0 {
+		if p.IsPrimary() && len(p.Slots) > 0 {
 			ids = append(ids, id)
 		}
 	}
 	sort.Strings(ids)
 	for _, id := range ids {
 		p := peers[id]
-		failing := p.failing()
+		failing := p.Failing()
 		// A primary only suspected down (fail?) whose claim the operator
 		// read is reachable: a brief delay between regions, so a plain
 		// FAILOVER keeps its writes. One the operator can't read either is
 		// treated as gone. It can't wait for fail: with every primary in the
 		// home, a dead home never gets past fail?, since FAIL needs a
 		// majority of primaries to agree.
-		if promoting && failing && !p.failed() {
+		if promoting && failing && !p.Failed() {
 			if _, ok := claims[id]; ok {
 				failing = false
 			}
 		}
 		if failing && !promoting {
-			plan.failing = append(plan.failing, p.host)
+			plan.failing = append(plan.failing, p.Host)
 			continue
 		}
 		if !failing {
 			if _, ok := claims[id]; !ok {
-				plan.unknown = append(plan.unknown, p.host)
+				plan.unknown = append(plan.unknown, p.Host)
 				continue
 			}
 		}
-		var best *valkeyNode
+		var best *cluster.Node
 		for _, n := range nodes {
-			if n.primary != id || (!failing && !n.synced) {
+			if n.Primary != id || (!failing && !n.Synced) {
 				continue
 			}
-			if best == nil || n.replOffset > best.replOffset ||
-				(n.replOffset == best.replOffset && n.index < best.index) {
+			if best == nil || n.ReplOffset > best.ReplOffset ||
+				(n.ReplOffset == best.ReplOffset && n.Index < best.Index) {
 				best = n
 			}
 		}
 		switch {
 		case best == nil:
-			plan.missing = append(plan.missing, p.host)
+			plan.missing = append(plan.missing, p.Host)
 		case failing:
 			plan.takeover = append(plan.takeover, best)
 		default:
@@ -630,7 +601,7 @@ func planHomeForeign(nodes []*valkeyNode, peers map[string]*peerInfo, claims map
 // reconcileHomeForeign moves the shards owned by other members to the home.
 // It returns nil once no foreign node owns slots, and then records a
 // pending promotion as done.
-func (r *ValkeyReconciler) reconcileHomeForeign(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext, nodes []*valkeyNode, peers map[string]*peerInfo, claims map[string]homeClaim) error {
+func (r *ValkeyReconciler) reconcileHomeForeign(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext, nodes []*cluster.Node, peers map[string]*cluster.Peer, claims map[string]homeClaim) error {
 	promoting := g.promoting()
 	plan := planHomeForeign(nodes, peers, claims, promoting)
 	promotion := func(status metav1.ConditionStatus, reason, message string) {
@@ -665,24 +636,24 @@ func (r *ValkeyReconciler) reconcileHomeForeign(ctx context.Context, valkey *hyp
 	for _, n := range plan.takeover {
 		// An earlier reconcile's TAKEOVER may have promoted the node before
 		// gossip shows it: ask the node rather than send it again.
-		if role, err := nodeRole(ctx, n); err == nil && role == infoRolePrimary {
+		if role, err := n.AskRole(ctx); err == nil && role == cluster.RolePrimary {
 			acted++
 			continue
 		}
-		if err := n.client.Do(ctx, n.client.B().ClusterFailover().Takeover().Build()).Error(); err != nil {
-			return fmt.Errorf("taking over the shard of %s's primary: %w", n.name, err)
+		if err := n.Takeover(ctx); err != nil {
+			return fmt.Errorf("taking over the shard of %s's primary: %w", n.Name, err)
 		}
 		acted++
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "Failover", "Takeover", "%s",
-			fmt.Sprintf("%s took over its shard from a failing primary of another member (home epoch %d)", n.name, g.epoch()))
+			fmt.Sprintf("%s took over its shard from a failing primary of another member (home epoch %d)", n.Name, g.epoch()))
 	}
 	for _, n := range plan.back {
-		if err := n.client.Do(ctx, n.client.B().ClusterFailover().Build()).Error(); err != nil {
-			return fmt.Errorf("failing shard back to %s: %w", n.name, err)
+		if err := n.Failover(ctx); err != nil {
+			return fmt.Errorf("failing shard back to %s: %w", n.Name, err)
 		}
 		acted++
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Failover", "Failover", "%s",
-			fmt.Sprintf("Failing the shard of %s back to the home member", n.name))
+			fmt.Sprintf("Failing the shard of %s back to the home member", n.Name))
 	}
 	if acted > 0 {
 		if promoting {
@@ -700,13 +671,13 @@ func (r *ValkeyReconciler) reconcileHomeForeign(ctx context.Context, valkey *hyp
 
 // reconcileSatellite joins a non-home member to the cluster and keeps each
 // of its nodes replicating its shard's primary.
-func (r *ValkeyReconciler) reconcileSatellite(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext, nodes []*valkeyNode, peers map[string]*peerInfo) error {
+func (r *ValkeyReconciler) reconcileSatellite(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext, nodes []*cluster.Node, peers map[string]*cluster.Peer) error {
 	if len(nodes) == 0 {
 		return notReadyf("no local node is reachable")
 	}
 	known := false
 	for _, p := range peers {
-		if p.isPrimary() && len(p.slots) > 0 {
+		if p.IsPrimary() && len(p.Slots) > 0 {
 			known = true
 			break
 		}
@@ -715,16 +686,16 @@ func (r *ValkeyReconciler) reconcileSatellite(ctx context.Context, valkey *hyper
 		return r.meetHome(ctx, valkey, g, nodes)
 	}
 
-	plan, err := planSatellite(nodes, peers, int(shardCount(valkey)))
+	plan, err := planSatellite(nodes, peers, int(resources.ShardCount(valkey)))
 	if err != nil {
 		return err
 	}
 	for n, p := range plan {
-		if err := n.client.Do(ctx, n.client.B().ClusterReplicate().NodeId(p.id).Build()).Error(); err != nil {
-			return fmt.Errorf("making %s a replica of %s: %w", n.name, p.host, err)
+		if err := n.Replicate(ctx, p.ID); err != nil {
+			return fmt.Errorf("making %s a replica of %s: %w", n.Name, p.Host, err)
 		}
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Setting", "Configure", "%s",
-			fmt.Sprintf("Configured %s as a replica of %s", n.name, p.host))
+			fmt.Sprintf("Configured %s as a replica of %s", n.Name, p.Host))
 	}
 	return nil
 }
@@ -732,7 +703,7 @@ func (r *ValkeyReconciler) reconcileSatellite(ctx context.Context, valkey *hyper
 // meetHome meets the home's seeds from a local node, for a member that
 // knows no primary yet. It always returns a not-ready error: the next
 // reconcile sees what gossip brought.
-func (r *ValkeyReconciler) meetHome(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext, nodes []*valkeyNode) error {
+func (r *ValkeyReconciler) meetHome(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext, nodes []*cluster.Node) error {
 	home := g.effectiveHome()
 	switch home {
 	case "":
@@ -745,7 +716,7 @@ func (r *ValkeyReconciler) meetHome(ctx context.Context, valkey *hyperv1.Valkey,
 
 // meetMember meets a member's seeds from a local node. It always returns a
 // not-ready error: the next reconcile sees what gossip brought.
-func (r *ValkeyReconciler) meetMember(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext, nodes []*valkeyNode, member string) error {
+func (r *ValkeyReconciler) meetMember(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext, nodes []*cluster.Node, member string) error {
 	logger := log.FromContext(ctx)
 	met, known := 0, 0
 	n := nodes[0]
@@ -769,11 +740,11 @@ func (r *ValkeyReconciler) meetMember(ctx context.Context, valkey *hyperv1.Valke
 		// MEET on a known address starts a new handshake (a transient
 		// extra node), so a seed already known, or mid-handshake, is left
 		// to gossip.
-		if n.knownIPs[ips[0]] {
+		if n.KnownIPs[ips[0]] {
 			known++
 			continue
 		}
-		if err := n.client.Do(ctx, n.client.B().ClusterMeet().Ip(ips[0]).Port(int64(p)).Build()).Error(); err != nil {
+		if err := n.Meet(ctx, ips[0], p); err != nil {
 			logger.Info("cluster meet with seed failed", "seed", seed, "error", err.Error())
 			continue
 		}
@@ -794,31 +765,25 @@ const forgetOnForeignTimeout = 5 * time.Second
 // member is left alone: it is not sent the password. It is best effort: a
 // node that can't be reached, or a forget that fails, is logged and retried
 // by the next reconcile that still finds the ID.
-func (r *ValkeyReconciler) forgetOnForeign(ctx context.Context, valkey *hyperv1.Valkey, foreign map[string]*peerInfo, members map[string]string, stale map[string]bool) {
+func (r *ValkeyReconciler) forgetOnForeign(ctx context.Context, valkey *hyperv1.Valkey, foreign map[string]*cluster.Peer, members map[string]string, stale map[string]bool) {
 	logger := log.FromContext(ctx)
-	ids := make([]string, 0, len(foreign))
-	for id := range foreign {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	for _, pid := range ids {
+	for _, pid := range cluster.SortedIDs(foreign) {
 		p := foreign[pid]
-		if p.ip == "" || p.failing() || members[pid] == "" {
+		if p.IP == "" || p.Failing() || members[pid] == "" {
 			continue
 		}
 		func() {
 			nctx, cancel := context.WithTimeout(ctx, forgetOnForeignTimeout)
 			defer cancel()
-			vc, err := r.getClient(nctx, valkey, net.JoinHostPort(p.ip, strconv.Itoa(ValkeyPort)))
+			vc, err := r.getClient(nctx, valkey, net.JoinHostPort(p.IP, strconv.Itoa(resources.ValkeyPort)))
 			if err != nil {
-				logger.Info("cannot reach a node of another member to forget removed nodes", "host", p.host, "error", err.Error())
+				logger.Info("cannot reach a node of another member to forget removed nodes", "host", p.Host, "error", err.Error())
 				return
 			}
-			defer vc.Close()
 			for id := range stale {
 				if err := vc.Do(nctx, vc.B().ClusterForget().NodeId(id).Build()).Error(); err != nil &&
 					!strings.Contains(strings.ToLower(err.Error()), "unknown node") {
-					logger.Info("cluster forget on another member failed", "host", p.host, "forget", id, "error", err.Error())
+					logger.Info("cluster forget on another member failed", "host", p.Host, "forget", id, "error", err.Error())
 				}
 			}
 		}()
@@ -962,23 +927,18 @@ type claimTarget struct {
 // a plain FAILOVER and TAKEOVER. A member with no healthy known node is read
 // through its seeds too, so that a home that lost its nodes.conf still finds
 // out it was replaced before it creates slots of its own.
-func (g *globalContext) claimTargets(valkey *hyperv1.Valkey, foreign map[string]*peerInfo, members map[string]string) []claimTarget {
+func (g *globalContext) claimTargets(valkey *hyperv1.Valkey, foreign map[string]*cluster.Peer, members map[string]string) []claimTarget {
 	var out []claimTarget
 	seen := map[string]bool{}
-	ids := make([]string, 0, len(foreign))
-	for id := range foreign {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	for _, id := range ids {
+	for _, id := range cluster.SortedIDs(foreign) {
 		p := foreign[id]
-		if p.ip == "" || p.failed() || members[id] == "" {
+		if p.IP == "" || p.Failed() || members[id] == "" {
 			continue
 		}
-		if !p.failing() {
+		if !p.Failing() {
 			seen[members[id]] = true
 		}
-		out = append(out, claimTarget{id: id, addr: net.JoinHostPort(p.ip, strconv.Itoa(ValkeyPort))})
+		out = append(out, claimTarget{id: id, addr: net.JoinHostPort(p.IP, strconv.Itoa(resources.ValkeyPort))})
 	}
 	for _, m := range g.spec.Members {
 		if m.Name == g.member || seen[m.Name] {
@@ -996,13 +956,12 @@ func (g *globalContext) claimTargets(valkey *hyperv1.Valkey, foreign map[string]
 // returns the claims of the foreign peers that could be read, by node ID.
 // Reading is best effort: a member that can't be reached announces nothing,
 // which is the case the epoch exists for (a home that is gone).
-func (r *ValkeyReconciler) reconcileHomeEpoch(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext, local []*valkeyNode, foreign map[string]*peerInfo, members map[string]string) map[string]homeClaim {
+func (r *ValkeyReconciler) reconcileHomeEpoch(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext, local []*cluster.Node, foreign map[string]*cluster.Peer, members map[string]string) map[string]homeClaim {
 	logger := log.FromContext(ctx)
 	own := g.claim().String()
 	for _, n := range local {
-		if err := n.client.Do(ctx, n.client.B().ConfigSet().ParameterValue().
-			ParameterValue(humanNodenameConfig, own).Build()).Error(); err != nil {
-			logger.Info("failed to announce the home epoch", "node", n.name, "error", err.Error())
+		if err := n.SetConfig(ctx, humanNodenameConfig, own); err != nil {
+			logger.Info("failed to announce the home epoch", "node", n.Name, "error", err.Error())
 		}
 	}
 
@@ -1110,24 +1069,24 @@ type spreadPlan struct {
 	// failover are local replicas to promote with a plain CLUSTER FAILOVER:
 	// the pods their shard belongs on, replicating a healthy primary
 	// elsewhere.
-	failover []*valkeyNode
+	failover []*cluster.Node
 	// replicate maps each local node that owns no slots to the primary it
 	// should replicate: the one owning shard index % shards.
-	replicate map[*valkeyNode]*peerInfo
+	replicate map[*cluster.Node]*cluster.Peer
 	// waiting says why a shard is not where it belongs yet.
 	waiting []string
 }
 
 // clusterPeers is every node a member's nodes know, its own included, by
 // ID: the local nodes as peers, plus the other members'.
-func clusterPeers(nodes []*valkeyNode, foreign map[string]*peerInfo) map[string]*peerInfo {
-	all := make(map[string]*peerInfo, len(nodes)+len(foreign))
+func clusterPeers(nodes []*cluster.Node, foreign map[string]*cluster.Peer) map[string]*cluster.Peer {
+	all := make(map[string]*cluster.Peer, len(nodes)+len(foreign))
 	for id, p := range foreign {
 		all[id] = p
 	}
 	for _, n := range nodes {
-		if n.id != "" {
-			all[n.id] = &peerInfo{id: n.id, ip: n.ip, host: n.name, flags: n.flags, primary: n.primary, slots: n.slots}
+		if n.ID != "" {
+			all[n.ID] = &cluster.Peer{ID: n.ID, IP: n.IP, Host: n.Name, Flags: n.Flags, Primary: n.Primary, Slots: n.Slots}
 		}
 	}
 	return all
@@ -1144,27 +1103,33 @@ func clusterPeers(nodes []*valkeyNode, foreign map[string]*peerInfo) map[string]
 // from a primary of another member whose claim can't be read: that member
 // may hold a newer copy of the spec. A failing primary is left to Valkey's
 // election, which a spread placement always has a majority for.
-func planSpread(g *globalContext, nodes []*valkeyNode, all map[string]*peerInfo, claims map[string]homeClaim, shards int) spreadPlan {
-	plan := spreadPlan{replicate: map[*valkeyNode]*peerInfo{}}
+//
+// While this member rolls its pods (rolling), a shard that is on another of
+// its pods stays there: the rollout handed it over to replace the pod it
+// belongs on (handOffPrimary), and moving it back would undo that before the
+// pod is replaced, over and over. No shard ever moves to a pod that is being
+// deleted: its preStop hook may have just handed the shard over.
+func planSpread(g *globalContext, nodes []*cluster.Node, all map[string]*cluster.Peer, claims map[string]homeClaim, shards int, rolling bool) spreadPlan {
+	plan := spreadPlan{replicate: map[*cluster.Node]*cluster.Peer{}}
 	local := map[string]bool{}
-	byIndex := map[int]*valkeyNode{}
+	byIndex := map[int]*cluster.Node{}
 	for _, n := range nodes {
-		local[n.id] = true
-		byIndex[n.index] = n
+		local[n.ID] = true
+		byIndex[n.Index] = n
 	}
-	owners := make([]*peerInfo, shards)
+	owners := make([]*cluster.Peer, shards)
 	for s := 0; s < shards; s++ {
-		owners[s] = shardOwner(all, shardSlotRange(s, shards).start)
+		owners[s] = shardOwner(all, cluster.ShardSlotRange(s, shards).Start)
 		if owners[s] == nil {
 			plan.waiting = append(plan.waiting, fmt.Sprintf("shard %d has no healthy primary", s))
 		}
 	}
 	for _, n := range nodes {
-		if len(n.slots) > 0 {
+		if len(n.Slots) > 0 {
 			continue
 		}
-		want := owners[n.index%shards]
-		if want != nil && n.primary != want.id {
+		want := owners[n.Index%shards]
+		if want != nil && n.Primary != want.ID {
 			plan.replicate[n] = want
 		}
 	}
@@ -1173,17 +1138,24 @@ func planSpread(g *globalContext, nodes []*valkeyNode, all map[string]*peerInfo,
 	}
 	for s := 0; s < shards; s++ {
 		owner, pod := owners[s], byIndex[s]
-		if owner == nil || pod == nil || g.shardMember(s) != g.member || owner.id == pod.id {
+		if owner == nil || pod == nil || g.shardMember(s) != g.member || owner.ID == pod.ID {
 			continue
 		}
-		if !local[owner.id] {
-			if _, ok := claims[owner.id]; !ok {
-				plan.waiting = append(plan.waiting, fmt.Sprintf("shard %d belongs to member %s, but the home epoch of its primary %s can't be read", s, g.member, owner.host))
+		if rolling && local[owner.ID] {
+			continue
+		}
+		if pod.Terminating {
+			plan.waiting = append(plan.waiting, fmt.Sprintf("shard %d belongs on %s, which is being deleted", s, pod.Name))
+			continue
+		}
+		if !local[owner.ID] {
+			if _, ok := claims[owner.ID]; !ok {
+				plan.waiting = append(plan.waiting, fmt.Sprintf("shard %d belongs to member %s, but the home epoch of its primary %s can't be read", s, g.member, owner.Host))
 				continue
 			}
 		}
-		if pod.primary != owner.id || !pod.synced {
-			plan.waiting = append(plan.waiting, fmt.Sprintf("shard %d belongs on %s, which is not a synced replica of %s yet", s, pod.name, owner.host))
+		if pod.Primary != owner.ID || !pod.Synced {
+			plan.waiting = append(plan.waiting, fmt.Sprintf("shard %d belongs on %s, which is not a synced replica of %s yet", s, pod.Name, owner.Host))
 			continue
 		}
 		plan.failover = append(plan.failover, pod)
@@ -1196,31 +1168,35 @@ func planSpread(g *globalContext, nodes []*valkeyNode, all map[string]*peerInfo,
 // the shards that belong to it onto its pods, and points every other pod
 // at its shard's primary. It returns nil once every shard has a healthy
 // primary and no move is pending.
-func (r *ValkeyReconciler) reconcileSpread(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext, nodes []*valkeyNode, foreign map[string]*peerInfo, claims map[string]homeClaim) error {
+func (r *ValkeyReconciler) reconcileSpread(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext, nodes []*cluster.Node, foreign map[string]*cluster.Peer, claims map[string]homeClaim) error {
 	if len(nodes) == 0 {
 		return notReadyf("no local node is reachable")
 	}
 	all := clusterPeers(nodes, foreign)
-	if !slices.ContainsFunc(slices.Collect(maps.Values(all)), func(p *peerInfo) bool { return p.isPrimary() && len(p.slots) > 0 }) {
+	if !slices.ContainsFunc(slices.Collect(maps.Values(all)), func(p *cluster.Peer) bool { return p.IsPrimary() && len(p.Slots) > 0 }) {
 		return r.meetHome(ctx, valkey, g, nodes)
 	}
-	plan := planSpread(g, nodes, all, claims, int(shardCount(valkey)))
+	rolling, err := r.rolloutUnfinished(ctx, valkey)
+	if err != nil {
+		return err
+	}
+	plan := planSpread(g, nodes, all, claims, int(resources.ShardCount(valkey)), rolling)
 	for _, n := range plan.failover {
-		if err := n.client.Do(ctx, n.client.B().ClusterFailover().Build()).Error(); err != nil {
-			return fmt.Errorf("moving the shard of %s back to member %s: %w", n.name, g.member, err)
+		if err := n.Failover(ctx); err != nil {
+			return fmt.Errorf("moving the shard of %s back to member %s: %w", n.Name, g.member, err)
 		}
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Failover", "Failover", "%s",
-			fmt.Sprintf("Moving the shard %s replicates back to it: it belongs to member %s", n.name, g.member))
+			fmt.Sprintf("Moving the shard %s replicates back to it: it belongs to member %s", n.Name, g.member))
 	}
 	if len(plan.failover) > 0 {
 		return notReadyf("waiting for %d shards to move to member %s", len(plan.failover), g.member)
 	}
 	for n, p := range plan.replicate {
-		if err := n.client.Do(ctx, n.client.B().ClusterReplicate().NodeId(p.id).Build()).Error(); err != nil {
-			return fmt.Errorf("making %s a replica of %s: %w", n.name, p.host, err)
+		if err := n.Replicate(ctx, p.ID); err != nil {
+			return fmt.Errorf("making %s a replica of %s: %w", n.Name, p.Host, err)
 		}
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Setting", "Configure", "%s",
-			fmt.Sprintf("Configured %s as a replica of %s", n.name, p.host))
+			fmt.Sprintf("Configured %s as a replica of %s", n.Name, p.Host))
 	}
 	if len(plan.waiting) > 0 {
 		sort.Strings(plan.waiting)
@@ -1230,9 +1206,9 @@ func (r *ValkeyReconciler) reconcileSpread(ctx context.Context, valkey *hyperv1.
 }
 
 // foreignOwnsSlots reports whether another member's primary owns slots.
-func foreignOwnsSlots(foreign map[string]*peerInfo) bool {
+func foreignOwnsSlots(foreign map[string]*cluster.Peer) bool {
 	for _, p := range foreign {
-		if p.isPrimary() && len(p.slots) > 0 {
+		if p.IsPrimary() && len(p.Slots) > 0 {
 			return true
 		}
 	}
@@ -1286,74 +1262,28 @@ func (r *ValkeyReconciler) seedHasSlots(ctx context.Context, valkey *hyperv1.Val
 		logger.V(1).Info("cannot read the cluster info of a seed of another member", "addr", addr, "error", err.Error())
 		return false
 	}
-	return clusterSlotsAssigned(info) > 0
-}
-
-// clusterSlotsAssigned parses cluster_slots_assigned out of CLUSTER INFO.
-func clusterSlotsAssigned(info string) int {
-	for _, line := range strings.Split(info, "\n") {
-		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "cluster_slots_assigned:"); ok {
-			n, _ := strconv.Atoi(v)
-			return n
-		}
-	}
-	return 0
+	return cluster.SlotsAssigned(info) > 0
 }
 
 // slotsAssigned reports whether any node, local or another member's, owns
 // slots: the cluster has been created.
-func slotsAssigned(nodes []*valkeyNode, foreign map[string]*peerInfo) bool {
+func slotsAssigned(nodes []*cluster.Node, foreign map[string]*cluster.Peer) bool {
 	for _, n := range nodes {
-		if len(n.slots) > 0 {
+		if len(n.Slots) > 0 {
 			return true
 		}
 	}
 	for _, p := range foreign {
-		if p.isPrimary() && len(p.slots) > 0 {
+		if p.IsPrimary() && len(p.Slots) > 0 {
 			return true
 		}
 	}
 	return false
 }
 
-// globalLBComponent labels the per-pod Services of network LoadBalancer.
-const globalLBComponent = "valkey-global-lb"
-
 // globalLBSelector selects the per-pod LoadBalancer Services of a Valkey.
 func globalLBSelector(valkey *hyperv1.Valkey) client.MatchingLabels {
-	return componentSelector(valkey, globalLBComponent)
-}
-
-// globalLBServiceName is the LoadBalancer Service of pod i.
-func globalLBServiceName(valkey *hyperv1.Valkey, i int) string {
-	return fmt.Sprintf("%s-global-%d", valkey.Name, i)
-}
-
-// globalLBAnnotationsKey records, on a per-pod LoadBalancer Service, the
-// annotation keys spec.loadBalancer.annotations set, so that a key removed
-// from the spec is removed from the Service too, while annotations other
-// controllers add are left alone.
-const globalLBAnnotationsKey = "hyperspike.io/global-lb-annotations"
-
-// applyManagedAnnotations sets want on have, removing the keys an earlier
-// spec set (recorded under globalLBAnnotationsKey) that want no longer has.
-func applyManagedAnnotations(have, want map[string]string) map[string]string {
-	if have == nil {
-		have = map[string]string{}
-	}
-	for _, k := range strings.Split(have[globalLBAnnotationsKey], ",") {
-		if _, keep := want[k]; k != "" && !keep {
-			delete(have, k)
-		}
-	}
-	delete(have, globalLBAnnotationsKey)
-	if len(want) == 0 {
-		return have
-	}
-	maps.Copy(have, want)
-	keys := slices.Sorted(maps.Keys(want))
-	have[globalLBAnnotationsKey] = strings.Join(keys, ",")
-	return have
+	return resources.ComponentSelector(valkey, resources.GlobalLBComponent)
 }
 
 // globalLBIndex is the pod index of a per-pod LoadBalancer Service, from its
@@ -1367,34 +1297,16 @@ func globalLBIndex(valkey *hyperv1.Valkey, name string) (int, bool) {
 // Service with the client and bus ports. A Service of a pod beyond the
 // current size is kept until that pod is gone: during a scale down the pod
 // still serves (and is drained) through it, and the other members reach it
-// only there. They publish not-ready pods: a node is only Ready once the
-// cluster is, which it can't be before the other members reach it.
+// only there.
 func (r *ValkeyReconciler) upsertGlobalLBServices(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext) error {
-	pods := int(podCount(valkey))
+	pods := int(resources.PodCount(valkey))
 	var annotations map[string]string
 	if g.spec.LoadBalancer != nil {
 		annotations = g.spec.LoadBalancer.Annotations
 	}
 	for i := 0; i < pods; i++ {
-		svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: globalLBServiceName(valkey, i), Namespace: valkey.Namespace}}
-		op, err := controllerutil.CreateOrUpdate(ctx, r.Client, svc, func() error {
-			svc.Labels = mergeLabels(svc.Labels, mergeLabels(labels(valkey), globalLBSelector(valkey)))
-			svc.Annotations = applyManagedAnnotations(svc.Annotations, annotations)
-			svc.Spec.Type = corev1.ServiceTypeLoadBalancer
-			svc.Spec.PublishNotReadyAddresses = true
-			svc.Spec.Selector = map[string]string{"statefulset.kubernetes.io/pod-name": fmt.Sprintf("%s-%d", valkey.Name, i)}
-			svc.Spec.Ports = mergeServicePorts(svc.Spec.Ports, []corev1.ServicePort{
-				{Name: valkeyPortName, Port: ValkeyPort, TargetPort: intstr.FromString(valkeyPortName), Protocol: corev1.ProtocolTCP},
-				{Name: valkeyBusPortName, Port: ValkeyPort + 10000, TargetPort: intstr.FromString(valkeyBusPortName), Protocol: corev1.ProtocolTCP},
-			})
-			return controllerutil.SetControllerReference(valkey, svc, r.Scheme)
-		})
-		if err != nil {
-			return fmt.Errorf("upserting LoadBalancer Service %s: %w", svc.Name, err)
-		}
-		if op == controllerutil.OperationResultCreated {
-			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Created", "Create", "%s",
-				fmt.Sprintf("LoadBalancer Service %s/%s is created", svc.Namespace, svc.Name))
+		if _, err := r.applyChild(ctx, valkey, resources.GlobalLBService(valkey, i, annotations)); err != nil {
+			return err
 		}
 	}
 	list := &corev1.ServiceList{}
@@ -1422,16 +1334,6 @@ func (r *ValkeyReconciler) upsertGlobalLBServices(ctx context.Context, valkey *h
 	return r.upsertGlobalLBAddresses(ctx, valkey)
 }
 
-// globalLBConfigMapName is the ConfigMap that lists each pod's LoadBalancer
-// IP, mounted into the pods at globalLBMountPath.
-func globalLBConfigMapName(valkey *hyperv1.Valkey) string {
-	return valkey.Name + "-global-lb"
-}
-
-// globalLBMountPath is where a pod finds its LoadBalancer IP, in the file
-// named after the pod.
-const globalLBMountPath = "/valkey/global-lb"
-
 // upsertGlobalLBAddresses writes each pod's LoadBalancer IP to the ConfigMap
 // the pods mount, so that a node that restarts announces its LoadBalancer IP
 // from the start, instead of its pod IP until the next reconcile sets
@@ -1441,30 +1343,8 @@ func (r *ValkeyReconciler) upsertGlobalLBAddresses(ctx context.Context, valkey *
 	if err != nil {
 		return err
 	}
-	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: globalLBConfigMapName(valkey), Namespace: valkey.Namespace}}
-	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, cm, func() error {
-		cm.Labels = mergeLabels(cm.Labels, mergeLabels(labels(valkey), globalLBSelector(valkey)))
-		cm.Data = ips
-		return controllerutil.SetControllerReference(valkey, cm, r.Scheme)
-	})
-	if err != nil {
-		return fmt.Errorf("upserting ConfigMap %s: %w", cm.Name, err)
-	}
-	return nil
-}
-
-// mergeServicePorts returns want, keeping the node ports the API server
-// allocated for ports of the same name, so that an update doesn't
-// reallocate them.
-func mergeServicePorts(have, want []corev1.ServicePort) []corev1.ServicePort {
-	for i := range want {
-		for _, h := range have {
-			if h.Name == want[i].Name {
-				want[i].NodePort = h.NodePort
-			}
-		}
-	}
-	return want
+	_, err = r.applyChild(ctx, valkey, resources.GlobalLBAddresses(valkey, ips))
+	return err
 }
 
 // loadBalancerIPs maps each pod to the address of its LoadBalancer
@@ -1502,16 +1382,16 @@ func (r *ValkeyReconciler) loadBalancerIPs(ctx context.Context, valkey *hyperv1.
 // upsertGlobalLBAddresses writes; this covers a node that started before its
 // Service had an address. Only the pods of the current size must have one:
 // a pod being removed whose Service is already gone is drained as it is.
-func (r *ValkeyReconciler) announceLoadBalancer(ctx context.Context, valkey *hyperv1.Valkey, nodes []*valkeyNode) error {
+func (r *ValkeyReconciler) announceLoadBalancer(ctx context.Context, valkey *hyperv1.Valkey, nodes []*cluster.Node) error {
 	ips, err := r.loadBalancerIPs(ctx, valkey)
 	if err != nil {
 		return err
 	}
-	pods := int(podCount(valkey))
+	pods := int(resources.PodCount(valkey))
 	var missing []string
 	for _, n := range nodes {
-		if ips[n.name] == "" && n.index < pods {
-			missing = append(missing, n.name)
+		if ips[n.Name] == "" && n.Index < pods {
+			missing = append(missing, n.Name)
 		}
 	}
 	if len(missing) > 0 {
@@ -1519,23 +1399,22 @@ func (r *ValkeyReconciler) announceLoadBalancer(ctx context.Context, valkey *hyp
 		return notReadyf("waiting for the LoadBalancer addresses of %v", missing)
 	}
 	for _, n := range nodes {
-		ip := ips[n.name]
+		ip := ips[n.Name]
 		if ip == "" {
 			continue
 		}
-		cur, err := n.client.Do(ctx, n.client.B().ConfigGet().Parameter("*-announce-ip").Build()).AsStrMap()
+		cur, err := n.GetConfig(ctx, "*-announce-ip")
 		if err == nil && cur["cluster-announce-ip"] == ip && cur["replica-announce-ip"] == ip {
 			continue
 		}
 		// replica-announce-ip too: a primary lists its replicas (INFO
 		// replication, which the preStop hook picks a replica from) at the
 		// address they announce, not the masqueraded one they connect from.
-		if err := n.client.Do(ctx, n.client.B().ConfigSet().ParameterValue().
-			ParameterValue("cluster-announce-ip", ip).ParameterValue("replica-announce-ip", ip).Build()).Error(); err != nil {
-			return fmt.Errorf("announcing %s on %s: %w", ip, n.name, err)
+		if err := n.SetConfig(ctx, "cluster-announce-ip", ip, "replica-announce-ip", ip); err != nil {
+			return fmt.Errorf("announcing %s on %s: %w", ip, n.Name, err)
 		}
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Setting", "Configure", "%s",
-			fmt.Sprintf("%s announces its LoadBalancer address %s", n.name, ip))
+			fmt.Sprintf("%s announces its LoadBalancer address %s", n.Name, ip))
 	}
 	return nil
 }

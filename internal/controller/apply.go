@@ -29,9 +29,11 @@ import (
 	"k8s.io/client-go/util/csaupgrade"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
-// fieldManager names the operator in the managedFields of what it applies.
+// fieldManager names the operator in the managedFields of everything it
+// writes (see SetupWithManager).
 const fieldManager = "valkey-operator"
 
 // legacyFieldManagers are the field managers operators before server-side
@@ -40,7 +42,7 @@ const fieldManager = "valkey-operator"
 var legacyFieldManagers = sets.New("manager")
 
 // applyOwned server-side applies obj, the operator's desired copy of a
-// child, and reports whether it had to be created.
+// child, and reports whether that created or changed it.
 //
 // A blind Update replaces the whole object, so it strips what other
 // controllers add to it: the deployment controller's revision annotation,
@@ -50,27 +52,51 @@ var legacyFieldManagers = sets.New("manager")
 // that strips it again, without end. Apply only touches the fields the
 // operator sets, leaves the others alone, and writes nothing when they
 // already match.
-func (r *ValkeyReconciler) applyOwned(ctx context.Context, obj client.Object) (bool, error) {
+func (r *ValkeyReconciler) applyOwned(ctx context.Context, obj client.Object) (controllerutil.OperationResult, error) {
+	const none = controllerutil.OperationResultNone
 	gvk, err := apiutil.GVKForObject(obj, r.Scheme)
 	if err != nil {
-		return false, err
+		return none, err
 	}
 	// Existence, read live: the children are in UncachedObjects, so this
 	// is a GET to the API server, as every read of them is (#404).
 	existing := &metav1.PartialObjectMetadata{}
 	existing.SetGroupVersionKind(gvk)
-	created := false
+	op := controllerutil.OperationResultCreated
 	if err := r.Get(ctx, client.ObjectKeyFromObject(obj), existing); err != nil {
 		if !apierrors.IsNotFound(err) {
-			return false, err
+			return none, err
 		}
-		created = true
-	} else if err := r.adoptLegacyFields(ctx, existing); err != nil {
-		return false, err
+	} else {
+		op = controllerutil.OperationResultUpdated
+		if err := r.adoptLegacyFields(ctx, existing); err != nil {
+			return none, err
+		}
+	}
+	u, err := r.applyConfiguration(obj)
+	if err != nil {
+		return none, err
+	}
+	if err := r.Apply(ctx, client.ApplyConfigurationFromUnstructured(u),
+		client.FieldOwner(fieldManager), client.ForceOwnership); err != nil {
+		return none, fmt.Errorf("applying %s %s: %w", gvk.Kind, client.ObjectKeyFromObject(obj), err)
+	}
+	if op == controllerutil.OperationResultUpdated && u.GetResourceVersion() == existing.GetResourceVersion() {
+		op = none
+	}
+	return op, nil
+}
+
+// applyConfiguration returns obj as the fields to apply: those the operator
+// sets.
+func (r *ValkeyReconciler) applyConfiguration(obj client.Object) (*unstructured.Unstructured, error) {
+	gvk, err := apiutil.GVKForObject(obj, r.Scheme)
+	if err != nil {
+		return nil, err
 	}
 	content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	u := &unstructured.Unstructured{Object: content}
 	// The status is not the operator's to apply, and the zero timestamps
@@ -79,11 +105,7 @@ func (r *ValkeyReconciler) applyOwned(ctx context.Context, obj client.Object) (b
 	unstructured.RemoveNestedField(u.Object, "metadata", "creationTimestamp")
 	unstructured.RemoveNestedField(u.Object, "spec", "template", "metadata", "creationTimestamp")
 	u.SetGroupVersionKind(gvk)
-	if err := r.Apply(ctx, client.ApplyConfigurationFromUnstructured(u),
-		client.FieldOwner(fieldManager), client.ForceOwnership); err != nil {
-		return false, fmt.Errorf("applying %s %s: %w", gvk.Kind, client.ObjectKeyFromObject(obj), err)
-	}
-	return created, nil
+	return u, nil
 }
 
 // adoptLegacyFields hands the fields an operator before server-side apply
@@ -101,7 +123,7 @@ func (r *ValkeyReconciler) applyOwned(ctx context.Context, obj client.Object) (b
 // it back; it is never removed again.
 func (r *ValkeyReconciler) adoptLegacyFields(ctx context.Context, obj *metav1.PartialObjectMetadata) error {
 	for _, f := range obj.GetManagedFields() {
-		if f.Manager == fieldManager {
+		if f.Manager == fieldManager && f.Operation == metav1.ManagedFieldsOperationApply {
 			return nil
 		}
 	}

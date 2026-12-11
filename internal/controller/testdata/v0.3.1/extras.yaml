@@ -1,0 +1,237 @@
+apiVersion: hyperspike.io/v1
+kind: Valkey
+metadata:
+  annotations:
+    note: x
+  labels:
+    team: a
+  name: up-extras
+  namespace: default
+spec:
+  affinity: {}
+  exporterImage: sidecar:test
+  extraConfig: maxmemory 100mb
+  image: valkey:test
+  nodeSelector:
+    pool: db
+  nodes: 3
+  tolerations:
+  - key: db
+    operator: Exists
+  volumePermissions: true
+status:
+  ready: false
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: up-extras
+    app.kubernetes.io/name: valkey
+    team: a
+  name: up-extras
+  namespace: default
+spec:
+  podManagementPolicy: Parallel
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: valkey
+      app.kubernetes.io/instance: up-extras
+      app.kubernetes.io/name: valkey
+  serviceName: up-extras-headless
+  template:
+    metadata:
+      annotations:
+        hyperspike.io/user-config-hash: d9675e4fa03dc870
+        note: x
+      labels:
+        app.kubernetes.io/component: valkey
+        app.kubernetes.io/instance: up-extras
+        app.kubernetes.io/name: valkey
+        team: a
+    spec:
+      affinity: {}
+      automountServiceAccountToken: false
+      containers:
+      - command:
+        - valkey-server
+        - /valkey/etc/valkey.conf
+        - --requirepass
+        - $(VALKEY_PASSWORD)
+        - --primaryauth
+        - $(VALKEY_PASSWORD)
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              apiVersion: v1
+              fieldPath: metadata.name
+        - name: VALKEY_NODES
+          value: up-extras-0.up-extras-headless up-extras-1.up-extras-headless up-extras-2.up-extras-headless
+        - name: VALKEY_CLUSTER_PREFERRED_ENDPOINT_TYPE
+          value: ip
+        - name: VALKEY_AOF_ENABLED
+          value: "yes"
+        - name: VALKEY_TLS_ENABLED
+          value: "no"
+        - name: VALKEY_PORT_NUMBER
+          value: "6379"
+        - name: VALKEY_PRESTOP_FAILOVER_WAIT
+          value: "30"
+        - name: REDISCLI_AUTH
+          valueFrom:
+            secretKeyRef:
+              key: password
+              name: up-extras
+        - name: VALKEY_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              key: password
+              name: up-extras
+        image: valkey:test
+        imagePullPolicy: IfNotPresent
+        lifecycle:
+          preStop:
+            exec:
+              command:
+              - sh
+              - -c
+              - /scripts/prestop.sh
+        livenessProbe:
+          exec:
+            command:
+            - sh
+            - -c
+            - /scripts/ping_liveness_local.sh 5
+          failureThreshold: 5
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 6
+        name: valkey
+        ports:
+        - containerPort: 6379
+          name: tcp-valkey
+        - containerPort: 16379
+          name: tcp-valkey-bus
+        readinessProbe:
+          exec:
+            command:
+            - sh
+            - -c
+            - /scripts/ping_readiness_local.sh 1
+          failureThreshold: 5
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: 150m
+            ephemeral-storage: 2Gi
+            memory: 192Mi
+          requests:
+            cpu: 100m
+            ephemeral-storage: 50Mi
+            memory: 128Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          privileged: false
+          readOnlyRootFilesystem: true
+          runAsGroup: 1001
+          runAsNonRoot: true
+          runAsUser: 1001
+          seLinuxOptions: {}
+          seccompProfile:
+            type: RuntimeDefault
+        volumeMounts:
+        - mountPath: /scripts
+          name: scripts
+        - mountPath: /data
+          name: valkey-data
+        - mountPath: /valkey/etc
+          name: empty-dir
+          subPath: app-conf-dir
+        - mountPath: /valkey/etc/valkey.conf
+          name: valkey-conf
+          subPath: valkey.conf
+        - mountPath: /valkey/tmp
+          name: empty-dir
+          subPath: app-tmp-dir
+        - mountPath: /var/logs/valkey
+          name: empty-dir
+          subPath: app-logs-dir
+        - mountPath: /tmp
+          name: empty-dir
+          subPath: tmp-dir
+      enableServiceLinks: false
+      initContainers:
+      - command:
+        - /bin/chown
+        - -R
+        - 1001:1001
+        - /data
+        image: valkey:test
+        imagePullPolicy: IfNotPresent
+        name: volume-permissions
+        resources:
+          limits:
+            cpu: 100m
+            memory: 128Mi
+          requests:
+            cpu: 50m
+            memory: 64Mi
+        securityContext:
+          runAsUser: 0
+        volumeMounts:
+        - mountPath: /data
+          name: valkey-data
+        - mountPath: /tmp
+          name: empty-dir
+          subPath: tmp-dir
+      nodeSelector:
+        pool: db
+      securityContext:
+        fsGroup: 1001
+        fsGroupChangePolicy: Always
+        runAsGroup: 1001
+        runAsUser: 1001
+      serviceAccountName: up-extras
+      terminationGracePeriodSeconds: 60
+      tolerations:
+      - key: db
+        operator: Exists
+      volumes:
+      - configMap:
+          defaultMode: 493
+          name: up-extras
+        name: scripts
+      - configMap:
+          name: up-extras
+        name: valkey-conf
+      - emptyDir: {}
+        name: empty-dir
+  updateStrategy: {}
+  volumeClaimTemplates:
+  - metadata:
+      labels:
+        app.kubernetes.io/component: valkey
+        app.kubernetes.io/instance: up-extras
+        app.kubernetes.io/name: valkey
+        team: a
+      name: valkey-data
+    spec:
+      accessModes:
+      - ReadWriteOnce
+      resources:
+        requests:
+          storage: 8Gi
+    status: {}
+status:
+  availableReplicas: 0
+  replicas: 0

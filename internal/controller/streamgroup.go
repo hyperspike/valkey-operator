@@ -41,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 // Reasons of the ValkeyStreamGroup Ready condition.
@@ -347,7 +348,7 @@ func (r *ValkeyStreamGroupReconciler) connect(ctx context.Context, valkey *hyper
 	if err != nil {
 		return nil, err
 	}
-	opt.InitAddress = []string{fmt.Sprintf("%s.%s.svc:%d", valkey.Name, valkey.Namespace, ValkeyPort)}
+	opt.InitAddress = []string{fmt.Sprintf("%s.%s.svc:%d", valkey.Name, valkey.Namespace, resources.ValkeyPort)}
 	opt.ForceSingleClient = valkey.Spec.Standalone
 	opt.DisableCache = true
 	return valkeyClient.NewClient(opt)

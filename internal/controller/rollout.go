@@ -3,20 +3,19 @@ package controller
 import (
 	"context"
 	"fmt"
-	"net"
-	"slices"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/cluster"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 // The StatefulSet controller replaces the next pod as soon as the previous
@@ -33,42 +32,33 @@ import (
 // A standalone server on a volume is left to the StatefulSet: it has no
 // replica to wait for or hand over to.
 
-// nonTemplateReasons are StatefulSet update reasons that do not change the
-// pod template and so start no rollout.
-var nonTemplateReasons = map[string]bool{
-	"replicas":           true,
-	"pvcRetentionPolicy": true,
-}
-
-// templateChanged reports whether any of the update reasons changes the pod
-// template.
-func templateChanged(reasons []string) bool {
-	return slices.ContainsFunc(reasons, func(r string) bool { return !nonTemplateReasons[r] })
-}
-
 // gatedRollout reports whether the operator paces template rollouts itself:
 // for every cluster, and for a standalone server whose data is on an emptyDir.
 func gatedRollout(valkey *hyperv1.Valkey) bool {
 	return !valkey.Spec.Standalone || valkey.Spec.EmptyDir != nil
 }
 
-// holdRollout prepares the update strategy of the desired StatefulSet. For a
-// gated rollout it keeps the live partition and, when the pod template
-// changes, raises it to the current pod count so no pod is replaced until
-// advanceRollout steps it down.
-func holdRollout(valkey *hyperv1.Valkey, existing, desired *appsv1.StatefulSet, reasons []string) {
-	if !gatedRollout(valkey) {
-		return
-	}
-	desired.Spec.UpdateStrategy = *existing.Spec.UpdateStrategy.DeepCopy()
-	if !templateChanged(reasons) {
-		return
-	}
+// liveStrategy is the update strategy to apply while the pod template stays
+// the same: for a gated rollout the live one, with the partition a rollout in
+// progress has reached. It is always spelled out: a partition left behind by
+// setPartition would otherwise outlive the gate.
+func liveStrategy(valkey *hyperv1.Valkey, existing *appsv1.StatefulSet) appsv1.StatefulSetUpdateStrategy {
 	partition := int32(0)
-	if existing.Spec.Replicas != nil {
-		partition = *existing.Spec.Replicas
+	if ru := existing.Spec.UpdateStrategy.RollingUpdate; gatedRollout(valkey) && ru != nil && ru.Partition != nil {
+		partition = *ru.Partition
 	}
-	desired.Spec.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{
+	return partitioned(partition)
+}
+
+// holdAll is the update strategy to apply with a new pod template: it raises
+// the partition to the current pod count, so no pod is replaced until
+// advanceRollout steps it down.
+func holdAll(existing *appsv1.StatefulSet) appsv1.StatefulSetUpdateStrategy {
+	return partitioned(ptr.Deref(existing.Spec.Replicas, 0))
+}
+
+func partitioned(partition int32) appsv1.StatefulSetUpdateStrategy {
+	return appsv1.StatefulSetUpdateStrategy{
 		Type:          appsv1.RollingUpdateStatefulSetStrategyType,
 		RollingUpdate: &appsv1.RollingUpdateStatefulSetStrategy{Partition: &partition},
 	}
@@ -91,6 +81,19 @@ func statefulSetRolling(sts *appsv1.StatefulSet) bool {
 		replicas = *sts.Spec.Replicas
 	}
 	return sts.Status.UpdateRevision != "" && sts.Status.UpdatedReplicas < replicas
+}
+
+// rolloutUnfinished reports whether a rollout the operator paces still has
+// pods to replace. The partition reaching 0 doesn't end it: that is what has
+// the last pod replaced.
+func (r *ValkeyReconciler) rolloutUnfinished(ctx context.Context, valkey *hyperv1.Valkey) (bool, error) {
+	sts := &appsv1.StatefulSet{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(valkey), sts); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	ru := sts.Spec.UpdateStrategy.RollingUpdate
+	held := ru != nil && ptr.Deref(ru.Partition, 0) > 0
+	return gatedRollout(valkey) && (held || statefulSetRolling(sts)), nil
 }
 
 // advanceRollout lowers the partition of a held rollout by one pod once
@@ -164,7 +167,7 @@ func (r *ValkeyReconciler) stepRollout(ctx context.Context, valkey *hyperv1.Valk
 		// There is no replica to resync from: the new pod starts empty.
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "Rolling", "Rollout", "%s",
 			fmt.Sprintf("Replacing pod %s; standalone with emptyDir has no replica, so its data is lost", pod))
-	case replicaCount(valkey) == 0:
+	case resources.ReplicaCount(valkey) == 0:
 		msg := fmt.Sprintf("Replacing pod %s; with no replicas its shard is unavailable until the pod is back", pod)
 		if valkey.Spec.EmptyDir != nil {
 			msg += ", and on emptyDir its data is lost"
@@ -191,23 +194,20 @@ const failoverTimeout = 30 * time.Second
 // replaced yet, or "": the failover is never escalated to a TAKEOVER or a
 // plain delete.
 func (r *ValkeyReconciler) handOffPrimary(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet, idx int) (string, error) {
-	nodes, closeNodes, err := r.getClusterNodes(ctx, valkey, selectorLabels(valkey))
-	defer closeNodes()
+	snap, err := r.observe(ctx, valkey)
 	if err != nil {
 		return "", err
 	}
-	all := make([]*valkeyNode, 0, len(nodes))
-	var target *valkeyNode
-	for _, n := range nodes {
-		all = append(all, n)
-		if n.index == idx {
+	var target *cluster.Node
+	for _, n := range snap.Nodes {
+		if n.Index == idx {
 			target = n
 		}
 	}
-	if target == nil || !target.connected {
+	if target == nil || !target.Connected {
 		return fmt.Sprintf("%s-%d is not reachable", valkey.Name, idx), nil
 	}
-	if !target.isPrimary() || len(target.slots) == 0 {
+	if !target.OwnsSlots() {
 		r.failovers.clear(valkey)
 		return "", nil
 	}
@@ -215,38 +215,38 @@ func (r *ValkeyReconciler) handOffPrimary(ctx context.Context, valkey *hyperv1.V
 	if err != nil {
 		return "", err
 	}
-	to := failoverCandidate(target, all, updated)
+	to := failoverCandidate(target, snap.Nodes, updated)
 	if to == nil {
-		if replicaCount(valkey) == 0 {
+		if resources.ReplicaCount(valkey) == 0 {
 			// Nothing to hand over to; advanceRollout warns about the outage.
 			return "", nil
 		}
-		return fmt.Sprintf("primary %s has no synced replica to hand over to", target.name), nil
+		return fmt.Sprintf("primary %s has no synced replica to hand over to", target.Name), nil
 	}
-	if started, ok := r.failovers.get(valkey, target.name); ok {
+	if started, ok := r.failovers.get(valkey, target.Name); ok {
 		if time.Since(started) < failoverTimeout {
-			return fmt.Sprintf("waiting for %s to take over from %s", to.name, target.name), nil
+			return fmt.Sprintf("waiting for %s to take over from %s", to.Name, target.Name), nil
 		}
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "FailoverTimeout", "Rollout", "%s",
-			fmt.Sprintf("Planned failover of %s did not complete within %s; retrying", target.name, failoverTimeout))
+			fmt.Sprintf("Planned failover of %s did not complete within %s; retrying", target.Name, failoverTimeout))
 	}
-	if err := to.client.Do(ctx, to.client.B().ClusterFailover().Build()).Error(); err != nil {
-		return "", fmt.Errorf("failing over %s to %s: %w", target.name, to.name, err)
+	if err := to.Failover(ctx); err != nil {
+		return "", fmt.Errorf("failing over %s to %s: %w", target.Name, to.Name, err)
 	}
-	r.failovers.set(valkey, target.name)
+	r.failovers.set(valkey, target.Name)
 	r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Failover", "Rollout", "%s",
-		fmt.Sprintf("Handing primary %s over to %s before replacing it", target.name, to.name))
-	return fmt.Sprintf("waiting for %s to take over from %s", to.name, target.name), nil
+		fmt.Sprintf("Handing primary %s over to %s before replacing it", target.Name, to.Name))
+	return fmt.Sprintf("waiting for %s to take over from %s", to.Name, target.Name), nil
 }
 
 // failoverCandidate picks the replica a primary hands over to: a connected,
 // fully synced replica of it, preferring one already on the new template (it
 // won't be replaced later in the rollout, so the shard isn't failed over
 // twice), then the most data processed, then the lowest ordinal.
-func failoverCandidate(primary *valkeyNode, nodes []*valkeyNode, updated map[string]bool) *valkeyNode {
-	var best *valkeyNode
+func failoverCandidate(primary *cluster.Node, nodes []*cluster.Node, updated map[string]bool) *cluster.Node {
+	var best *cluster.Node
 	for _, n := range nodes {
-		if n == primary || !n.connected || n.isPrimary() || n.primary != primary.id || !n.synced {
+		if n == primary || !n.Connected || n.IsPrimary() || n.Primary != primary.ID || !n.Synced {
 			continue
 		}
 		if best == nil || betterCandidate(n, best, updated) {
@@ -256,21 +256,21 @@ func failoverCandidate(primary *valkeyNode, nodes []*valkeyNode, updated map[str
 	return best
 }
 
-func betterCandidate(a, b *valkeyNode, updated map[string]bool) bool {
-	if updated[a.name] != updated[b.name] {
-		return updated[a.name]
+func betterCandidate(a, b *cluster.Node, updated map[string]bool) bool {
+	if updated[a.Name] != updated[b.Name] {
+		return updated[a.Name]
 	}
-	if a.replOffset != b.replOffset {
-		return a.replOffset > b.replOffset
+	if a.ReplOffset != b.ReplOffset {
+		return a.ReplOffset > b.ReplOffset
 	}
-	return a.index < b.index
+	return a.Index < b.Index
 }
 
 // updatedPods returns the names of the pods already on the StatefulSet's
 // update revision.
 func (r *ValkeyReconciler) updatedPods(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet) (map[string]bool, error) {
 	pods := &corev1.PodList{}
-	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(selectorLabels(valkey))); err != nil {
+	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(resources.SelectorLabels(valkey))); err != nil {
 		return nil, err
 	}
 	out := map[string]bool{}
@@ -324,7 +324,7 @@ func (t *failoverTracker) clear(valkey *hyperv1.Valkey) {
 // rolloutBlocked returns why the next pod may not be replaced yet, or "".
 func (r *ValkeyReconciler) rolloutBlocked(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet, partition int32) (string, error) {
 	pods := &corev1.PodList{}
-	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(selectorLabels(valkey))); err != nil {
+	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(resources.SelectorLabels(valkey))); err != nil {
 		return "", err
 	}
 	replicas := 0
@@ -334,7 +334,7 @@ func (r *ValkeyReconciler) rolloutBlocked(ctx context.Context, valkey *hyperv1.V
 	seen := 0
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		idx, err := stsPodIndex(pod.Name)
+		idx, err := cluster.PodIndex(pod.Name)
 		if err != nil || idx >= replicas {
 			continue
 		}
@@ -349,47 +349,21 @@ func (r *ValkeyReconciler) rolloutBlocked(ctx context.Context, valkey *hyperv1.V
 	if seen != replicas {
 		return fmt.Sprintf("%d of %d pods exist", seen, replicas), nil
 	}
-	return r.replicationBlocked(ctx, valkey)
-}
 
-// replicationBlocked checks that the cluster has one primary per shard and
-// that every replica has a live, fully synced link: only then does each
-// shard's data survive the loss of any one pod.
-func (r *ValkeyReconciler) replicationBlocked(ctx context.Context, valkey *hyperv1.Valkey) (string, error) {
-	pods, err := r.getPodIPs(ctx, valkey)
+	// Only if the cluster has one primary per shard, and every replica has a
+	// live, fully synced link, does each shard's data survive the loss of any
+	// one pod. Asked again here rather than taken from earlier in the
+	// reconcile: this is what allows a pod to be deleted.
+	snap, err := r.observeAfresh(ctx, valkey, resources.Valkey)
 	if err != nil {
 		return "", err
 	}
-	primaries := 0
-	for ip, pod := range pods {
-		vc, err := r.getClient(ctx, valkey, net.JoinHostPort(ip, strconv.Itoa(ValkeyPort)))
-		if err != nil {
-			return fmt.Sprintf("%s unreachable: %v", pod, err), nil
-		}
-		info, err := vc.Do(ctx, vc.B().Info().Section("replication").Build()).ToString()
-		vc.Close()
-		if err != nil {
-			return fmt.Sprintf("%s: info replication: %v", pod, err), nil
-		}
-		f := infoFields(info)
-		switch f["role"] {
-		case infoRolePrimary:
-			primaries++
-		case infoRoleReplica:
-			if f["master_link_status"] != "up" {
-				return pod + " has no link to its primary", nil
-			}
-			if f["master_sync_in_progress"] != "0" {
-				return pod + " is still syncing from its primary", nil
-			}
-		default:
-			return fmt.Sprintf("%s reports role %q", pod, f["role"]), nil
-		}
+	shards := int(resources.ShardCount(valkey))
+	if valkey.Spec.Global != nil {
+		// The shards' primaries may all be in other members.
+		shards = -1
 	}
-	if primaries != int(shardCount(valkey)) {
-		return fmt.Sprintf("%d primaries, want %d", primaries, shardCount(valkey)), nil
-	}
-	return "", nil
+	return snap.Unreplicated(shards), nil
 }
 
 // setPartition sets the StatefulSet's RollingUpdate partition.
@@ -398,18 +372,6 @@ func (r *ValkeyReconciler) setPartition(ctx context.Context, sts *appsv1.Statefu
 	sts.Spec.UpdateStrategy.Type = appsv1.RollingUpdateStatefulSetStrategyType
 	sts.Spec.UpdateStrategy.RollingUpdate = &appsv1.RollingUpdateStatefulSetStrategy{Partition: &partition}
 	return r.Patch(ctx, sts, patch)
-}
-
-// infoFields parses INFO output into its key/value pairs.
-func infoFields(info string) map[string]string {
-	out := map[string]string{}
-	for _, line := range strings.Split(info, "\n") {
-		k, v, ok := strings.Cut(strings.TrimSpace(strings.TrimPrefix(line, "txt:")), ":")
-		if ok {
-			out[k] = v
-		}
-	}
-	return out
 }
 
 // podReady reports whether the pod's Ready condition is True.

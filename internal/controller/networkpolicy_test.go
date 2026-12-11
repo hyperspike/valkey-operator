@@ -21,6 +21,7 @@ import (
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 	globalcfg "hyperspike.io/valkey-operator/cfg"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 func netpolValkey(t hyperv1.NetworkPolicyType) *hyperv1.Valkey {
@@ -62,7 +63,7 @@ func TestDesiredPolicyRules(t *testing.T) {
 		t.Fatalf("default metrics: %+v", rules.metrics)
 	}
 
-	vk.Spec.ExternalAccess = &hyperv1.ExternalAccess{Enabled: true, Type: LoadBalancer}
+	vk.Spec.ExternalAccess = &hyperv1.ExternalAccess{Enabled: true, Type: resources.LoadBalancer}
 	if !desiredPolicyRules(vk, nil, "").open {
 		t.Fatal("external LoadBalancer access left the ports closed")
 	}

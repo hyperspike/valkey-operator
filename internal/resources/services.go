@@ -1,0 +1,178 @@
+/*
+Copyright 2024.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package resources
+
+import (
+	"fmt"
+	"maps"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
+
+	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+)
+
+// ClientService is the Service clients connect to.
+func ClientService(valkey *hyperv1.Valkey) *corev1.Service {
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      valkey.Name,
+			Namespace: valkey.Namespace,
+			Labels:    Labels(valkey),
+		},
+		Spec: corev1.ServiceSpec{
+			Type: corev1.ServiceTypeClusterIP,
+			Ports: []corev1.ServicePort{
+				{
+					Name:       PortName,
+					Port:       ValkeyPort,
+					TargetPort: intstr.FromString(PortName),
+					Protocol:   corev1.ProtocolTCP,
+					NodePort:   0,
+				},
+			},
+			Selector: SelectorLabels(valkey),
+		},
+	}
+}
+
+// HeadlessService gives every pod its DNS name.
+func HeadlessService(valkey *hyperv1.Valkey) *corev1.Service {
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      valkey.Name + "-headless",
+			Namespace: valkey.Namespace,
+			Labels:    Labels(valkey),
+		},
+		Spec: corev1.ServiceSpec{
+			Type:                     corev1.ServiceTypeClusterIP,
+			ClusterIP:                "None",
+			PublishNotReadyAddresses: true,
+			Ports: []corev1.ServicePort{
+				{
+					Name:       PortName,
+					Port:       ValkeyPort,
+					TargetPort: intstr.FromString(PortName),
+					Protocol:   corev1.ProtocolTCP,
+				},
+				{
+					Name:       BusPortName,
+					Port:       16379,
+					TargetPort: intstr.FromString(BusPortName),
+					Protocol:   corev1.ProtocolTCP,
+				},
+			},
+			Selector: SelectorLabels(valkey),
+		},
+	}
+}
+
+// MetricsService is the headless Service Prometheus scrapes the pods through.
+func MetricsService(valkey *hyperv1.Valkey) *corev1.Service {
+	l := Labels(valkey)
+	l["app.kubernetes.io/component"] = Metrics
+
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      valkey.Name + "-metrics",
+			Namespace: valkey.Namespace,
+			Labels:    l,
+		},
+		Spec: corev1.ServiceSpec{
+			Type:      corev1.ServiceTypeClusterIP,
+			ClusterIP: "None",
+			// Omit the publishNotReadyAddresses field as this is metrics!
+			Ports: []corev1.ServicePort{
+				{
+					Name:       metricsPortName,
+					Port:       9121,
+					TargetPort: intstr.FromString(metricsPortName),
+					Protocol:   corev1.ProtocolTCP,
+				},
+			},
+			Selector: SelectorLabels(valkey),
+		},
+	}
+	return svc
+}
+
+// ExternalService exposes shard i's first pod outside the cluster.
+func ExternalService(valkey *hyperv1.Valkey, i int) *corev1.Service {
+	podSelector := SelectorLabels(valkey)
+	podSelector["apps.kubernetes.io/pod-index"] = fmt.Sprintf("%d", i)
+	svcLabels := Labels(valkey)
+	svcLabels["app.kubernetes.io/component"] = "valkey-external"
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      fmt.Sprintf("%s-external-%d", valkey.Name, i),
+			Namespace: valkey.Namespace,
+			Labels:    svcLabels,
+		},
+		Spec: corev1.ServiceSpec{
+			Type: corev1.ServiceType(valkey.Spec.ExternalAccess.Type),
+			Ports: []corev1.ServicePort{
+				{
+					Name:       PortName,
+					Port:       ValkeyPort,
+					TargetPort: intstr.FromString(PortName),
+					Protocol:   corev1.ProtocolTCP,
+				},
+				{
+					Name:       BusPortName,
+					Port:       16379,
+					TargetPort: intstr.FromString(BusPortName),
+					Protocol:   corev1.ProtocolTCP,
+				},
+			},
+			Selector: podSelector,
+		},
+	}
+	if valkey.Spec.ExternalAccess.LoadBalancer != nil && len(valkey.Spec.ExternalAccess.LoadBalancer.Annotations) > 0 {
+		svc.Annotations = maps.Clone(valkey.Spec.ExternalAccess.LoadBalancer.Annotations)
+	}
+	return svc
+}
+
+// ProxyService is the LoadBalancer Service in front of the Envoy proxy.
+func ProxyService(valkey *hyperv1.Valkey) *corev1.Service {
+	proxyLabels := Labels(valkey)
+	proxyLabels["app.kubernetes.io/component"] = ValkeyProxy
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      valkey.Name + "-proxy",
+			Namespace: valkey.Namespace,
+			Labels:    proxyLabels,
+		},
+		Spec: corev1.ServiceSpec{
+			Type: corev1.ServiceTypeLoadBalancer,
+			Ports: []corev1.ServicePort{
+				{
+					Name:       PortName,
+					Port:       ValkeyPort,
+					TargetPort: intstr.FromString(PortName),
+					Protocol:   corev1.ProtocolTCP,
+				},
+			},
+			Selector: ComponentSelector(valkey, ValkeyProxy),
+		},
+	}
+	if valkey.Spec.ExternalAccess.Proxy != nil && valkey.Spec.ExternalAccess.Proxy.Annotations != nil && len(valkey.Spec.ExternalAccess.Proxy.Annotations) > 0 {
+		svc.Annotations = maps.Clone(valkey.Spec.ExternalAccess.Proxy.Annotations)
+	}
+	return svc
+}

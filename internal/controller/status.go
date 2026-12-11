@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -126,10 +127,24 @@ func (r *ValkeyReconciler) apiReader() client.Reader {
 // after a metadata-only write conflicts with its patch.
 const maxStatusConflictRetries = 3
 
+// ReconciliationTimeout bounds one reconcile. Nothing in one waits for the
+// cluster: an operation that takes time is started, and the reconcile comes
+// back for it. This is the backstop for a server or an API server that keeps a
+// call hanging, which would otherwise hold a worker for good.
+const ReconciliationTimeout = 2 * time.Minute
+
+// statusTimeout bounds writing the status at the end of a reconcile, on top
+// of ReconciliationTimeout.
+const statusTimeout = 10 * time.Second
+
 // finishStatus sets observedGeneration and the standard conditions from how
 // the reconcile went, then writes the status. It returns the reconcile's
 // error, or the patch's when the reconcile had none or a terminal one.
 func (r *ValkeyReconciler) finishStatus(ctx context.Context, valkey *hyperv1.Valkey, result reconcile.Result, rerr error) (reconcile.Result, error) {
+	// A reconcile that ran out of time (ReconciliationTimeout) has that to
+	// report too.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusTimeout)
+	defer cancel()
 	t := trackerFrom(ctx)
 	if t != nil {
 		setStandardConditions(valkey, t, rerr)

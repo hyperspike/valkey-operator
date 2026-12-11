@@ -20,6 +20,7 @@ import (
 
 	hyperspikeiov1 "hyperspike.io/valkey-operator/api/v1"
 	globalcfg "hyperspike.io/valkey-operator/cfg"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 // restrictedViolations evaluates a pod template against the Pod Security
@@ -84,7 +85,7 @@ var _ = Describe("Pod Security Standards", func() {
 
 	// The password path used to replace the container command wholesale and
 	// drop the announce flag, so check the StatefulSet as built, not just
-	// valkeyCommand.
+	// resources.Command.
 	It("announces pod hostnames with password auth", func() {
 		valkey := create("vk-announce-auth", hyperspikeiov1.ValkeySpec{ClusterPreferredEndpointType: "hostname"})
 		r := newReconciler()
@@ -94,9 +95,9 @@ var _ = Describe("Pod Security Standards", func() {
 		sts := &appsv1.StatefulSet{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "vk-announce-auth", Namespace: "default"}, sts)).To(Succeed())
 		cmd := sts.Spec.Template.Spec.Containers[0].Command
-		Expect(cmd).To(ContainElements("--include", authConfPath))
+		Expect(cmd).To(ContainElements("--include", resources.AuthConfPath))
 		Expect(sts.Spec.Template.Spec.Containers[0].VolumeMounts).To(ContainElement(
-			corev1.VolumeMount{Name: authConfVolumeName, MountPath: authConfMountPath, ReadOnly: true}))
+			corev1.VolumeMount{Name: resources.AuthConfVolumeName, MountPath: resources.AuthConfMountPath, ReadOnly: true}))
 		Expect(cmd).To(ContainElements("--cluster-announce-hostname",
 			"$(POD_NAME).vk-announce-auth-headless.default.svc.cluster.local"))
 	})

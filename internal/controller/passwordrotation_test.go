@@ -12,6 +12,7 @@ import (
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 	globalcfg "hyperspike.io/valkey-operator/cfg"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 func rotationFixture(t *testing.T, objs ...client.Object) (*ValkeyReconciler, client.Client, *hyperv1.Valkey) {
@@ -23,13 +24,13 @@ func rotationFixture(t *testing.T, objs ...client.Object) (*ValkeyReconciler, cl
 
 func authConfSecret(t *testing.T, r *ValkeyReconciler, vk *hyperv1.Valkey, st authConfState) *corev1.Secret {
 	t.Helper()
-	s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: authConfSecretName(vk), Namespace: vk.Namespace},
-		Data: map[string][]byte{authConfPasswordKey: []byte(st.password)}}
+	s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: resources.AuthConfSecretName(vk), Namespace: vk.Namespace},
+		Data: map[string][]byte{resources.AuthConfPasswordKey: []byte(st.password)}}
 	if st.previous != "" {
-		s.Data[authConfPreviousKey] = []byte(st.previous)
+		s.Data[resources.AuthConfPreviousKey] = []byte(st.previous)
 	}
 	if st.revision != "" {
-		s.Annotations = map[string]string{passwordRevisionAnnotation: st.revision}
+		s.Annotations = map[string]string{resources.PasswordRevisionAnnotation: st.revision}
 	}
 	if err := controllerutil.SetControllerReference(vk, s, r.Scheme); err != nil {
 		t.Fatal(err)
@@ -39,10 +40,10 @@ func authConfSecret(t *testing.T, r *ValkeyReconciler, vk *hyperv1.Valkey, st au
 
 func valkeyPod(name, ip, revision string) *corev1.Pod {
 	p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", Labels: map[string]string{
-		labelName: Valkey, "app.kubernetes.io/instance": "vk", "app.kubernetes.io/component": Valkey,
+		resources.LabelName: resources.Valkey, "app.kubernetes.io/instance": "vk", "app.kubernetes.io/component": resources.Valkey,
 	}}}
 	if revision != "" {
-		p.Annotations = map[string]string{passwordRevisionAnnotation: revision}
+		p.Annotations = map[string]string{resources.PasswordRevisionAnnotation: revision}
 	}
 	p.Status.PodIP = ip
 	return p
@@ -160,15 +161,15 @@ func TestStatefulSetCarriesPasswordRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 	sts := getSts()
-	if _, ok := sts.Spec.Template.Annotations[passwordRevisionAnnotation]; ok {
+	if _, ok := sts.Spec.Template.Annotations[resources.PasswordRevisionAnnotation]; ok {
 		t.Fatal("a revision before any rotation")
 	}
 
 	secret := &corev1.Secret{}
-	if err := c.Get(ctx, client.ObjectKey{Namespace: vk.Namespace, Name: authConfSecretName(vk)}, secret); err != nil {
+	if err := c.Get(ctx, client.ObjectKey{Namespace: vk.Namespace, Name: resources.AuthConfSecretName(vk)}, secret); err != nil {
 		t.Fatal(err)
 	}
-	secret.Annotations = map[string]string{passwordRevisionAnnotation: "r1"}
+	secret.Annotations = map[string]string{resources.PasswordRevisionAnnotation: "r1"}
 	if err := c.Update(ctx, secret); err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +177,7 @@ func TestStatefulSetCarriesPasswordRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 	sts = getSts()
-	if sts.Spec.Template.Annotations[passwordRevisionAnnotation] != "r1" {
+	if sts.Spec.Template.Annotations[resources.PasswordRevisionAnnotation] != "r1" {
 		t.Fatalf("template annotations = %v", sts.Spec.Template.Annotations)
 	}
 	if sts.Spec.UpdateStrategy.RollingUpdate == nil || sts.Spec.UpdateStrategy.RollingUpdate.Partition == nil {

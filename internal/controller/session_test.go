@@ -31,7 +31,8 @@ func TestCachedClientOption(t *testing.T) {
 			return cl.Get(ctx, key, obj, o...)
 		},
 	})
-	ctx := withCredentialCache(context.Background())
+	ctx, done := withSession(context.Background())
+	defer done()
 
 	if _, err := r.cachedClientOption(ctx, vk); err == nil {
 		t.Fatal("no Secret yet: expected an error")
@@ -74,7 +75,8 @@ func TestCachedClientOptionConcurrent(t *testing.T) {
 			return cl.Get(ctx, key, obj, o...)
 		},
 	})
-	ctx := withCredentialCache(context.Background())
+	ctx, done := withSession(context.Background())
+	defer done()
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
@@ -96,8 +98,9 @@ func TestCachedClientOptionConcurrent(t *testing.T) {
 func TestCachedClientOptionWaitHonorsContext(t *testing.T) {
 	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"}}
 	r, _ := hibernationFixture(t, vk)
-	ctx := withCredentialCache(context.Background())
-	c := ctx.Value(credentialCacheKey{}).(*credentialCache)
+	ctx, done := withSession(context.Background())
+	defer done()
+	c := &sessionFrom(ctx).credentials
 	c.lock <- struct{}{} // a slow first reader holds the lock
 	defer func() { <-c.lock }()
 
