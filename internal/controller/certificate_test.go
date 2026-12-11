@@ -7,11 +7,14 @@ import (
 	certv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	cmetav1 "github.com/cert-manager/cert-manager/pkg/apis/meta/v1"
 	"github.com/google/go-cmp/cmp"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 )
@@ -85,5 +88,22 @@ func TestWarnIssuerKind(t *testing.T) {
 				t.Fatalf("warned = %v, want %v", got, tc.warn)
 			}
 		})
+	}
+
+	// An operator limited to some namespaces can't read ClusterIssuers: it
+	// warns when there is no Issuer, as there may be a ClusterIssuer.
+	forbidden := fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*certv1.ClusterIssuer); ok {
+				return apierrors.NewForbidden(certv1.Resource("clusterissuers"), key.Name, nil)
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+	rec := events.NewFakeRecorder(10)
+	r := &ValkeyReconciler{Client: forbidden, Scheme: s, Recorder: rec}
+	r.warnIssuerKind(context.Background(), vk, "spec.issuerRef", cmetav1.IssuerReference{Name: "maybe"})
+	if len(rec.Events) != 1 {
+		t.Fatalf("%d warnings when ClusterIssuers can't be read, want 1", len(rec.Events))
 	}
 }

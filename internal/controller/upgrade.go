@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +51,9 @@ const (
 	pendingUpgradeAnnotation = "hyperspike.io/pending-upgrade"
 	// upgradingAnnotation marks a StatefulSet that holds a place.
 	upgradingAnnotation = "hyperspike.io/upgrading"
+	// appliedGenerationAnnotation is the Valkey generation the pod template
+	// was last applied for. A Valkey at another one was edited since.
+	appliedGenerationAnnotation = "hyperspike.io/applied-generation"
 )
 
 // ConditionUpgradePending is True while a change of the operator's own to the
@@ -130,7 +134,7 @@ func (r *ValkeyReconciler) gatesTemplate(existing *appsv1.StatefulSet) bool {
 // releases it if the StatefulSet isn't applied.
 func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Valkey, existing *appsv1.StatefulSet, desired *corev1.PodTemplateSpec) (annotations map[string]string, wait string, err error) {
 	id := r.operatorID()
-	now := map[string]string{operatorAnnotation: id}
+	now := r.appliedAnnotations(valkey)
 	if place := existing.Annotations[upgradingAnnotation]; place != "" {
 		// A change of the user's doesn't give the place back: it may not
 		// repair what the upgrade broke. settledAnnotations does, once the
@@ -151,8 +155,13 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 	var edited bool
 	if last, ok := strings.CutPrefix(existing.Annotations[pendingUpgradeAnnotation], id+"/"); ok {
 		edited = last != shortHash(b)
+	} else if applied := existing.Annotations[appliedGenerationAnnotation]; applied != "" {
+		// Edited while no operator ran, or the inputs changed (see below).
+		edited = applied != strconv.FormatInt(valkey.Generation, 10) || inputsChanged(&existing.Spec.Template, desired)
 	} else if seen := valkey.Status.ObservedGeneration; seen != 0 && seen != valkey.Generation {
-		// Edited while no operator ran.
+		// Edited while no operator ran, as far as an operator that didn't
+		// record the generation it applied tells. A generation it failed to
+		// reconcile counts too, though it may have applied it.
 		edited = true
 	} else {
 		// A password rotation or a change of the Global bumps no generation:
@@ -180,8 +189,10 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 
 	place := existing.Annotations[upgradingAnnotation]
 	later := map[string]string{pendingUpgradeAnnotation: pending}
-	if from, ok := existing.Annotations[operatorAnnotation]; ok {
-		later[operatorAnnotation] = from
+	for _, k := range []string{operatorAnnotation, appliedGenerationAnnotation} {
+		if v, ok := existing.Annotations[k]; ok {
+			later[k] = v
+		}
 	}
 	if place != "" {
 		// Yet another operator came before the cluster was healthy on the
@@ -242,6 +253,15 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 		return now, "", nil
 	}
 	return later, "waiting for " + strings.Join(busy, ", "), nil
+}
+
+// appliedAnnotations are the annotations of a StatefulSet whose pod template
+// this operator applies for the Valkey as it is.
+func (r *ValkeyReconciler) appliedAnnotations(valkey *hyperv1.Valkey) map[string]string {
+	return map[string]string{
+		operatorAnnotation:          r.operatorID(),
+		appliedGenerationAnnotation: strconv.FormatInt(valkey.Generation, 10),
+	}
 }
 
 // inputsChanged reports whether the parts of a pod template that come from
@@ -433,7 +453,7 @@ func specInvalid(valkey *hyperv1.Valkey) bool {
 // settledAnnotations are the annotations of a StatefulSet whose pod template
 // needs no change. It keeps its place until its rollout is done.
 func (r *ValkeyReconciler) settledAnnotations(ctx context.Context, valkey *hyperv1.Valkey, existing *appsv1.StatefulSet) (map[string]string, error) {
-	out := map[string]string{operatorAnnotation: r.operatorID()}
+	out := r.appliedAnnotations(valkey)
 	if existing.Annotations[upgradingAnnotation] == "" {
 		return out, nil
 	}

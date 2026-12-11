@@ -139,21 +139,28 @@ func waitServing(ctx context.Context, reason string, err error) (ctrl.Result, er
 // whether the cluster serves all the same, as it does while slots migrate.
 func (r *ValkeyReconciler) waitUnready(ctx context.Context, valkey *hyperv1.Valkey, err error) (ctrl.Result, error) {
 	notReady := errors.Is(err, errClusterNotReady)
+	changed := sessionFrom(ctx).wasChanged()
 	if notReady {
 		// A cluster that isn't ready is when status.nodes is most useful, so
 		// it is refreshed here as well as on the healthy path, but throttled:
-		// this path requeues every 5s and the probe dials every pod.
-		r.refreshNodeStatus(ctx, valkey, true)
+		// this path requeues every 5s and the probe dials every pod. Not
+		// after this reconcile changed the cluster, though: what it said
+		// before no longer holds.
+		r.refreshNodeStatus(ctx, valkey, !changed)
 	}
 	// Whether it serves matters only to a Valkey that is or will be marked
 	// not Ready (see setStandardConditions). It is read from what this
-	// reconcile already saw, the throttled probe above included, as asking
-	// would dial every pod each time. Without that, Available keeps what it
-	// said last.
+	// reconcile already saw, the probe above included, as asking would dial
+	// every pod each time. Without that, Available keeps what it said last,
+	// unless this reconcile changed the cluster since: then it can't be
+	// vouched for.
 	if t := trackerFrom(ctx); t != nil && (notReady || !valkey.Status.Ready) {
-		if snap := sessionFrom(ctx).snapshot(resources.Valkey); snap != nil {
+		switch snap := sessionFrom(ctx).snapshot(resources.Valkey); {
+		case snap != nil:
 			t.serving = snap.Serving(int(resources.PodCount(valkey)))
-		} else {
+		case changed:
+			t.serving = false
+		default:
 			t.serving = meta.IsStatusConditionTrue(valkey.Status.Conditions, hyperv1.ValkeyConditionAvailable)
 		}
 	}

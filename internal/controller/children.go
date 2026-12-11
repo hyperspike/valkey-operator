@@ -246,7 +246,15 @@ func (r *ValkeyReconciler) warnIssuerKind(ctx context.Context, valkey *hyperv1.V
 	if !apierrors.IsNotFound(err) {
 		return
 	}
-	if err := r.Get(ctx, types.NamespacedName{Name: ref.Name}, &certv1.ClusterIssuer{}); err != nil {
+	err = r.Get(ctx, types.NamespacedName{Name: ref.Name}, &certv1.ClusterIssuer{})
+	if apierrors.IsForbidden(err) {
+		// An operator limited to some namespaces can't look.
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "IssuerKind", "Reconcile", "%s",
+			fmt.Sprintf("%s.name %q has no kind, so cert-manager looks for an Issuer in %s, and there is none; if it names a ClusterIssuer, set %s.kind: ClusterIssuer",
+				field, ref.Name, valkey.Namespace, field))
+		return
+	}
+	if err != nil {
 		return
 	}
 	r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "IssuerKind", "Reconcile", "%s",

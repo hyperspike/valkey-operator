@@ -89,7 +89,14 @@ func podsToRoll(sts *appsv1.StatefulSet) int32 {
 	if sts.Status.UpdateRevision == sts.Status.CurrentRevision {
 		return 0
 	}
-	return max(ptr.Deref(sts.Spec.Replicas, 1)-sts.Status.UpdatedReplicas, 0)
+	return max(podsToReplace(sts)-sts.Status.UpdatedReplicas, 0)
+}
+
+// podsToReplace is how many of the StatefulSet's pods a new template
+// replaces: those it has and keeps. The pods a scale up adds start on the
+// new template.
+func podsToReplace(sts *appsv1.StatefulSet) int32 {
+	return min(ptr.Deref(sts.Spec.Replicas, 1), sts.Status.Replicas)
 }
 
 // rolloutUnfinished reports whether a rollout the operator paces still has

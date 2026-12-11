@@ -78,6 +78,10 @@ anything in one. Some things differ:
   replicas aren't placed by zone, and `StorageSynced` doesn't notice a
   `spec.storage` that only changes between a named StorageClass and the
   default one.
+- It can't read ClusterIssuers. When an `issuerRef` without a `kind` names no
+  Issuer in the namespace, the `IssuerKind` warning can't tell whether a
+  ClusterIssuer of that name exists, so it only says to set
+  `kind: ClusterIssuer` if one does.
 
 Installing still takes the rights of a cluster admin: the CRDs, and the
 ClusterRole that lets the operator check who reads its metrics, are

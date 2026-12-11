@@ -114,9 +114,14 @@ func TestValkeyMetrics(t *testing.T) {
 
 func TestPodsToRoll(t *testing.T) {
 	sts := &appsv1.StatefulSet{Spec: appsv1.StatefulSetSpec{Replicas: ptr.To(int32(6))}}
-	sts.Status = appsv1.StatefulSetStatus{CurrentRevision: "a", UpdateRevision: "b", UpdatedReplicas: 2}
+	sts.Status = appsv1.StatefulSetStatus{Replicas: 6, CurrentRevision: "a", UpdateRevision: "b", UpdatedReplicas: 2}
 	if got := podsToRoll(sts); got != 4 {
 		t.Errorf("rolling: %d", got)
+	}
+	// Scaled up while it rolls: the new pods start on the new template.
+	sts.Spec.Replicas = ptr.To(int32(9))
+	if got := podsToRoll(sts); got != 4 {
+		t.Errorf("rolling and scaled up: %d", got)
 	}
 	// A scale up is no rollout.
 	sts.Status = appsv1.StatefulSetStatus{CurrentRevision: "a", UpdateRevision: "a", UpdatedReplicas: 2}

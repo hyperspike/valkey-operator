@@ -61,7 +61,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	existing := &appsv1.StatefulSet{}
 	if err := r.Get(ctx, client.ObjectKeyFromObject(sts), existing); apierrors.IsNotFound(err) {
 		sessionFrom(ctx).changed()
-		sts.Annotations = map[string]string{operatorAnnotation: r.operatorID()}
+		sts.Annotations = r.appliedAnnotations(valkey)
 		if _, err := r.applyChild(ctx, valkey, sts); err != nil {
 			return err
 		}
@@ -140,13 +140,13 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		t.upgrading = sts.Annotations[upgradingAnnotation] != ""
 		// The rollout gauge, from what was just read and applied: the
 		// steps after this one move only the partition.
+		roll := existing.DeepCopy()
+		roll.Spec.Replicas = sts.Spec.Replicas
 		if !equality.Semantic.DeepEqual(stored.Spec.Template, existing.Spec.Template) {
 			// A new template: every pod is to be replaced, though the status
 			// read before it still says none is.
-			t.rolloutPods = ptr.To(ptr.Deref(sts.Spec.Replicas, 1))
+			t.rolloutPods = ptr.To(podsToReplace(roll))
 		} else {
-			roll := existing.DeepCopy()
-			roll.Spec.Replicas = sts.Spec.Replicas
 			t.rolloutPods = ptr.To(podsToRoll(roll))
 		}
 	}
@@ -369,7 +369,7 @@ func (r *ValkeyReconciler) checkStorageSpec(ctx context.Context, valkey *hyperv1
 	if err != nil && !unknownDefault {
 		// The next reconcile may know: skip the check rather than report a
 		// mismatch that isn't there.
-		log.FromContext(ctx).Info("cannot look up the default storage class; skipping the storage spec check", "error", err.Error())
+		log.FromContext(ctx).Error(err, "cannot look up the default storage class; skipping the storage spec check")
 		return nil
 	}
 	currentPVCSpec := existingSts.Spec.VolumeClaimTemplates[0].Spec

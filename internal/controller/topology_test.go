@@ -10,6 +10,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -303,6 +304,39 @@ func TestUnreadyClusterIsNotServing(t *testing.T) {
 	f.sim.Stop(f.pod("vk-1").Status.PodIP)
 	if f.serving(notReadyf("node vk-1 is not reachable yet")) {
 		t.Error("Available with a primary down")
+	}
+}
+
+// A reconcile that changed the cluster doesn't vouch for it from what an
+// earlier one said, though the throttled probe isn't due.
+func TestChangedClusterIsNotServingFromStaleStatus(t *testing.T) {
+	f := newTopology(t, "9.0.1", 3, 0)
+	f.settle()
+	f.sim.Stop(f.pod("vk-1").Status.PodIP)
+
+	run := func(change bool) bool {
+		vk := f.vk.DeepCopy()
+		meta.SetStatusCondition(&vk.Status.Conditions, metav1.Condition{Type: hyperv1.ValkeyConditionAvailable,
+			Status: metav1.ConditionTrue, Reason: "ClusterServing"})
+		ctx, done := withSession(context.Background())
+		defer done()
+		ctx, tr := withStatusTracker(ctx, vk)
+		f.r.nodeProbes = nodeProbeTracker{}
+		f.r.nodeProbes.probed(vk, time.Now())
+		if change {
+			sessionFrom(ctx).changed()
+		}
+		if _, err := f.r.waitUnready(ctx, vk, notReadyf("node vk-1 is not reachable yet")); !errors.Is(err, errHalt) {
+			t.Fatal(err)
+		}
+		setStandardConditions(vk, tr, nil)
+		return condition(t, vk, hyperv1.ValkeyConditionAvailable).Status == metav1.ConditionTrue
+	}
+	if !run(false) {
+		t.Error("an unchanged cluster between probes lost the Available it had")
+	}
+	if run(true) {
+		t.Error("Available with a primary down, after the reconcile changed the cluster")
 	}
 }
 

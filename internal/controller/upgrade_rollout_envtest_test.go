@@ -167,6 +167,22 @@ var _ = Describe("An operator upgrade that changes the pod template", func() {
 		Expect(reconcile(next, b).Message).To(ContainSubstring("default/vk-count-a"))
 	})
 
+	It("holds back a Valkey whose last reconcile failed after its apply", func() {
+		a, b := running("vk-lag-a", hyperv1.ValkeySpec{Shards: 3}), running("vk-lag-b", hyperv1.ValkeySpec{Shards: 3})
+		// The old operator applied b's next generation, but the reconcile
+		// failed after, so it was never observed.
+		b.Generation++
+		b.Spec.NodeSelector = map[string]string{"pool": "db"}
+		Expect(reconcile(operator("v1", "valkey:1"), b)).To(BeNil())
+		settle(b.Name)
+		b.Status.ObservedGeneration = b.Generation - 1
+
+		next := operator("v2", "valkey:2")
+		Expect(reconcile(next, a)).To(BeNil())
+		Expect(reconcile(next, b).Message).To(ContainSubstring("default/vk-lag-a"))
+		Expect(image(b.Name)).To(Equal("valkey:1"))
+	})
+
 	It("passes over a Valkey whose spec is invalid", func() {
 		a, b := running("vk-invalid-a", hyperv1.ValkeySpec{Shards: 3}), running("vk-invalid-b", hyperv1.ValkeySpec{Shards: 3})
 		next := operator("v2", "valkey:2")
