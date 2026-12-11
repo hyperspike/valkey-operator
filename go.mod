@@ -2,6 +2,8 @@ module hyperspike.io/valkey-operator
 
 go 1.26.0
 
+toolchain go1.26.12
+
 require (
 	github.com/cert-manager/cert-manager v1.21.3
 	github.com/go-logr/logr v1.4.4
