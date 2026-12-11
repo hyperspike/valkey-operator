@@ -6,6 +6,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -119,6 +120,25 @@ var _ = Describe("An operator upgrade that changes the pod template", func() {
 		Expect(reconcile(next, b)).To(BeNil())
 		Expect(image(b.Name)).To(Equal("valkey:2"))
 		Expect(get(b.Name).Annotations).NotTo(HaveKey(pendingUpgradeAnnotation))
+	})
+
+	It("doesn't take a scale made while it waits for an edit of the user's", func() {
+		a, b := running("vk-rescale-a", hyperv1.ValkeySpec{Shards: 3}), running("vk-rescale-b", hyperv1.ValkeySpec{Shards: 3})
+		next := operator("v2", "valkey:2")
+		Expect(reconcile(next, a)).To(BeNil())
+		Expect(reconcile(next, b)).NotTo(BeNil())
+
+		b.Generation++
+		b.Spec.Shards = 4
+		Expect(reconcile(next, b)).NotTo(BeNil())
+		Expect(get(b.Name).Annotations).To(HaveKeyWithValue(appliedGenerationAnnotation, strconv.FormatInt(b.Generation, 10)))
+
+		// Another operator, whose pending prefix doesn't match: a still
+		// holds the place, and b goes on waiting.
+		cond := reconcile(operator("v3", "valkey:3"), b)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Message).To(ContainSubstring("default/vk-rescale-a"))
+		Expect(image(b.Name)).To(Equal("valkey:1"))
 	})
 
 	It("never holds back a change of the user's", func() {

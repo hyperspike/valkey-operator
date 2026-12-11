@@ -188,11 +188,16 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 	}
 
 	place := existing.Annotations[upgradingAnnotation]
-	later := map[string]string{pendingUpgradeAnnotation: pending}
-	for _, k := range []string{operatorAnnotation, appliedGenerationAnnotation} {
-		if v, ok := existing.Annotations[k]; ok {
-			later[k] = v
-		}
+	// It waits only if not edited, so what it applies is all this generation
+	// asks for but the operator's change: a scale, say. Recording the
+	// generation keeps an operator that comes next, whose pending prefix
+	// doesn't match, from taking that for an edit of the user's.
+	later := map[string]string{
+		pendingUpgradeAnnotation:    pending,
+		appliedGenerationAnnotation: now[appliedGenerationAnnotation],
+	}
+	if v, ok := existing.Annotations[operatorAnnotation]; ok {
+		later[operatorAnnotation] = v
 	}
 	if place != "" {
 		// Yet another operator came before the cluster was healthy on the
