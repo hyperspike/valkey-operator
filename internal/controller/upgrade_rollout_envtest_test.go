@@ -318,17 +318,31 @@ var _ = Describe("An operator upgrade that changes the pod template", func() {
 				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pods[i], client.GracePeriodSeconds(0)))).To(Succeed())
 			})
 		}
+		// Not Ready since unready.
+		unready := metav1.NewTime(time.Now().Add(-10 * time.Minute))
 		state := func(i int, s corev1.ContainerState) {
 			GinkgoHelper()
 			pods[i].Status.ContainerStatuses = []corev1.ContainerStatus{{Name: resources.Valkey, Image: "valkey:1", ImageID: "", State: s}}
+			pods[i].Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse, LastTransitionTime: unready}}
 			Expect(k8sClient.Status().Update(ctx, pods[i])).To(Succeed())
 		}
 		stuck := corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}
+		next := operator("v2", "valkey:2")
+		Expect(reconcile(next, busy)).To(BeNil())
+
+		// A pull that only just failed may well work the next time: it is
+		// not a reason to go past the limit.
+		unready = metav1.Now()
+		state(0, stuck)
+		state(1, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}})
+		state(2, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}})
+		Expect(reconcile(next, a)).NotTo(BeNil(), "a pod has been stuck for a moment only")
+		Expect(image(a.Name)).To(Equal("valkey:1"))
+
+		unready = metav1.NewTime(time.Now().Add(-10 * time.Minute))
 		state(0, stuck)
 		state(1, stuck)
 		state(2, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}})
-		next := operator("v2", "valkey:2")
-		Expect(reconcile(next, busy)).To(BeNil())
 		// Some pods can't start: the cluster won't be healthy before they
 		// get the new template. busy holds the only place.
 		Expect(reconcile(next, a)).To(BeNil(), "two pods can't start")

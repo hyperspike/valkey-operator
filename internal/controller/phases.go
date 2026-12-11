@@ -139,21 +139,28 @@ func waitServing(ctx context.Context, reason string, err error) (ctrl.Result, er
 // whether the cluster serves all the same, as it does while slots migrate.
 func (r *ValkeyReconciler) waitUnready(ctx context.Context, valkey *hyperv1.Valkey, err error) (ctrl.Result, error) {
 	notReady := errors.Is(err, errClusterNotReady)
+	if notReady {
+		// A cluster that isn't ready is when status.nodes is most useful, so
+		// it is refreshed here as well as on the healthy path, but throttled:
+		// this path requeues every 5s and the probe dials every pod.
+		r.refreshNodeStatus(ctx, valkey, true)
+	}
 	// Whether it serves matters only to a Valkey that is or will be marked
-	// not Ready (see setStandardConditions), and the probe dials every pod.
+	// not Ready (see setStandardConditions). It is read from what this
+	// reconcile already saw, the throttled probe above included, as asking
+	// would dial every pod each time. Without that, Available keeps what it
+	// said last.
 	if t := trackerFrom(ctx); t != nil && (notReady || !valkey.Status.Ready) {
-		if snap, serr := r.observe(ctx, valkey); serr == nil {
+		if snap := sessionFrom(ctx).snapshot(resources.Valkey); snap != nil {
 			t.serving = snap.Serving(int(resources.PodCount(valkey)))
+		} else {
+			t.serving = meta.IsStatusConditionTrue(valkey.Status.Conditions, hyperv1.ValkeyConditionAvailable)
 		}
 	}
 	if !notReady {
 		return ctrl.Result{}, err
 	}
 	log.FromContext(ctx).V(1).Info("cluster not ready, requeueing", "reason", err.Error())
-	// A cluster that isn't ready is when status.nodes is most useful, so it
-	// is refreshed here as well as on the healthy path, but throttled: this
-	// path requeues every 5s and the probe dials every pod.
-	r.refreshNodeStatus(ctx, valkey, true)
 	valkey.Status.Ready = false
 	markProgressing(ctx, "ClusterChanging", strings.TrimPrefix(err.Error(), errClusterNotReady.Error()+": "))
 	return requeueFor(err), errHalt

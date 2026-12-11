@@ -158,12 +158,24 @@ func (r *ValkeyReconciler) finishStatus(ctx context.Context, valkey *hyperv1.Val
 	if t != nil {
 		setStandardConditions(valkey, t, rerr)
 	}
-	recordValkeyMetrics(valkey)
+	err := r.patchStatus(ctx, valkey)
+	if apierrors.IsNotFound(err) {
+		// Gone: recording now would bring back the series the deletion's
+		// reconcile drops, for good if none comes after this one.
+		deleteValkeyMetrics(client.ObjectKeyFromObject(valkey))
+		return result, rerr
+	}
+	// The gauges show what was stored, so that an alert and kubectl agree.
+	switch {
+	case err == nil:
+		recordValkeyMetrics(valkey)
+	case t != nil:
+		stored := valkey.DeepCopy()
+		stored.Status = *t.base.Status.DeepCopy()
+		recordValkeyMetrics(stored)
+	}
 	recordRolloutPods(valkey, t)
-	if err := r.patchStatus(ctx, valkey); err != nil {
-		if apierrors.IsNotFound(err) {
-			return result, rerr
-		}
+	if err != nil {
 		if rerr == nil {
 			// A conflict means the status was computed from a stale read:
 			// the next reconcile reads it again.
@@ -276,9 +288,11 @@ func setStandardConditions(valkey *hyperv1.Valkey, t *statusTracker, rerr error)
 			msg = rerr.Error()
 		}
 		if t.serving {
-			// Some nodes may be down: only those that own slots matter.
+			// Every pod runs and answers, but the cluster doesn't have its
+			// shape yet: a new node may have yet to join, say (see
+			// Snapshot.Serving).
 			set(hyperv1.ValkeyConditionAvailable, metav1.ConditionTrue, "ClusterServing",
-				"the cluster owns every slot and every node that owns some is reachable")
+				"every pod answers and the cluster owns every slot, but it does not have its shape yet")
 		} else {
 			set(hyperv1.ValkeyConditionAvailable, metav1.ConditionFalse, "ClusterUnhealthy", msg)
 		}

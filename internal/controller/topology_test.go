@@ -100,7 +100,11 @@ func (f *topologyFixture) pass() error {
 func (f *topologyFixture) serving(err error) bool {
 	f.t.Helper()
 	vk := f.vk.DeepCopy()
-	ctx, tr := withStatusTracker(context.Background(), vk)
+	ctx, done := withSession(context.Background())
+	defer done()
+	ctx, tr := withStatusTracker(ctx, vk)
+	// The throttled probe is due.
+	f.r.nodeProbes = nodeProbeTracker{}
 	if _, werr := f.r.waitUnready(ctx, vk, err); !errors.Is(werr, errHalt) {
 		f.t.Fatal(werr)
 	}

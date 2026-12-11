@@ -111,9 +111,9 @@ type ValkeyReconciler struct {
 	failovers failoverTracker
 	// nodeProbes throttles the status.nodes probes (see refreshNodeStatus).
 	nodeProbes nodeProbeTracker
-	// upgrades is held while a pod template change is admitted and applied
+	// places are the places in an operator upgrade this operator took lately
 	// (see admitTemplate).
-	upgrades sync.Mutex
+	places placeClaims
 	// dial replaces the connections to the nodes in tests.
 	dial cluster.Dialer
 }
@@ -169,8 +169,14 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	ctx, scope := newScope(ctx, valkey)
 	defer scope.close()
 	if paused, err := r.reconcilePause(ctx, valkey); err != nil || paused {
+		if apierrors.IsNotFound(err) {
+			// Deleted since the Get: see finishStatus.
+			deleteValkeyMetrics(req.NamespacedName)
+			return ctrl.Result{}, nil
+		}
+		// Only the Paused condition may be unwritten, and no gauge reads it.
 		recordValkeyMetrics(valkey)
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		return ctrl.Result{}, err
 	}
 	if err := r.validateValkeySpec(valkey); err != nil {
 		// Retrying cannot fix a spec: wait for the next edit.

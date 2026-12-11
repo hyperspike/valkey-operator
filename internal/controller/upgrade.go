@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -62,6 +64,44 @@ const upgradePoll = 30 * time.Second
 // healthy has been past its StatefulSet by then.
 const placePoll = 5 * time.Second
 
+// stuckFor is how long a pod has to have been unable to start before it
+// counts as stuck here (see stuckPods). A node that the autoscaler is still
+// adding, or a pull that failed once, is not what a new template fixes.
+const stuckFor = 2 * time.Minute
+
+// placeClaimTTL is how long a place this operator took counts at most, if
+// the cache never shows the apply that took it: the StatefulSet may have been
+// deleted meanwhile.
+const placeClaimTTL = time.Minute
+
+// placeClaims are the places this operator took that the cache may not show
+// yet. upgrading counts places from the cache, which shows the apply that
+// took one an instant later; until then, the claim counts it. Only the leader
+// takes places, so its own are all there is to make up for.
+//
+// The lock is held while the places are counted, from the cache, and one is
+// taken: reconciles of different Valkeys don't wait for each other's API
+// calls.
+type placeClaims struct {
+	mu    sync.Mutex
+	taken map[types.NamespacedName]placeClaim
+}
+
+type placeClaim struct {
+	// from is the StatefulSet's resourceVersion before the apply that took
+	// the place: once the cache has another, it shows that apply.
+	from string
+	at   time.Time
+}
+
+// release gives back the place a Valkey took, when the apply that was to
+// take it failed.
+func (p *placeClaims) release(key types.NamespacedName) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.taken, key)
+}
+
 // operatorID names this operator as far as the pod templates it writes go:
 // its version, and a hash of that and the default images.
 func (r *ValkeyReconciler) operatorID() string {
@@ -81,8 +121,7 @@ func operatorVersion(id string) string {
 }
 
 // gatesTemplate reports whether a change to the existing StatefulSet's pod
-// template goes through admitTemplate's count of places. Only then does the
-// caller need r.upgrades.
+// template goes through admitTemplate's count of places.
 func (r *ValkeyReconciler) gatesTemplate(existing *appsv1.StatefulSet) bool {
 	return r.GlobalConfig.MaxConcurrentUpgrades >= 1 && existing.Annotations[operatorAnnotation] != r.operatorID()
 }
@@ -91,8 +130,8 @@ func (r *ValkeyReconciler) gatesTemplate(existing *appsv1.StatefulSet) bool {
 // returns the annotations to apply with the StatefulSet either way, and, if
 // the template has to wait, why.
 //
-// When gatesTemplate, the caller holds r.upgrades until the StatefulSet is
-// applied, so that two reconciles can't take the same place.
+// A place it gives is claimed in r.places (see placeClaims): the caller
+// releases it if the StatefulSet isn't applied.
 func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Valkey, existing *appsv1.StatefulSet, desired *corev1.PodTemplateSpec) (annotations map[string]string, wait string, err error) {
 	id := r.operatorID()
 	now := map[string]string{operatorAnnotation: id}
@@ -186,11 +225,17 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 		// would wait for each other.
 		return now, "", nil
 	}
+	r.places.mu.Lock()
+	defer r.places.mu.Unlock()
 	busy, err := r.upgrading(ctx, valkey)
 	if err != nil {
 		return nil, "", err
 	}
 	if len(busy) < r.GlobalConfig.MaxConcurrentUpgrades {
+		if r.places.taken == nil {
+			r.places.taken = map[types.NamespacedName]placeClaim{}
+		}
+		r.places.taken[client.ObjectKeyFromObject(valkey)] = placeClaim{from: existing.ResourceVersion, at: time.Now()}
 		now[upgradingAnnotation] = annotationTrue
 		return now, "", nil
 	}
@@ -235,8 +280,9 @@ func globalInputs(t *corev1.PodTemplateSpec) string {
 	return out
 }
 
-// stuckPods reports whether any pod of the Valkey can't start its server (see
-// podStuck), and whether it has pods and all of them are so.
+// stuckPods reports whether any pod of the Valkey has not been able to start
+// its server for stuckFor (see podStuck), and whether it has pods and none of
+// them can start it now.
 func (r *ValkeyReconciler) stuckPods(ctx context.Context, valkey *hyperv1.Valkey) (anyStuck, all bool, err error) {
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(resources.SelectorLabels(valkey))); err != nil {
@@ -244,13 +290,31 @@ func (r *ValkeyReconciler) stuckPods(ctx context.Context, valkey *hyperv1.Valkey
 	}
 	all = len(pods.Items) > 0
 	for i := range pods.Items {
-		if running, _ := serverState(&pods.Items[i]); running || !podStuck(&pods.Items[i]) {
+		pod := &pods.Items[i]
+		if running, _ := serverState(pod); running || !podStuck(pod) {
 			all = false
-		} else {
+		} else if time.Since(stuckSince(pod)) >= stuckFor {
 			anyStuck = true
 		}
 	}
 	return anyStuck, all, nil
+}
+
+// stuckSince is when a pod that podStuck reports was last fine, as far as can
+// be told: when it could no longer be scheduled, or else when it stopped
+// being Ready, or was created.
+func stuckSince(pod *corev1.Pod) time.Time {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && c.Reason == corev1.PodReasonUnschedulable {
+			return c.LastTransitionTime.Time
+		}
+	}
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodReady && c.Status == corev1.ConditionFalse && !c.LastTransitionTime.IsZero() {
+			return c.LastTransitionTime.Time
+		}
+	}
+	return pod.CreationTimestamp.Time
 }
 
 // pullSecretTwice reports whether a template lists an image pull secret more
@@ -273,21 +337,29 @@ func pullSecretTwice(t *corev1.PodTemplateSpec) bool {
 // is the spec, not the upgrade, that keeps it from being healthy. A paused
 // one does count, unless it was done: it may well be paused because the
 // upgrade broke it.
+//
+// It reads the cache, and adds the places r.places has that it doesn't show
+// yet. The caller holds r.places.mu.
 func (r *ValkeyReconciler) upgrading(ctx context.Context, self *hyperv1.Valkey) ([]string, error) {
 	namespaces := r.GlobalConfig.WatchNamespaces
 	if len(namespaces) == 0 {
 		namespaces = []string{metav1.NamespaceAll}
 	}
 	var out []string
+	listed := map[types.NamespacedName]bool{}
 	for _, ns := range namespaces {
 		list := &appsv1.StatefulSetList{}
-		// Read live: it has to show what another reconcile just applied, which
-		// the cache may not have yet.
-		if err := r.apiReader().List(ctx, list, client.InNamespace(ns), client.MatchingLabelsSelector{Selector: managedByLabel}); err != nil {
+		// From the cache: what it doesn't show yet of the places just taken
+		// is in r.places.
+		if err := r.List(ctx, list, client.InNamespace(ns), client.MatchingLabelsSelector{Selector: managedByLabel}); err != nil {
 			return nil, fmt.Errorf("listing the StatefulSets that are being upgraded: %w", err)
 		}
 		for i := range list.Items {
 			sts := &list.Items[i]
+			if c, ok := r.places.taken[client.ObjectKeyFromObject(sts)]; ok && c.from != sts.ResourceVersion {
+				// The cache shows the apply that took it.
+				delete(r.places.taken, client.ObjectKeyFromObject(sts))
+			}
 			if sts.Annotations[upgradingAnnotation] == "" || metav1.IsControlledBy(sts, self) ||
 				sts.DeletionTimestamp != nil || ptr.Deref(sts.Spec.Replicas, 1) == 0 {
 				continue
@@ -310,14 +382,27 @@ func (r *ValkeyReconciler) upgrading(ctx context.Context, self *hyperv1.Valkey) 
 				} else if done {
 					continue
 				}
-				name += " (paused)"
+				name += pausedSuffix
 			}
 			out = append(out, name)
+			listed[key] = true
+		}
+	}
+	now := time.Now()
+	for key, c := range r.places.taken {
+		switch {
+		case now.Sub(c.at) >= placeClaimTTL:
+			delete(r.places.taken, key)
+		case key != client.ObjectKeyFromObject(self) && !listed[key]:
+			out = append(out, key.String())
 		}
 	}
 	slices.Sort(out)
 	return out, nil
 }
+
+// pausedSuffix marks a paused Valkey in what upgrading returns.
+const pausedSuffix = " (paused)"
 
 // specInvalid reports whether the last reconcile found the Valkey's spec
 // invalid, and so stopped before its StatefulSet.

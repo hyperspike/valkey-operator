@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,7 +15,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 	"hyperspike.io/valkey-operator/internal/cluster"
@@ -151,5 +157,44 @@ func TestAlertMetricsExist(t *testing.T) {
 	problems, err := testutil.GatherAndLint(metrics.Registry, "valkey_cluster_ready", "valkey_failovers_total", "valkey_reshard_duration_seconds")
 	if err != nil || len(problems) > 0 {
 		t.Errorf("%v, %v", problems, err)
+	}
+}
+
+// The gauges show the status as stored: not one a failed write left only in
+// memory, and nothing for a Valkey that is gone.
+func TestFinishStatusRecordsWhatIsStored(t *testing.T) {
+	ctx := context.Background()
+	s := reviewScheme(t)
+	key := types.NamespacedName{Namespace: "metrics-stored", Name: "vk"}
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}
+	vk.Status.Ready = true
+	setStandardConditions(vk, &statusTracker{}, nil)
+	patchFails := errors.New("the API server timed out")
+	c := interceptor.NewClient(fake.NewClientBuilder().WithScheme(s).WithObjects(vk).WithStatusSubresource(vk).Build(),
+		interceptor.Funcs{SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+			return patchFails
+		}})
+	r := &ValkeyReconciler{Client: c, Scheme: s}
+	defer deleteValkeyMetrics(key)
+
+	stored := vk.DeepCopy()
+	sctx, _ := withStatusTracker(ctx, stored)
+	stored.Status.Ready = false
+	if _, err := r.finishStatus(sctx, stored, reconcile.Result{}, nil); !errors.Is(err, patchFails) {
+		t.Fatalf("finishStatus = %v", err)
+	}
+	if got := testutil.ToFloat64(valkeyAvailable.WithLabelValues(key.Namespace, key.Name)); got != 1 {
+		t.Errorf("valkey_cluster_available = %v, but the status that says 0 wasn't written", got)
+	}
+
+	gone := &ValkeyReconciler{Client: fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(vk).Build(), Scheme: s}
+	deleted := vk.DeepCopy()
+	dctx, _ := withStatusTracker(ctx, deleted)
+	deleted.Status.Ready = false
+	if _, err := gone.finishStatus(dctx, deleted, reconcile.Result{}, nil); err != nil {
+		t.Fatalf("finishStatus of a deleted Valkey = %v", err)
+	}
+	if valkeyReady.DeleteLabelValues(key.Namespace, key.Name) {
+		t.Error("valkey_cluster_ready has a series for a Valkey that is gone")
 	}
 }

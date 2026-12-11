@@ -91,20 +91,23 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	if err != nil {
 		return err
 	}
-	wait := ""
+	wait, applied := "", false
 	if equality.Semantic.DeepEqual(stored.Spec.Template, existing.Spec.Template) {
 		sts = quiet
 		if sts.Annotations, err = r.settledAnnotations(ctx, valkey, existing); err != nil {
 			return err
 		}
 	} else {
-		if r.gatesTemplate(existing) {
-			// Only a count of places needs the others to wait.
-			r.upgrades.Lock()
-			defer r.upgrades.Unlock()
-		}
 		if sts.Annotations, wait, err = r.admitTemplate(ctx, valkey, existing, &quiet.Spec.Template); err != nil {
 			return err
+		}
+		if sts.Annotations[upgradingAnnotation] != "" && existing.Annotations[upgradingAnnotation] == "" {
+			// It took a place: give it back unless it is applied.
+			defer func() {
+				if !applied {
+					r.places.release(client.ObjectKeyFromObject(valkey))
+				}
+			}()
 		}
 		switch {
 		case wait != "":
@@ -129,6 +132,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	if _, err := r.applyChild(ctx, valkey, sts); err != nil {
 		return err
 	}
+	applied = true
 	// Only now is it what the pods are made from.
 	r.setUpgradePending(valkey, wait)
 	recordWorkload(valkey, sts)
