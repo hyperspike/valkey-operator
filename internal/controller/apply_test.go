@@ -17,6 +17,7 @@ import (
 
 	hyperspikeiov1 "hyperspike.io/valkey-operator/api/v1"
 	globalcfg "hyperspike.io/valkey-operator/cfg"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 // The children are watched, so an upsert that strips what another controller
@@ -101,7 +102,7 @@ var _ = Describe("Upserting watched children", func() {
 	})
 
 	It("the LoadBalancer Services", func() {
-		valkey := create("vk-apply-lb", &hyperspikeiov1.ExternalAccess{Enabled: true, Type: LoadBalancer,
+		valkey := create("vk-apply-lb", &hyperspikeiov1.ExternalAccess{Enabled: true, Type: resources.LoadBalancer,
 			LoadBalancer: &hyperspikeiov1.LoadBalancerSettings{Annotations: map[string]string{"example.com/lb": "internal"}}})
 		upsert := func() error { return r().upsertExternalAccessLBSvc(ctx, valkey) }
 		Expect(upsert()).To(Succeed())

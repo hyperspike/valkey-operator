@@ -1,0 +1,550 @@
+/*
+Copyright 2024.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package resources
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"strconv"
+	"strings"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
+
+	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	globalcfg "hyperspike.io/valkey-operator/cfg"
+)
+
+// StatefulSetOptions is what the StatefulSet depends on besides the CR.
+type StatefulSetOptions struct {
+	// Config holds the operator's default images.
+	Config *globalcfg.Config
+	// Global is set for a member of a global Valkey.
+	Global *Global
+	// PasswordRevision names the password rotation auth.conf is at, "" before
+	// the first one.
+	PasswordRevision string
+}
+
+// StatefulSet runs the Valkey's pods.
+func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulSet {
+	valkey = valkey.DeepCopy() // the object must share nothing with the CR
+	tls := "no"
+	endpointType := resolveEndpointType(valkey)
+	if valkey.Spec.TLS {
+		tls = envYes
+	}
+	image := o.Config.ValkeyImage
+	if valkey.Spec.Image != "" {
+		image = valkey.Spec.Image
+	}
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      valkey.Name,
+			Namespace: valkey.Namespace,
+			Labels:    Labels(valkey),
+		},
+		Spec: appsv1.StatefulSetSpec{
+			Replicas: func(i int32) *int32 { return &i }(PodCount(valkey)),
+			Selector: &metav1.LabelSelector{
+				MatchLabels: SelectorLabels(valkey),
+			},
+			ServiceName:                          valkey.Name + "-headless",
+			PodManagementPolicy:                  appsv1.ParallelPodManagement,
+			VolumeClaimTemplates:                 VolumeClaimTemplates(valkey),
+			PersistentVolumeClaimRetentionPolicy: RetentionPolicy(valkey),
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Labels:      Labels(valkey),
+					Annotations: podAnnotations(valkey),
+				},
+				Spec: corev1.PodSpec{
+					ServiceAccountName: valkey.Name,
+					EnableServiceLinks: func(b bool) *bool { return &b }(false),
+					HostNetwork:        false,
+					SecurityContext: &corev1.PodSecurityContext{
+						RunAsUser:           getRunAsUser(valkey),
+						RunAsGroup:          getRunAsGroup(valkey),
+						FSGroup:             getFSGroup(valkey),
+						FSGroupChangePolicy: getFSGroupChangePolicy(valkey),
+						SupplementalGroups:  getSupplementalGroups(valkey),
+						Sysctls:             []corev1.Sysctl{},
+					},
+					AutomountServiceAccountToken:  func(b bool) *bool { return &b }(false),
+					TerminationGracePeriodSeconds: ptr.To(terminationGracePeriod(valkey)),
+					Affinity:                      podAffinity(valkey),
+					TopologySpreadConstraints:     topologySpreadConstraints(valkey),
+					Tolerations:                   valkey.Spec.Tolerations,
+					NodeSelector:                  valkey.Spec.NodeSelector,
+					ImagePullSecrets:              valkey.Spec.ImagePullSecrets,
+					Containers: []corev1.Container{
+						{
+							Image: image,
+							SecurityContext: &corev1.SecurityContext{
+								AllowPrivilegeEscalation: func(b bool) *bool { return &b }(false),
+								Capabilities: &corev1.Capabilities{
+									Drop: []corev1.Capability{
+										"ALL",
+									},
+								},
+								Privileged:             func(b bool) *bool { return &b }(false),
+								ReadOnlyRootFilesystem: func(b bool) *bool { return &b }(true),
+								RunAsNonRoot:           func(b bool) *bool { return &b }(true),
+								RunAsUser:              getRunAsUser(valkey),
+								RunAsGroup:             getRunAsGroup(valkey),
+								SELinuxOptions:         getSELinuxOptions(valkey),
+								SeccompProfile: &corev1.SeccompProfile{
+									Type: "RuntimeDefault",
+								},
+							},
+							Name:            Valkey,
+							ImagePullPolicy: corev1.PullIfNotPresent,
+							Command:         Command(valkey, o.Global),
+							Env: []corev1.EnvVar{
+								{
+									Name: "POD_NAME",
+									ValueFrom: &corev1.EnvVarSource{
+										FieldRef: &corev1.ObjectFieldSelector{
+											APIVersion: "v1",
+											FieldPath:  "metadata.name",
+										},
+									},
+								},
+								{
+									Name:  "VALKEY_NODES",
+									Value: getNodeNames(valkey),
+								},
+								{
+									Name:  "VALKEY_CLUSTER_PREFERRED_ENDPOINT_TYPE",
+									Value: endpointType,
+								},
+								{
+									Name:  "VALKEY_AOF_ENABLED",
+									Value: envYes,
+								},
+								{
+									Name:  "VALKEY_TLS_ENABLED",
+									Value: tls,
+								},
+								{
+									Name:  "VALKEY_PORT_NUMBER",
+									Value: fmt.Sprintf("%d", ValkeyPort),
+								},
+								{
+									Name:  "VALKEY_PRESTOP_FAILOVER_WAIT",
+									Value: strconv.FormatInt(preStopFailoverWait(valkey), 10),
+								},
+							},
+							Lifecycle: &corev1.Lifecycle{
+								PreStop: &corev1.LifecycleHandler{
+									Exec: &corev1.ExecAction{
+										Command: []string{"sh", "-c", "/scripts/prestop.sh"},
+									},
+								},
+							},
+							Ports: []corev1.ContainerPort{
+								{
+									Name:          PortName,
+									ContainerPort: ValkeyPort,
+								},
+								{
+									Name:          BusPortName,
+									ContainerPort: 16379,
+								},
+							},
+							LivenessProbe: &corev1.Probe{
+								InitialDelaySeconds: 5,
+								PeriodSeconds:       5,
+								FailureThreshold:    5,
+								TimeoutSeconds:      6,
+								SuccessThreshold:    1,
+								ProbeHandler: corev1.ProbeHandler{
+									Exec: &corev1.ExecAction{
+										Command: []string{
+											"sh",
+											"-c",
+											"/scripts/ping_liveness_local.sh 5",
+										},
+									},
+								},
+							},
+							// TimeoutSeconds covers the slowest probe, the first
+							// of a server process: PING, CLUSTER INFO, INFO and
+							// CLUSTER NODES at up to 1s each.
+							ReadinessProbe: &corev1.Probe{
+								InitialDelaySeconds: 5,
+								PeriodSeconds:       5,
+								FailureThreshold:    5,
+								TimeoutSeconds:      5,
+								SuccessThreshold:    1,
+								ProbeHandler: corev1.ProbeHandler{
+									Exec: &corev1.ExecAction{
+										Command: []string{
+											"sh",
+											"-c",
+											"/scripts/ping_readiness_local.sh 1",
+										},
+									},
+								},
+							},
+							Resources: getResourceRequirements(valkey),
+							VolumeMounts: []corev1.VolumeMount{
+								{
+									Name:      "scripts",
+									MountPath: "/scripts",
+								},
+								{
+									Name:      DataVolumeName,
+									MountPath: dataMountPath,
+								},
+								{
+									Name:      emptyDirVolumeName,
+									MountPath: "/valkey/etc",
+									SubPath:   "app-conf-dir",
+								},
+								{
+									Name:      "valkey-conf",
+									MountPath: ValkeyConfPath,
+									SubPath:   "valkey.conf",
+								},
+								{
+									Name:      emptyDirVolumeName,
+									MountPath: "/valkey/tmp",
+									SubPath:   "app-tmp-dir",
+								},
+								{
+									Name:      emptyDirVolumeName,
+									MountPath: "/var/logs/valkey",
+									SubPath:   "app-logs-dir",
+								},
+								{
+									Name:      emptyDirVolumeName,
+									MountPath: "/tmp",
+									SubPath:   "tmp-dir",
+								},
+							},
+						},
+					},
+					Volumes: []corev1.Volume{
+						{
+							Name: "scripts",
+							VolumeSource: corev1.VolumeSource{
+								ConfigMap: &corev1.ConfigMapVolumeSource{
+									LocalObjectReference: corev1.LocalObjectReference{
+										Name: valkey.Name,
+									},
+									DefaultMode: func(i int32) *int32 { return &i }(0755),
+								},
+							},
+						},
+						{
+							Name: "valkey-conf",
+							VolumeSource: corev1.VolumeSource{
+								ConfigMap: &corev1.ConfigMapVolumeSource{
+									LocalObjectReference: corev1.LocalObjectReference{
+										Name: valkey.Name,
+									},
+								},
+							},
+						},
+						{
+							Name: emptyDirVolumeName,
+							VolumeSource: corev1.VolumeSource{
+								EmptyDir: &corev1.EmptyDirVolumeSource{},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	if o.Global != nil {
+		// The preStop hook hands a primary's slots to a replica in this
+		// member first, so a rollout doesn't move a shard to another region.
+		for i := range sts.Spec.Template.Spec.Containers {
+			c := &sts.Spec.Template.Spec.Containers[i]
+			if c.Name == Valkey {
+				c.Env = append(c.Env, corev1.EnvVar{Name: "VALKEY_LOCAL_HOST_SUFFIX", Value: "." + o.Global.LocalDomain})
+				if o.Global.LoadBalancer {
+					c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: "global-lb", MountPath: GlobalLBMountPath, ReadOnly: true})
+				}
+			}
+		}
+		if o.Global.LoadBalancer {
+			// Optional: the pods start before any Service has an address. Not
+			// a subPath mount, so the addresses written later show up.
+			sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, corev1.Volume{
+				Name: "global-lb",
+				VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: GlobalLBConfigMapName(valkey)},
+					Optional:             ptr.To(true),
+				}},
+			})
+		}
+	}
+	if valkey.Spec.EmptyDir != nil {
+		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, corev1.Volume{
+			Name:         DataVolumeName,
+			VolumeSource: corev1.VolumeSource{EmptyDir: valkey.Spec.EmptyDir.DeepCopy()},
+		})
+	}
+	if valkey.Spec.VolumePermissions {
+		sts.Spec.Template.Spec.InitContainers = []corev1.Container{
+			{
+				Name:            "volume-permissions",
+				Image:           image,
+				ImagePullPolicy: corev1.PullIfNotPresent,
+				Command: []string{
+					"/bin/chown",
+					"-R",
+					"1001:1001",
+					dataMountPath,
+				},
+				Resources: getInitContainerResourceRequirements(),
+				SecurityContext: &corev1.SecurityContext{
+					RunAsUser: func(i int64) *int64 { return &i }(0),
+				},
+				VolumeMounts: []corev1.VolumeMount{
+					{
+						Name:      DataVolumeName,
+						MountPath: dataMountPath,
+					},
+					{
+						Name:      emptyDirVolumeName,
+						MountPath: "/tmp",
+						SubPath:   "tmp-dir",
+					},
+				},
+			},
+		}
+	}
+	if valkey.Spec.TLS {
+		tlsEnv := []corev1.EnvVar{
+			{
+				Name:  "VALKEY_TLS_AUTH_CLIENTS",
+				Value: "no",
+			},
+			{
+				Name:  "VALKEY_TLS_PORT_NUMBER",
+				Value: fmt.Sprintf("%d", ValkeyPort),
+			},
+			{
+				Name:  "VALKEY_TLS_CERT_FILE",
+				Value: "/etc/valkey/certs/tls.crt",
+			},
+			{
+				Name:  "VALKEY_TLS_KEY_FILE",
+				Value: "/etc/valkey/certs/tls.key",
+			},
+			{
+				Name:  "VALKEY_TLS_CA_FILE",
+				Value: "/etc/valkey/certs/ca.crt",
+			},
+		}
+		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env, tlsEnv...)
+		sts.Spec.Template.Spec.Containers[0].VolumeMounts = append(sts.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
+			Name:      tlsVolumeName,
+			MountPath: tlsCertsMountPath,
+		})
+		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, corev1.Volume{
+			Name: tlsVolumeName,
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName: valkey.Name + "-tls",
+				},
+			},
+		})
+	}
+	if !valkey.Spec.AnonymousAuth {
+		// A rotation's revision restarts the pods on the new auth.conf.
+		if o.PasswordRevision != "" {
+			if sts.Spec.Template.Annotations == nil {
+				sts.Spec.Template.Annotations = map[string]string{}
+			}
+			sts.Spec.Template.Annotations[PasswordRevisionAnnotation] = o.PasswordRevision
+		}
+		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, authConfVolume(valkey))
+		sts.Spec.Template.Spec.Containers[0].VolumeMounts = append(sts.Spec.Template.Spec.Containers[0].VolumeMounts,
+			corev1.VolumeMount{Name: AuthConfVolumeName, MountPath: AuthConfMountPath, ReadOnly: true})
+		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env,
+			authPasswordEnv(valkey, "REDISCLI_AUTH"),
+			authPasswordEnv(valkey, "VALKEY_PASSWORD"))
+	}
+	if valkey.Spec.ExternalAccess != nil && valkey.Spec.ExternalAccess.Enabled {
+		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{
+			Name:  "VALKEY_EXTERNAL_ACCESS",
+			Value: envYes,
+		})
+	}
+	if valkey.Spec.Prometheus || valkey.Spec.ServiceMonitor {
+		sts.Spec.Template.Spec.Containers = append(sts.Spec.Template.Spec.Containers, Exporter(valkey, o.Config))
+	}
+	return sts
+}
+
+// Command is the valkey-server command line. With hostname endpoints (set
+// explicitly, or implied by TLS) each node announces its stable per-pod DNS
+// name, which kubelet expands from POD_NAME; without it valkey reports "?" as
+// the endpoint and clients can't reach the node.
+//
+// The nodes of a global Valkey's member (global is set) always announce their
+// clusterset hostname, which names the member, so that every member's operator
+// can tell its own nodes from the others'.
+//
+// With a password, valkey-server includes it from auth.conf (see auth.go)
+// rather than taking it on its command line.
+func Command(valkey *hyperv1.Valkey, global *Global) []string {
+	var cmd []string
+	if valkey.Spec.AnonymousAuth {
+		cmd = []string{
+			"valkey-server",
+			ValkeyConfPath,
+			"--protected-mode", "no",
+		}
+	} else {
+		cmd = []string{
+			"valkey-server",
+			ValkeyConfPath,
+			"--include", AuthConfPath,
+		}
+	}
+	if global != nil && global.LoadBalancer {
+		return globalLBCommand(valkey, global)
+	}
+	if global != nil {
+		return append(cmd, "--cluster-announce-hostname", "$(POD_NAME)."+global.LocalDomain)
+	}
+	if !valkey.Spec.Standalone && resolveEndpointType(valkey) == "hostname" {
+		cmd = append(cmd, "--cluster-announce-hostname",
+			fmt.Sprintf("$(POD_NAME).%s-headless.%s.svc.%s", valkey.Name, valkey.Namespace, ClusterDomain(valkey)))
+	}
+	return cmd
+}
+
+// globalLBCommand is the command of a member on network LoadBalancer: a
+// shell that reads the pod's LoadBalancer IP from the ConfigMap the operator
+// writes (absent until its Service has an address) and announces it from the
+// start, so that a restarted node never gossips its pod IP, which the other
+// members can't reach. The password comes from auth.conf, as for every other
+// Valkey.
+func globalLBCommand(valkey *hyperv1.Valkey, global *Global) []string {
+	auth := `--protected-mode no`
+	if !valkey.Spec.AnonymousAuth {
+		auth = `--include ` + AuthConfPath
+	}
+	script := `ip=""; f="` + GlobalLBMountPath + `/$POD_NAME"; if [ -r "$f" ]; then read -r ip < "$f" || true; fi; ` +
+		`set -- ` + ValkeyConfPath + ` ` + auth + ` --cluster-announce-hostname "$POD_NAME.` + global.LocalDomain + `"; ` +
+		`if [ -n "$ip" ]; then set -- "$@" --cluster-announce-ip "$ip" --replica-announce-ip "$ip"; fi; ` +
+		`exec valkey-server "$@"`
+	return []string{"sh", "-c", script}
+}
+
+// UserConfigHashAnnotation records a hash of the user-supplied parts of
+// valkey.conf (modules and extraConfig) on the pod template. valkey.conf is
+// mounted with subPath, so running pods never see a ConfigMap change; a new
+// hash rolls the pods instead.
+const UserConfigHashAnnotation = "hyperspike.io/user-config-hash"
+
+// podAnnotations returns the StatefulSet pod template annotations. The config
+// hash is only set when modules or extraConfig are used, so clusters that use
+// neither keep an unchanged pod template across operator upgrades.
+func podAnnotations(valkey *hyperv1.Valkey) map[string]string {
+	a := annotations(valkey)
+	if len(valkey.Spec.Modules) == 0 && valkey.Spec.ExtraConfig == "" {
+		return a
+	}
+	var b strings.Builder
+	for _, m := range valkey.Spec.Modules {
+		b.WriteString("module\x00" + m.Path + "\x00" + strings.Join(m.Args, "\x00") + "\x00")
+	}
+	b.WriteString("extra\x00" + valkey.Spec.ExtraConfig)
+	sum := sha256.Sum256([]byte(b.String()))
+	if a == nil {
+		a = map[string]string{}
+	}
+	a[UserConfigHashAnnotation] = hex.EncodeToString(sum[:8])
+	return a
+}
+
+func getNodeNames(valkey *hyperv1.Valkey) string {
+	var nodes []string
+	for i := 0; i < int(PodCount(valkey)); i++ {
+		nodes = append(nodes, valkey.Name+"-"+fmt.Sprint(i)+"."+valkey.Name+"-headless")
+	}
+	return strings.Join(nodes, " ")
+}
+
+// defaultTerminationGracePeriod covers a preStop failover plus a shutdown save.
+const defaultTerminationGracePeriod int64 = 60
+
+// terminationGracePeriod is spec.terminationGracePeriodSeconds, or 60s.
+func terminationGracePeriod(valkey *hyperv1.Valkey) int64 {
+	if p := valkey.Spec.TerminationGracePeriodSeconds; p != nil && *p > 0 {
+		return *p
+	}
+	return defaultTerminationGracePeriod
+}
+
+// preStopFailoverWait is how long the preStop hook waits for a primary's
+// failover: half the grace period, so the shutdown save keeps the rest, and
+// at most 30s.
+func preStopFailoverWait(valkey *hyperv1.Valkey) int64 {
+	return max(1, min(30, terminationGracePeriod(valkey)/2))
+}
+
+// podAffinity is spec.affinity, or by default a preferred anti-affinity that
+// spreads the pods over nodes.
+func podAffinity(valkey *hyperv1.Valkey) *corev1.Affinity {
+	if valkey.Spec.Affinity != nil {
+		return valkey.Spec.Affinity.DeepCopy()
+	}
+	return &corev1.Affinity{
+		PodAntiAffinity: &corev1.PodAntiAffinity{
+			PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{
+				{
+					Weight: 1,
+					PodAffinityTerm: corev1.PodAffinityTerm{
+						LabelSelector: &metav1.LabelSelector{
+							MatchLabels: SelectorLabels(valkey),
+						},
+						TopologyKey: corev1.LabelHostname,
+					},
+				},
+			},
+		},
+	}
+}
+
+// topologySpreadConstraints is spec.topologySpreadConstraints, with the
+// cluster's pods as the selector of any constraint that names none.
+func topologySpreadConstraints(valkey *hyperv1.Valkey) []corev1.TopologySpreadConstraint {
+	if len(valkey.Spec.TopologySpreadConstraints) == 0 {
+		return nil
+	}
+	out := make([]corev1.TopologySpreadConstraint, 0, len(valkey.Spec.TopologySpreadConstraints))
+	for _, c := range valkey.Spec.TopologySpreadConstraints {
+		c = *c.DeepCopy()
+		if c.LabelSelector == nil {
+			c.LabelSelector = &metav1.LabelSelector{MatchLabels: SelectorLabels(valkey)}
+		}
+		out = append(out, c)
+	}
+	return out
+}

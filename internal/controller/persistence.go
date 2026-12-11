@@ -21,6 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 // Persistence changes are applied to running nodes with CONFIG SET, never by
@@ -162,22 +163,15 @@ func specFromLive(c persistenceConfig) *hyperv1.PersistenceSpec {
 	return normalizePersistence(p)
 }
 
-// Template helpers. valkey.conf follows status.persistence, the configuration
-// every node has already switched to.
-
-func confSave(valkey *hyperv1.Valkey) string {
-	if s := persistenceConfigFor(valkey.Status.Persistence).save; s != "" {
-		return s
+// persistenceConf is the persistence part of valkey.conf. It follows
+// status.persistence, the configuration every node has already switched to.
+func persistenceConf(valkey *hyperv1.Valkey) resources.PersistenceConf {
+	c := persistenceConfigFor(valkey.Status.Persistence)
+	save := c.save
+	if save == "" {
+		save = `""`
 	}
-	return `""`
-}
-
-func confAppendOnly(valkey *hyperv1.Valkey) string {
-	return yesNo(persistenceConfigFor(valkey.Status.Persistence).appendOnly)
-}
-
-func confAppendFsync(valkey *hyperv1.Valkey) string {
-	return persistenceConfigFor(valkey.Status.Persistence).fsync
+	return resources.PersistenceConf{Save: save, AppendOnly: yesNo(c.appendOnly), AppendFsync: c.fsync}
 }
 
 func yesNo(b bool) string {
@@ -440,7 +434,7 @@ func prepareNodes(ctx context.Context, clients map[string]valkeyClient.Client, d
 // requires exactly that many pods. The caller closes the clients.
 func (r *ValkeyReconciler) persistenceClients(ctx context.Context, valkey *hyperv1.Valkey, want int) (map[string]valkeyClient.Client, error) {
 	podList := &corev1.PodList{}
-	if err := r.List(ctx, podList, client.InNamespace(valkey.Namespace), client.MatchingLabels(selectorLabels(valkey))); err != nil {
+	if err := r.List(ctx, podList, client.InNamespace(valkey.Namespace), client.MatchingLabels(resources.SelectorLabels(valkey))); err != nil {
 		return nil, err
 	}
 	if want >= 0 && len(podList.Items) != want {
@@ -455,7 +449,7 @@ func (r *ValkeyReconciler) persistenceClients(ctx context.Context, valkey *hyper
 			closeClients(clients)
 			return nil, notReadyf("persistence: pod %s is not running", pod.Name)
 		}
-		vc, err := r.getClient(ctx, valkey, fmt.Sprintf("%s:%d", pod.Status.PodIP, ValkeyPort))
+		vc, err := r.getClient(ctx, valkey, fmt.Sprintf("%s:%d", pod.Status.PodIP, resources.ValkeyPort))
 		if err != nil {
 			closeClients(clients)
 			return nil, notReadyf("persistence: connecting to %s: %v", pod.Name, err)
@@ -559,7 +553,7 @@ func (r *ValkeyReconciler) dataVolumes(ctx context.Context, valkey *hyperv1.Valk
 	if err := r.List(ctx, list, client.InNamespace(valkey.Namespace)); err != nil {
 		return nil, err
 	}
-	prefix := dataVolumeName + "-" + valkey.Name + "-"
+	prefix := resources.DataVolumeName + "-" + valkey.Name + "-"
 	var pvcs []corev1.PersistentVolumeClaim
 	for _, pvc := range list.Items {
 		ordinal, ok := strings.CutPrefix(pvc.Name, prefix)
@@ -662,7 +656,7 @@ func (r *ValkeyReconciler) reconcilePersistence(ctx context.Context, valkey *hyp
 		}
 	}
 
-	clients, err := r.persistenceClients(ctx, valkey, int(podCount(valkey)))
+	clients, err := r.persistenceClients(ctx, valkey, int(resources.PodCount(valkey)))
 	if err != nil {
 		return err
 	}

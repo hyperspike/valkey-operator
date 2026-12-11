@@ -61,6 +61,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 // +kubebuilder:rbac:groups=hyperspike.io,resources=valkeyglobals,verbs=get;list;watch
@@ -148,15 +149,19 @@ func (g *globalContext) effectiveHome() string {
 	return g.spec.Home
 }
 
-// headlessDomain is the clusterset name of a member's headless Service.
-func headlessDomain(valkey *hyperv1.Valkey, member, domain string) string {
-	return fmt.Sprintf("%s.%s-headless.%s.svc.%s", member, valkey.Name, valkey.Namespace, domain)
-}
-
 // localDomain is the clusterset domain this member's pods announce
 // themselves under: a pod's hostname is <pod>.<localDomain>.
 func (g *globalContext) localDomain(valkey *hyperv1.Valkey) string {
-	return headlessDomain(valkey, g.member, g.spec.ClusterSetDomain)
+	return resources.HeadlessDomain(valkey, g.member, g.spec.ClusterSetDomain)
+}
+
+// view is what the pod template needs of the global context; nil for a
+// Valkey that is not global.
+func (g *globalContext) view(valkey *hyperv1.Valkey) *resources.Global {
+	if g == nil {
+		return nil
+	}
+	return &resources.Global{LocalDomain: g.localDomain(valkey), LoadBalancer: g.loadBalancer()}
 }
 
 // memberOfHost returns the member a node belongs to, from the hostname it
@@ -193,8 +198,8 @@ func (g *globalContext) memberSeeds(valkey *hyperv1.Valkey, member string) []str
 			return m.Seeds
 		}
 		return []string{net.JoinHostPort(
-			fmt.Sprintf("%s-0.%s", valkey.Name, headlessDomain(valkey, m.Name, g.spec.ClusterSetDomain)),
-			strconv.Itoa(ValkeyPort))}
+			fmt.Sprintf("%s-0.%s", valkey.Name, resources.HeadlessDomain(valkey, m.Name, g.spec.ClusterSetDomain)),
+			strconv.Itoa(resources.ValkeyPort))}
 	}
 	return nil
 }
@@ -381,7 +386,7 @@ func (r *ValkeyReconciler) upsertServiceExport(ctx context.Context, valkey *hype
 	export.SetName(valkey.Name + "-headless")
 	export.SetNamespace(valkey.Namespace)
 	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, export, func() error {
-		export.SetLabels(mergeLabels(export.GetLabels(), labels(valkey)))
+		export.SetLabels(resources.MergeLabels(export.GetLabels(), resources.Labels(valkey)))
 		return controllerutil.SetControllerReference(valkey, export, r.Scheme)
 	})
 	if err != nil {
@@ -715,7 +720,7 @@ func (r *ValkeyReconciler) reconcileSatellite(ctx context.Context, valkey *hyper
 		return r.meetHome(ctx, valkey, g, nodes)
 	}
 
-	plan, err := planSatellite(nodes, peers, int(shardCount(valkey)))
+	plan, err := planSatellite(nodes, peers, int(resources.ShardCount(valkey)))
 	if err != nil {
 		return err
 	}
@@ -809,7 +814,7 @@ func (r *ValkeyReconciler) forgetOnForeign(ctx context.Context, valkey *hyperv1.
 		func() {
 			nctx, cancel := context.WithTimeout(ctx, forgetOnForeignTimeout)
 			defer cancel()
-			vc, err := r.getClient(nctx, valkey, net.JoinHostPort(p.ip, strconv.Itoa(ValkeyPort)))
+			vc, err := r.getClient(nctx, valkey, net.JoinHostPort(p.ip, strconv.Itoa(resources.ValkeyPort)))
 			if err != nil {
 				logger.Info("cannot reach a node of another member to forget removed nodes", "host", p.host, "error", err.Error())
 				return
@@ -978,7 +983,7 @@ func (g *globalContext) claimTargets(valkey *hyperv1.Valkey, foreign map[string]
 		if !p.failing() {
 			seen[members[id]] = true
 		}
-		out = append(out, claimTarget{id: id, addr: net.JoinHostPort(p.ip, strconv.Itoa(ValkeyPort))})
+		out = append(out, claimTarget{id: id, addr: net.JoinHostPort(p.ip, strconv.Itoa(resources.ValkeyPort))})
 	}
 	for _, m := range g.spec.Members {
 		if m.Name == g.member || seen[m.Name] {
@@ -1204,7 +1209,7 @@ func (r *ValkeyReconciler) reconcileSpread(ctx context.Context, valkey *hyperv1.
 	if !slices.ContainsFunc(slices.Collect(maps.Values(all)), func(p *peerInfo) bool { return p.isPrimary() && len(p.slots) > 0 }) {
 		return r.meetHome(ctx, valkey, g, nodes)
 	}
-	plan := planSpread(g, nodes, all, claims, int(shardCount(valkey)))
+	plan := planSpread(g, nodes, all, claims, int(resources.ShardCount(valkey)))
 	for _, n := range plan.failover {
 		if err := n.client.Do(ctx, n.client.B().ClusterFailover().Build()).Error(); err != nil {
 			return fmt.Errorf("moving the shard of %s back to member %s: %w", n.name, g.member, err)
@@ -1321,7 +1326,7 @@ const globalLBComponent = "valkey-global-lb"
 
 // globalLBSelector selects the per-pod LoadBalancer Services of a Valkey.
 func globalLBSelector(valkey *hyperv1.Valkey) client.MatchingLabels {
-	return componentSelector(valkey, globalLBComponent)
+	return resources.ComponentSelector(valkey, globalLBComponent)
 }
 
 // globalLBServiceName is the LoadBalancer Service of pod i.
@@ -1370,7 +1375,7 @@ func globalLBIndex(valkey *hyperv1.Valkey, name string) (int, bool) {
 // only there. They publish not-ready pods: a node is only Ready once the
 // cluster is, which it can't be before the other members reach it.
 func (r *ValkeyReconciler) upsertGlobalLBServices(ctx context.Context, valkey *hyperv1.Valkey, g *globalContext) error {
-	pods := int(podCount(valkey))
+	pods := int(resources.PodCount(valkey))
 	var annotations map[string]string
 	if g.spec.LoadBalancer != nil {
 		annotations = g.spec.LoadBalancer.Annotations
@@ -1378,14 +1383,14 @@ func (r *ValkeyReconciler) upsertGlobalLBServices(ctx context.Context, valkey *h
 	for i := 0; i < pods; i++ {
 		svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: globalLBServiceName(valkey, i), Namespace: valkey.Namespace}}
 		op, err := controllerutil.CreateOrUpdate(ctx, r.Client, svc, func() error {
-			svc.Labels = mergeLabels(svc.Labels, mergeLabels(labels(valkey), globalLBSelector(valkey)))
+			svc.Labels = resources.MergeLabels(svc.Labels, resources.MergeLabels(resources.Labels(valkey), globalLBSelector(valkey)))
 			svc.Annotations = applyManagedAnnotations(svc.Annotations, annotations)
 			svc.Spec.Type = corev1.ServiceTypeLoadBalancer
 			svc.Spec.PublishNotReadyAddresses = true
 			svc.Spec.Selector = map[string]string{"statefulset.kubernetes.io/pod-name": fmt.Sprintf("%s-%d", valkey.Name, i)}
 			svc.Spec.Ports = mergeServicePorts(svc.Spec.Ports, []corev1.ServicePort{
-				{Name: valkeyPortName, Port: ValkeyPort, TargetPort: intstr.FromString(valkeyPortName), Protocol: corev1.ProtocolTCP},
-				{Name: valkeyBusPortName, Port: ValkeyPort + 10000, TargetPort: intstr.FromString(valkeyBusPortName), Protocol: corev1.ProtocolTCP},
+				{Name: resources.PortName, Port: resources.ValkeyPort, TargetPort: intstr.FromString(resources.PortName), Protocol: corev1.ProtocolTCP},
+				{Name: resources.BusPortName, Port: resources.ValkeyPort + 10000, TargetPort: intstr.FromString(resources.BusPortName), Protocol: corev1.ProtocolTCP},
 			})
 			return controllerutil.SetControllerReference(valkey, svc, r.Scheme)
 		})
@@ -1422,16 +1427,6 @@ func (r *ValkeyReconciler) upsertGlobalLBServices(ctx context.Context, valkey *h
 	return r.upsertGlobalLBAddresses(ctx, valkey)
 }
 
-// globalLBConfigMapName is the ConfigMap that lists each pod's LoadBalancer
-// IP, mounted into the pods at globalLBMountPath.
-func globalLBConfigMapName(valkey *hyperv1.Valkey) string {
-	return valkey.Name + "-global-lb"
-}
-
-// globalLBMountPath is where a pod finds its LoadBalancer IP, in the file
-// named after the pod.
-const globalLBMountPath = "/valkey/global-lb"
-
 // upsertGlobalLBAddresses writes each pod's LoadBalancer IP to the ConfigMap
 // the pods mount, so that a node that restarts announces its LoadBalancer IP
 // from the start, instead of its pod IP until the next reconcile sets
@@ -1441,9 +1436,9 @@ func (r *ValkeyReconciler) upsertGlobalLBAddresses(ctx context.Context, valkey *
 	if err != nil {
 		return err
 	}
-	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: globalLBConfigMapName(valkey), Namespace: valkey.Namespace}}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: resources.GlobalLBConfigMapName(valkey), Namespace: valkey.Namespace}}
 	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, cm, func() error {
-		cm.Labels = mergeLabels(cm.Labels, mergeLabels(labels(valkey), globalLBSelector(valkey)))
+		cm.Labels = resources.MergeLabels(cm.Labels, resources.MergeLabels(resources.Labels(valkey), globalLBSelector(valkey)))
 		cm.Data = ips
 		return controllerutil.SetControllerReference(valkey, cm, r.Scheme)
 	})
@@ -1507,7 +1502,7 @@ func (r *ValkeyReconciler) announceLoadBalancer(ctx context.Context, valkey *hyp
 	if err != nil {
 		return err
 	}
-	pods := int(podCount(valkey))
+	pods := int(resources.PodCount(valkey))
 	var missing []string
 	for _, n := range nodes {
 		if ips[n.name] == "" && n.index < pods {

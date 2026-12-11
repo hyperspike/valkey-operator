@@ -41,6 +41,7 @@ import (
 
 	hyperspikeiov1 "hyperspike.io/valkey-operator/api/v1"
 	globalcfg "hyperspike.io/valkey-operator/cfg"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 var _ = Describe("Valkey Controller", func() {
@@ -171,7 +172,7 @@ var _ = Describe("Valkey Controller", func() {
 
 			sts := &appsv1.StatefulSet{}
 			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
-			Expect(sts.Spec.Selector.MatchLabels).To(Equal(selectorLabels(valkey)))
+			Expect(sts.Spec.Selector.MatchLabels).To(Equal(resources.SelectorLabels(valkey)))
 			Expect(sts.Spec.Template.Labels).To(HaveKeyWithValue("team", "a"))
 
 			relabelAndUpsert(r, nn, map[string]string{"team": "b", "tier": "cache"})
@@ -291,8 +292,8 @@ var _ = Describe("Valkey Controller", func() {
 			legacy := sts.DeepCopy()
 			legacy.ResourceVersion = ""
 			legacy.UID = ""
-			legacy.Spec.Selector.MatchLabels = labels(valkey)
-			legacy.Spec.Template.Labels = labels(valkey)
+			legacy.Spec.Selector.MatchLabels = resources.Labels(valkey)
+			legacy.Spec.Template.Labels = resources.Labels(valkey)
 			Eventually(func() error { return k8sClient.Create(ctx, legacy) }).Should(Succeed())
 
 			relabelAndUpsert(r, nn, map[string]string{"team": "b"})
@@ -318,7 +319,7 @@ var _ = Describe("Valkey Controller", func() {
 		}
 		metricsContainer := func(sts *appsv1.StatefulSet) *corev1.Container {
 			for i := range sts.Spec.Template.Spec.Containers {
-				if sts.Spec.Template.Spec.Containers[i].Name == Metrics {
+				if sts.Spec.Template.Spec.Containers[i].Name == resources.Metrics {
 					return &sts.Spec.Template.Spec.Containers[i]
 				}
 			}
@@ -376,7 +377,7 @@ var _ = Describe("Valkey Controller", func() {
 			Expect(sts.Generation).To(BeNumerically(">", generation), "a new constraint rolls the pods")
 			tsc := sts.Spec.Template.Spec.TopologySpreadConstraints
 			Expect(tsc).To(HaveLen(1))
-			Expect(tsc[0].LabelSelector.MatchLabels).To(Equal(selectorLabels(valkey)), "defaults to the cluster's pods")
+			Expect(tsc[0].LabelSelector.MatchLabels).To(Equal(resources.SelectorLabels(valkey)), "defaults to the cluster's pods")
 			generation = sts.Generation
 			Expect(upsert(r, valkey).Generation).To(Equal(generation), "an unchanged constraint is not rewritten")
 
@@ -392,7 +393,7 @@ var _ = Describe("Valkey Controller", func() {
 			valkey := &hyperspikeiov1.Valkey{}
 			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
 			sts := upsert(r, valkey)
-			Expect(normalizeRetentionPolicy(sts.Spec.PersistentVolumeClaimRetentionPolicy).WhenDeleted).
+			Expect(resources.NormalizeRetentionPolicy(sts.Spec.PersistentVolumeClaimRetentionPolicy).WhenDeleted).
 				To(Equal(appsv1.RetainPersistentVolumeClaimRetentionPolicyType))
 
 			edit(valkey, func(s *hyperspikeiov1.ValkeySpec) {
@@ -625,7 +626,7 @@ var _ = Describe("Valkey Controller", func() {
 
 		volume := func(name string, recorded *hyperspikeiov1.PersistenceSpec) {
 			pvc := &corev1.PersistentVolumeClaim{
-				ObjectMeta: metav1.ObjectMeta{Name: dataVolumeName + "-" + name + "-0", Namespace: "default"},
+				ObjectMeta: metav1.ObjectMeta{Name: resources.DataVolumeName + "-" + name + "-0", Namespace: "default"},
 				Spec: corev1.PersistentVolumeClaimSpec{
 					AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
 					Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{

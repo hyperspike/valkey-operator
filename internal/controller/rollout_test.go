@@ -8,6 +8,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 func stsWithPartition(replicas int32, partition *int32) *appsv1.StatefulSet {
@@ -136,22 +137,8 @@ func TestFailoverTracker(t *testing.T) {
 	}
 }
 
-func TestPreStopFailoverWait(t *testing.T) {
-	grace := func(s int64) *hyperv1.Valkey {
-		return &hyperv1.Valkey{Spec: hyperv1.ValkeySpec{TerminationGracePeriodSeconds: &s}}
-	}
-	if got := terminationGracePeriod(&hyperv1.Valkey{}); got != 60 {
-		t.Fatalf("default grace = %d, want 60", got)
-	}
-	for _, c := range []struct{ grace, want int64 }{{60, 30}, {120, 30}, {20, 10}, {1, 1}} {
-		if got := preStopFailoverWait(grace(c.grace)); got != c.want {
-			t.Fatalf("grace %d: wait = %d, want %d", c.grace, got, c.want)
-		}
-	}
-}
-
 func TestExporterChange(t *testing.T) {
-	base := corev1.Container{Name: Metrics, Image: "x", Env: []corev1.EnvVar{{Name: "A", Value: "1"}}}
+	base := corev1.Container{Name: resources.Metrics, Image: "x", Env: []corev1.EnvVar{{Name: "A", Value: "1"}}}
 	other := base
 	other.Env = []corev1.EnvVar{{Name: "A", Value: "2"}}
 	if got := exporterChange([]corev1.Container{base}, []corev1.Container{other}); got != "exporter env" {

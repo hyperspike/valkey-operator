@@ -10,6 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 func TestParseSlotFields(t *testing.T) {
@@ -338,7 +339,7 @@ func TestPreserveNodesEnv(t *testing.T) {
 }
 
 func TestLabelsNilSafe(t *testing.T) {
-	l := labels(&hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk"}})
+	l := resources.Labels(&hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk"}})
 	if l["app.kubernetes.io/instance"] != "vk" {
 		t.Fatalf("got %v", l)
 	}
@@ -429,7 +430,7 @@ func TestRemovePort(t *testing.T) {
 
 func TestMergeLabelsDoesNotMutate(t *testing.T) {
 	shared := map[string]string{"team": "b"}
-	got := mergeLabels(shared, map[string]string{"team": "a", "x": "y"})
+	got := resources.MergeLabels(shared, map[string]string{"team": "a", "x": "y"})
 	if shared["team"] != "b" || len(shared) != 1 {
 		t.Fatalf("input was modified: %v", shared)
 	}

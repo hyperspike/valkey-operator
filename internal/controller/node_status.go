@@ -17,6 +17,7 @@ import (
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 	globalcfg "hyperspike.io/valkey-operator/cfg"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 const (
@@ -109,7 +110,7 @@ func (r *ValkeyReconciler) observeNodes(ctx context.Context, valkey *hyperv1.Val
 		}
 		return nodeStatuses(nodes, true)
 	}
-	nodes, closeNodes, err := r.getClusterNodes(ctx, valkey, selectorLabels(valkey))
+	nodes, closeNodes, err := r.getClusterNodes(ctx, valkey, resources.SelectorLabels(valkey))
 	if err != nil {
 		logger.Error(err, "failed to observe nodes")
 		return valkey.Status.Nodes
@@ -131,7 +132,7 @@ func setNodeStatus(valkey *hyperv1.Valkey, nodes []hyperv1.NodeStatus) bool {
 // run with cluster mode off, so getClusterNodes' CLUSTER NODES would fail.
 func (r *ValkeyReconciler) standaloneNodes(ctx context.Context, valkey *hyperv1.Valkey) (map[string]*valkeyNode, error) {
 	pods := &corev1.PodList{}
-	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(selectorLabels(valkey))); err != nil {
+	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(resources.SelectorLabels(valkey))); err != nil {
 		return nil, err
 	}
 	nodes := make(map[string]*valkeyNode, len(pods.Items))
@@ -143,7 +144,7 @@ func (r *ValkeyReconciler) standaloneNodes(ctx context.Context, valkey *hyperv1.
 		if n.ip == "" {
 			continue
 		}
-		vc, err := r.getClient(ctx, valkey, net.JoinHostPort(n.ip, strconv.Itoa(ValkeyPort)))
+		vc, err := r.getClient(ctx, valkey, net.JoinHostPort(n.ip, strconv.Itoa(resources.ValkeyPort)))
 		if err != nil || vc == nil {
 			continue
 		}

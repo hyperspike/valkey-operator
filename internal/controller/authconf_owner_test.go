@@ -11,12 +11,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 func TestUpsertAuthConfLeavesSomeoneElsesSecret(t *testing.T) {
 	s := reviewScheme(t)
 	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "cache", Namespace: "ns", UID: "vk-uid"}}
-	theirs := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: authConfSecretName(vk), Namespace: "ns"},
+	theirs := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: resources.AuthConfSecretName(vk), Namespace: "ns"},
 		Data: map[string][]byte{"theirs": []byte("keep")}}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(vk, theirs).Build()
 	r := &ValkeyReconciler{Client: c, Scheme: s, Recorder: events.NewFakeRecorder(5)}
@@ -44,7 +45,7 @@ func TestUpsertAuthConfLeavesSomeoneElsesSecret(t *testing.T) {
 	if err := c.Get(context.Background(), client.ObjectKeyFromObject(theirs), got); err != nil {
 		t.Fatal(err)
 	}
-	if string(got.Data[authConfPasswordKey]) != "two" {
-		t.Fatalf("password = %q, want two", got.Data[authConfPasswordKey])
+	if string(got.Data[resources.AuthConfPasswordKey]) != "two" {
+		t.Fatalf("password = %q, want two", got.Data[resources.AuthConfPasswordKey])
 	}
 }

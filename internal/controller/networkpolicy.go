@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
@@ -112,7 +113,7 @@ func desiredPolicyRules(valkey *hyperv1.Valkey, global *globalContext, operatorN
 		}
 	}
 	externalLB := valkey.Spec.ExternalAccess != nil && valkey.Spec.ExternalAccess.Enabled &&
-		valkey.Spec.ExternalAccess.Type == LoadBalancer
+		valkey.Spec.ExternalAccess.Type == resources.LoadBalancer
 	switch {
 	case externalLB || global.loadBalancer():
 		rules.open = true
@@ -132,7 +133,7 @@ func policyPodSelector(valkey *hyperv1.Valkey) metav1.LabelSelector {
 		MatchExpressions: []metav1.LabelSelectorRequirement{{
 			Key:      componentLabel,
 			Operator: metav1.LabelSelectorOpIn,
-			Values:   []string{Valkey, ValkeySurge},
+			Values:   []string{resources.Valkey, resources.ValkeySurge},
 		}},
 	}
 }
@@ -141,7 +142,7 @@ func policyPodSelector(valkey *hyperv1.Valkey) metav1.LabelSelector {
 // proxy.
 func instanceLabels(valkey *hyperv1.Valkey) map[string]string {
 	return map[string]string{
-		labelName:                    Valkey,
+		resources.LabelName:          resources.Valkey,
 		"app.kubernetes.io/instance": valkey.Name,
 	}
 }
@@ -158,10 +159,10 @@ func tcpPorts(ports ...int32) []networkingv1.NetworkPolicyPort {
 
 // kubernetesPolicySpec renders the rules as a networking.k8s.io/v1 policy.
 func kubernetesPolicySpec(valkey *hyperv1.Valkey, rules policyRules) networkingv1.NetworkPolicySpec {
-	clientPorts := tcpPorts(ValkeyPort)
+	clientPorts := tcpPorts(resources.ValkeyPort)
 	ingress := []networkingv1.NetworkPolicyIngressRule{{
 		From:  []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{MatchLabels: instanceLabels(valkey)}}},
-		Ports: tcpPorts(ValkeyPort, valkeyBusPort),
+		Ports: tcpPorts(resources.ValkeyPort, valkeyBusPort),
 	}}
 	if rules.operatorNamespace != "" {
 		ingress = append(ingress, networkingv1.NetworkPolicyIngressRule{
@@ -177,7 +178,7 @@ func kubernetesPolicySpec(valkey *hyperv1.Valkey, rules policyRules) networkingv
 	}
 	if rules.open {
 		// No from: any source.
-		ingress = append(ingress, networkingv1.NetworkPolicyIngressRule{Ports: tcpPorts(ValkeyPort, valkeyBusPort)})
+		ingress = append(ingress, networkingv1.NetworkPolicyIngressRule{Ports: tcpPorts(resources.ValkeyPort, valkeyBusPort)})
 	}
 	return networkingv1.NetworkPolicySpec{
 		PodSelector: policyPodSelector(valkey),
@@ -264,20 +265,20 @@ func calicoPolicySpecFor(valkey *hyperv1.Valkey, rules policyRules) calicoPolicy
 	}
 	ingress := []calicoRule{rule(&calicoEntityRule{
 		Selector: calicoSelector(&metav1.LabelSelector{MatchLabels: instanceLabels(valkey)}),
-	}, ValkeyPort, valkeyBusPort)}
+	}, resources.ValkeyPort, valkeyBusPort)}
 	if rules.operatorNamespace != "" {
 		ingress = append(ingress, rule(&calicoEntityRule{
 			NamespaceSelector: fmt.Sprintf("projectcalico.org/name == '%s'", rules.operatorNamespace),
-		}, ValkeyPort))
+		}, resources.ValkeyPort))
 	}
 	for _, peer := range rules.clients {
-		ingress = append(ingress, rule(calicoSource(peer), ValkeyPort))
+		ingress = append(ingress, rule(calicoSource(peer), resources.ValkeyPort))
 	}
 	for _, peer := range rules.metrics {
 		ingress = append(ingress, rule(calicoSource(peer), metricsPort))
 	}
 	if rules.open {
-		ingress = append(ingress, rule(nil, ValkeyPort, valkeyBusPort))
+		ingress = append(ingress, rule(nil, resources.ValkeyPort, valkeyBusPort))
 	}
 	sel := policyPodSelector(valkey)
 	return calicoPolicySpec{
@@ -389,18 +390,18 @@ func ciliumPolicySpecFor(valkey *hyperv1.Valkey, rules policyRules) ciliumPolicy
 		// The members share the namespace; their pods are in other clusters.
 		own = anyCluster(own)
 	}
-	ingress := []ciliumRule{{FromEndpoints: []metav1.LabelSelector{own}, ToPorts: ciliumPorts(ValkeyPort, valkeyBusPort)}}
+	ingress := []ciliumRule{{FromEndpoints: []metav1.LabelSelector{own}, ToPorts: ciliumPorts(resources.ValkeyPort, valkeyBusPort)}}
 	if rules.operatorNamespace != "" {
 		op := metav1.LabelSelector{MatchLabels: map[string]string{ciliumNamespaceLabel: rules.operatorNamespace}}
 		if rules.multiCluster {
 			op = anyCluster(op)
 		}
-		ingress = append(ingress, ciliumRule{FromEndpoints: []metav1.LabelSelector{op}, ToPorts: ciliumPorts(ValkeyPort)})
+		ingress = append(ingress, ciliumRule{FromEndpoints: []metav1.LabelSelector{op}, ToPorts: ciliumPorts(resources.ValkeyPort)})
 	}
-	ingress = append(ingress, ciliumPeerRules(rules.clients, ValkeyPort)...)
+	ingress = append(ingress, ciliumPeerRules(rules.clients, resources.ValkeyPort)...)
 	ingress = append(ingress, ciliumPeerRules(rules.metrics, metricsPort)...)
 	if rules.open {
-		ingress = append(ingress, ciliumRule{FromEntities: []string{"all"}, ToPorts: ciliumPorts(ValkeyPort, valkeyBusPort)})
+		ingress = append(ingress, ciliumRule{FromEntities: []string{"all"}, ToPorts: ciliumPorts(resources.ValkeyPort, valkeyBusPort)})
 	}
 	return ciliumPolicySpec{EndpointSelector: policyPodSelector(valkey), Ingress: ingress}
 }
@@ -508,7 +509,7 @@ func (r *ValkeyReconciler) reconcileNetworkPolicy(ctx context.Context, valkey *h
 		rules := desiredPolicyRules(valkey, global, operatorNamespace)
 		obj := networkPolicyObject(valkey, want)
 		res, err := controllerutil.CreateOrUpdate(ctx, r.Client, obj, func() error {
-			obj.SetLabels(mergeLabels(obj.GetLabels(), labels(valkey)))
+			obj.SetLabels(resources.MergeLabels(obj.GetLabels(), resources.Labels(valkey)))
 			if err := controllerutil.SetControllerReference(valkey, obj, r.Scheme); err != nil {
 				return err
 			}

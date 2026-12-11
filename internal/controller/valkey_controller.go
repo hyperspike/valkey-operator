@@ -17,28 +17,22 @@ limitations under the License.
 package controller
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"embed"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"math/big"
 	"net"
-	"os"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
-	"text/template"
 	"time"
 
 	certv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
@@ -54,15 +48,12 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	k8svalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/events"
-	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -76,34 +67,7 @@ import (
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 	globalcfg "hyperspike.io/valkey-operator/cfg"
-)
-
-const (
-	DefaultVolumeSize = "8Gi"
-	Metrics           = "metrics"
-	LoadBalancer      = "LoadBalancer"
-	ValkeyProxy       = "valkey-proxy"
-	Valkey            = "valkey"
-	ValkeyPort        = 6379
-	// DefaultProxyImage is the default image for the proxy
-	DefaultProxyImage = "envoyproxy/envoy:v1.40.2"
-)
-
-// Names and paths shared between the resources built by the reconciler.
-const (
-	// labelName is the app.kubernetes.io/name label every child carries.
-	labelName          = "app.kubernetes.io/name"
-	valkeyPortName     = "tcp-valkey"
-	valkeyBusPortName  = "tcp-valkey-bus"
-	metricsPortName    = "valkey-metrics"
-	tlsVolumeName      = "valkey-tls"
-	tlsCertsMountPath  = "/etc/valkey/certs"
-	dataVolumeName     = "valkey-data"
-	dataMountPath      = "/data"
-	emptyDirVolumeName = "empty-dir"
-	valkeyConfPath     = "/valkey/etc/valkey.conf"
-	// envYes is the truthy value the valkey container scripts expect in env vars.
-	envYes = "yes"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 var _ reconcile.Reconciler = &ValkeyReconciler{}
@@ -164,9 +128,6 @@ type zoneEntry struct {
 	zone    string
 	expires time.Time
 }
-
-//go:embed scripts/*
-var scripts embed.FS
 
 // +kubebuilder:rbac:groups=hyperspike.io,resources=valkeys,verbs=get;list;watch
 // +kubebuilder:rbac:groups=hyperspike.io,resources=valkeys/status,verbs=get;update;patch
@@ -299,7 +260,7 @@ func (r *ValkeyReconciler) reconcileValkey(ctx context.Context, valkey *hyperv1.
 	if externalAccess {
 		externalType = valkey.Spec.ExternalAccess.Type
 	}
-	if externalAccess && externalType == LoadBalancer {
+	if externalAccess && externalType == resources.LoadBalancer {
 		if err := r.upsertExternalAccessLBSvc(ctx, valkey); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -374,7 +335,7 @@ func (r *ValkeyReconciler) reconcileValkey(ctx context.Context, valkey *hyperv1.
 	// checkState, which requires the cluster to know exactly the desired nodes.
 	// It matches the addresses nodes list against pod IPs, which nodes that
 	// announce a LoadBalancer IP are never listed under.
-	if !standalone && externalType != LoadBalancer && !global.loadBalancer() {
+	if !standalone && externalType != resources.LoadBalancer && !global.loadBalancer() {
 		if err := r.balanceNodes(ctx, valkey); err != nil {
 			return r.requeueIfNotReady(ctx, valkey, err)
 		}
@@ -393,7 +354,7 @@ func (r *ValkeyReconciler) reconcileValkey(ctx context.Context, valkey *hyperv1.
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if !standalone && externalAccess && externalType == LoadBalancer {
+	if !standalone && externalAccess && externalType == resources.LoadBalancer {
 		// The cluster already serves on its pod addresses, so waiting for
 		// the LoadBalancer IPs, or for a pod to announce them on, requeues
 		// as Progressing: Available, but not Ready.
@@ -452,37 +413,15 @@ func (r *ValkeyReconciler) isShrinking(ctx context.Context, valkey *hyperv1.Valk
 	if err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: valkey.Name}, sts); err != nil {
 		return false, client.IgnoreNotFound(err)
 	}
-	desired := podCount(valkey)
+	desired := resources.PodCount(valkey)
 	return sts.Spec.Replicas != nil && *sts.Spec.Replicas > desired, nil
-}
-
-// shardCount is the number of primaries the Valkey runs. A standalone server
-// always has exactly one, whatever spec.nodes says (which defaults to 3).
-func shardCount(valkey *hyperv1.Valkey) int32 {
-	if valkey.Spec.Standalone {
-		return 1
-	}
-	return valkey.Spec.Shards
-}
-
-// replicaCount is the number of replicas per shard; 0 for standalone.
-func replicaCount(valkey *hyperv1.Valkey) int32 {
-	if valkey.Spec.Standalone {
-		return 0
-	}
-	return valkey.Spec.Replicas
-}
-
-// podCount is the number of pods the Valkey runs.
-func podCount(valkey *hyperv1.Valkey) int32 {
-	return shardCount(valkey) * (replicaCount(valkey) + 1)
 }
 
 func (r *ValkeyReconciler) validateValkeySpec(valkey *hyperv1.Valkey) error {
 	// The Valkey's Service and pods carry its name, so it must be a DNS-1123
 	// label: no dots, at most 63 characters. Checked first, before anything
 	// is created: the names of the children rely on it, as
-	// authConfSecretName does. A leading digit is allowed: a Service can
+	// resources.AuthConfSecretName does. A leading digit is allowed: a Service can
 	// have one where RelaxedServiceNameValidation is on, and elsewhere the
 	// Service create reports it, as an error that clears if the gate is
 	// turned on.
@@ -511,160 +450,6 @@ func (r *ValkeyReconciler) validateValkeySpec(valkey *hyperv1.Valkey) error {
 		valkey.Labels = map[string]string{}
 	}
 	return nil
-}
-
-// selectorLabels are the stable labels used to select a cluster's pods. They
-// never include the CR's own labels: selectors on StatefulSets and Deployments
-// are immutable, so a label added to the CR would otherwise block every update.
-func selectorLabels(valkey *hyperv1.Valkey) map[string]string {
-	return map[string]string{
-		labelName:                     Valkey,
-		"app.kubernetes.io/instance":  valkey.Name,
-		"app.kubernetes.io/component": Valkey,
-	}
-}
-
-// componentSelector is selectorLabels with a different component.
-func componentSelector(valkey *hyperv1.Valkey, component string) map[string]string {
-	l := selectorLabels(valkey)
-	l["app.kubernetes.io/component"] = component
-	return l
-}
-
-// resolveEndpointType returns the effective cluster endpoint type for a Valkey CR.
-// TLS always implies hostname. When not set, ip is the default.
-func resolveEndpointType(valkey *hyperv1.Valkey) string {
-	if valkey.Spec.TLS {
-		return "hostname"
-	}
-	if valkey.Spec.ClusterPreferredEndpointType != "" {
-		return valkey.Spec.ClusterPreferredEndpointType
-	}
-	return "ip"
-}
-
-// valkeyCommand is the valkey-server command line. With hostname endpoints
-// (set explicitly, or implied by TLS) each node announces its stable per-pod
-// DNS name, which kubelet expands from POD_NAME; without it valkey reports
-// "?" as the endpoint and clients can't reach the node.
-//
-// With a password, valkey-server includes it from auth.conf (see authconf.go)
-// rather than taking it on its command line.
-func valkeyCommand(valkey *hyperv1.Valkey) []string {
-	return valkeyCommandFor(valkey, nil)
-}
-
-// valkeyCommandFor is valkeyCommand for a member of a global Valkey: its
-// nodes always announce their clusterset hostname, which names the member,
-// so that every member's operator can tell its own nodes from the others'.
-func valkeyCommandFor(valkey *hyperv1.Valkey, global *globalContext) []string {
-	var cmd []string
-	if valkey.Spec.AnonymousAuth {
-		cmd = []string{
-			"valkey-server",
-			valkeyConfPath,
-			"--protected-mode", "no",
-		}
-	} else {
-		cmd = []string{
-			"valkey-server",
-			valkeyConfPath,
-			"--include", authConfPath,
-		}
-	}
-	if global.loadBalancer() {
-		return globalLBCommand(valkey, global)
-	}
-	if global != nil {
-		return append(cmd, "--cluster-announce-hostname", "$(POD_NAME)."+global.localDomain(valkey))
-	}
-	if !valkey.Spec.Standalone && resolveEndpointType(valkey) == "hostname" {
-		cmd = append(cmd, "--cluster-announce-hostname",
-			fmt.Sprintf("$(POD_NAME).%s-headless.%s.svc.%s", valkey.Name, valkey.Namespace, clusterDomain(valkey)))
-	}
-	return cmd
-}
-
-// globalLBCommand is the command of a member on network LoadBalancer: a
-// shell that reads the pod's LoadBalancer IP from the ConfigMap the operator
-// writes (absent until its Service has an address) and announces it from the
-// start, so that a restarted node never gossips its pod IP, which the other
-// members can't reach. The password comes from auth.conf, as for every other
-// Valkey.
-func globalLBCommand(valkey *hyperv1.Valkey, global *globalContext) []string {
-	auth := `--protected-mode no`
-	if !valkey.Spec.AnonymousAuth {
-		auth = `--include ` + authConfPath
-	}
-	script := `ip=""; f="` + globalLBMountPath + `/$POD_NAME"; if [ -r "$f" ]; then read -r ip < "$f" || true; fi; ` +
-		`set -- ` + valkeyConfPath + ` ` + auth + ` --cluster-announce-hostname "$POD_NAME.` + global.localDomain(valkey) + `"; ` +
-		`if [ -n "$ip" ]; then set -- "$@" --cluster-announce-ip "$ip" --replica-announce-ip "$ip"; fi; ` +
-		`exec valkey-server "$@"`
-	return []string{"sh", "-c", script}
-}
-
-func labels(valkey *hyperv1.Valkey) map[string]string {
-	l := make(map[string]string)
-	for k, v := range valkey.Labels {
-		// Skip applyset ownership labels — these are injected by tools like
-		// KRO, ArgoCD, or kubectl apply --prune. Propagating them to child
-		// resources (Services, StatefulSets) causes the tool to treat those
-		// children as managed, leading to unintended pruning.
-		if strings.HasPrefix(k, "applyset.kubernetes.io/") {
-			continue
-		}
-		l[k] = v
-	}
-	l[labelName] = Valkey
-	l["app.kubernetes.io/instance"] = valkey.Name
-	l["app.kubernetes.io/component"] = Valkey
-	return l
-}
-
-// annotations returns the Valkey CR's annotations, filtering out
-// applyset.kubernetes.io/* entries for the same reason as labels().
-func annotations(valkey *hyperv1.Valkey) map[string]string {
-	if len(valkey.Annotations) == 0 {
-		return nil
-	}
-	a := make(map[string]string, len(valkey.Annotations))
-	for k, v := range valkey.Annotations {
-		if strings.HasPrefix(k, "applyset.kubernetes.io/") {
-			continue
-		}
-		a[k] = v
-	}
-	if len(a) == 0 {
-		return nil
-	}
-	return a
-}
-
-// userConfigHashAnnotation records a hash of the user-supplied parts of
-// valkey.conf (modules and extraConfig) on the pod template. valkey.conf is
-// mounted with subPath, so running pods never see a ConfigMap change; a new
-// hash rolls the pods instead.
-const userConfigHashAnnotation = "hyperspike.io/user-config-hash"
-
-// podAnnotations returns the StatefulSet pod template annotations. The config
-// hash is only set when modules or extraConfig are used, so clusters that use
-// neither keep an unchanged pod template across operator upgrades.
-func podAnnotations(valkey *hyperv1.Valkey) map[string]string {
-	a := annotations(valkey)
-	if len(valkey.Spec.Modules) == 0 && valkey.Spec.ExtraConfig == "" {
-		return a
-	}
-	var b strings.Builder
-	for _, m := range valkey.Spec.Modules {
-		b.WriteString("module\x00" + m.Path + "\x00" + strings.Join(m.Args, "\x00") + "\x00")
-	}
-	b.WriteString("extra\x00" + valkey.Spec.ExtraConfig)
-	sum := sha256.Sum256([]byte(b.String()))
-	if a == nil {
-		a = map[string]string{}
-	}
-	a[userConfigHashAnnotation] = hex.EncodeToString(sum[:8])
-	return a
 }
 
 func (r *ValkeyReconciler) getCACertificate(ctx context.Context, valkey *hyperv1.Valkey) (string, error) {
@@ -702,7 +487,7 @@ func (r *ValkeyReconciler) getCACertificate(ctx context.Context, valkey *hyperv1
 func (r *ValkeyReconciler) checkState(ctx context.Context, valkey *hyperv1.Valkey) error {
 	// Every node must agree: right after a scale-down a removed node can
 	// linger in some nodes' views while others have already forgotten it.
-	expected := int(podCount(valkey))
+	expected := int(resources.PodCount(valkey))
 	global, err := r.loadGlobal(ctx, valkey)
 	if err != nil {
 		return err
@@ -731,7 +516,7 @@ func (r *ValkeyReconciler) checkState(ctx context.Context, valkey *hyperv1.Valke
 		if !healthy {
 			break
 		}
-		vClient, err := r.getClient(ctx, valkey, net.JoinHostPort(ip, strconv.Itoa(ValkeyPort)))
+		vClient, err := r.getClient(ctx, valkey, net.JoinHostPort(ip, strconv.Itoa(resources.ValkeyPort)))
 		if err != nil {
 			healthy, reason = false, fmt.Sprintf("%s unreachable: %v", pod, err)
 			break
@@ -819,26 +604,7 @@ func (r *ValkeyReconciler) upsertService(ctx context.Context, valkey *hyperv1.Va
 
 	logger.Info("upserting service")
 
-	svc := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      valkey.Name,
-			Namespace: valkey.Namespace,
-			Labels:    labels(valkey),
-		},
-		Spec: corev1.ServiceSpec{
-			Type: corev1.ServiceTypeClusterIP,
-			Ports: []corev1.ServicePort{
-				{
-					Name:       valkeyPortName,
-					Port:       ValkeyPort,
-					TargetPort: intstr.FromString(valkeyPortName),
-					Protocol:   corev1.ProtocolTCP,
-					NodePort:   0,
-				},
-			},
-			Selector: selectorLabels(valkey),
-		},
-	}
+	svc := resources.ClientService(valkey)
 	if err := controllerutil.SetControllerReference(valkey, svc, r.Scheme); err != nil {
 		return err
 	}
@@ -853,79 +619,15 @@ func (r *ValkeyReconciler) upsertService(ctx context.Context, valkey *hyperv1.Va
 	return nil
 }
 
-// renderValkeyConf renders valkey.conf from the embedded template.
-func renderValkeyConf(valkey *hyperv1.Valkey) (string, error) {
-	tmpl, err := scripts.ReadFile("scripts/valkey.conf")
-	if err != nil {
-		return "", fmt.Errorf("reading valkey.conf: %w", err)
-	}
-	confTmpl, err := template.New("valkey.conf").Funcs(template.FuncMap{
-		"endpointType":    resolveEndpointType,
-		"confSave":        confSave,
-		"confAppendOnly":  confAppendOnly,
-		"confAppendFsync": confAppendFsync,
-	}).Parse(string(tmpl))
-	if err != nil {
-		return "", fmt.Errorf("parsing valkey.conf: %w", err)
-	}
-	conf := &bytes.Buffer{}
-	if err := confTmpl.Execute(conf, valkey); err != nil {
-		return "", fmt.Errorf("executing valkey.conf: %w", err)
-	}
-	return conf.String(), nil
-}
-
 func (r *ValkeyReconciler) upsertConfigMap(ctx context.Context, valkey *hyperv1.Valkey) error {
 	logger := log.FromContext(ctx)
 
 	logger.Info("upserting configmap")
 
-	conf, err := renderValkeyConf(valkey)
+	cm, err := resources.ConfigMap(valkey, persistenceConf(valkey))
 	if err != nil {
-		logger.Error(err, "failed to render valkey.conf")
+		logger.Error(err, "failed to render the ConfigMap")
 		return err
-	}
-	pingReadinessLocal, err := scripts.ReadFile("scripts/ping_readiness_local.sh")
-	if err != nil {
-		logger.Error(err, "failed to read ping_readiness_local.sh")
-		return err
-	}
-	pingLivenessLocal, err := scripts.ReadFile("scripts/ping_liveness_local.sh")
-	if err != nil {
-		logger.Error(err, "failed to read ping_liveness_local.sh")
-		return err
-	}
-	preStop, err := scripts.ReadFile("scripts/prestop.sh")
-	if err != nil {
-		logger.Error(err, "failed to read prestop.sh")
-		return err
-	}
-	cm := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      valkey.Name,
-			Namespace: valkey.Namespace,
-			Labels:    labels(valkey),
-		},
-		Data: map[string]string{
-			"valkey.conf":             conf,
-			"ping_readiness_local.sh": string(pingReadinessLocal),
-			"ping_liveness_local.sh":  string(pingLivenessLocal),
-			"prestop.sh":              string(preStop),
-		},
-	}
-	if valkey.Spec.TLS {
-		pingReadinessLocal, err = scripts.ReadFile("scripts/ping_readiness_local_tls.sh")
-		if err != nil {
-			logger.Error(err, "failed to read ping_readiness_tls.sh")
-			return err
-		}
-		cm.Data["ping_readiness_local.sh"] = string(pingReadinessLocal)
-		pingLivenessLocal, err = scripts.ReadFile("scripts/ping_liveness_local_tls.sh")
-		if err != nil {
-			logger.Error(err, "failed to read ping_liveness_tls.sh")
-			return err
-		}
-		cm.Data["ping_liveness_local.sh"] = string(pingLivenessLocal)
 	}
 	if err := controllerutil.SetControllerReference(valkey, cm, r.Scheme); err != nil {
 		return err
@@ -958,11 +660,11 @@ func (r *ValkeyReconciler) GetPassword(ctx context.Context, valkey *hyperv1.Valk
 }
 
 func (r *ValkeyReconciler) buildCluster(ctx context.Context, valkey *hyperv1.Valkey) (*valkeyCluster, func(), error) {
-	nodes, closeNodes, err := r.getClusterNodes(ctx, valkey, selectorLabels(valkey))
+	nodes, closeNodes, err := r.getClusterNodes(ctx, valkey, resources.SelectorLabels(valkey))
 	if err != nil {
 		return nil, closeNodes, err
 	}
-	n := int(shardCount(valkey))
+	n := int(resources.ShardCount(valkey))
 	shards := make([]*valkeyShard, n)
 	for i := 0; i < n; i++ {
 		shards[i] = &valkeyShard{
@@ -1009,7 +711,7 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	// With LoadBalancer external access the nodes announce the LoadBalancer
 	// IPs, so the address a peer is listed under is not its pod IP.
 	podIPAddrs := (valkey.Spec.ExternalAccess == nil || !valkey.Spec.ExternalAccess.Enabled ||
-		valkey.Spec.ExternalAccess.Type != LoadBalancer) && !global.loadBalancer()
+		valkey.Spec.ExternalAccess.Type != resources.LoadBalancer) && !global.loadBalancer()
 	// A global Valkey on network LoadBalancer: every node announces its
 	// LoadBalancer IP before anything meets another member.
 	if global.loadBalancer() {
@@ -1057,7 +759,7 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	// Slot ownership is only changed with a complete view of the cluster.
 	// Acting on a partial one (a pod still starting) is how slots used to be
 	// reassigned to the wrong nodes and left unowned.
-	expectedNodeCount := int(podCount(valkey))
+	expectedNodeCount := int(resources.PodCount(valkey))
 	allNodes := make([]*valkeyNode, 0, expectedNodeCount)
 	unreachableRemoved := make([]string, 0)
 	survivors := 0
@@ -1239,7 +941,7 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 	}
 
 	// Pick each shard's primary among the pods that survive the desired size.
-	primaries, failover := selectPrimaries(allNodes, int(shardCount(valkey)), expectedNodeCount)
+	primaries, failover := selectPrimaries(allNodes, int(resources.ShardCount(valkey)), expectedNodeCount)
 	for i, primary := range primaries {
 		if primary == nil {
 			return notReadyf("shard %d has no eligible node", i)
@@ -1278,7 +980,7 @@ func (r *ValkeyReconciler) initCluster(ctx context.Context, valkey *hyperv1.Valk
 
 	// Configure replicas, keeping existing primary/replica pairs where the
 	// shard has room.
-	for node, master := range assignReplicas(allNodes, primaries, expectedNodeCount, int(replicaCount(valkey))) {
+	for node, master := range assignReplicas(allNodes, primaries, expectedNodeCount, int(resources.ReplicaCount(valkey))) {
 		err = node.client.Do(ctx, node.client.B().ClusterReplicate().NodeId(master.id).Build()).Error()
 		if err != nil {
 			// A primary that was just drained may still be deleting the
@@ -1337,7 +1039,7 @@ func (r *ValkeyReconciler) getClusterNodes(ctx context.Context, valkey *hyperv1.
 			logger.Error(err, "failed to extract number from node name")
 			return nil, func() {}, err
 		}
-		shard := num % int(shardCount(valkey))
+		shard := num % int(resources.ShardCount(valkey))
 
 		nodes[pod.Name] = &valkeyNode{
 			name:         pod.Name,
@@ -1363,7 +1065,7 @@ func (r *ValkeyReconciler) getClusterNodes(ctx context.Context, valkey *hyperv1.
 			// callers wait for it instead of dialing an empty address.
 			continue
 		}
-		vc, err := r.getClient(ctx, valkey, fmt.Sprintf("%s:%d", node.ip, ValkeyPort))
+		vc, err := r.getClient(ctx, valkey, fmt.Sprintf("%s:%d", node.ip, resources.ValkeyPort))
 		if err != nil {
 			node.connected = false
 		}
@@ -1433,7 +1135,7 @@ func (r *ValkeyReconciler) getClusterNodes(ctx context.Context, valkey *hyperv1.
 					node.primary = parts[3]
 				}
 				node.id = parts[0]
-				node.port = ValkeyPort
+				node.port = resources.ValkeyPort
 				node.flags = flags
 				node.connected = true
 				if len(parts) > 8 {
@@ -1601,7 +1303,7 @@ func (r *ValkeyReconciler) setClusterAnnounceIp(ctx context.Context, valkey *hyp
 // it is ready. Only an error the server itself answers with is a real one.
 func (r *ValkeyReconciler) announceIP(ctx context.Context, valkey *hyperv1.Valkey, podName, ip string) error {
 	address := net.JoinHostPort(fmt.Sprintf("%s.%s-headless.%s.svc", podName, valkey.Name, valkey.Namespace),
-		strconv.Itoa(ValkeyPort))
+		strconv.Itoa(resources.ValkeyPort))
 	vc, err := r.getClient(ctx, valkey, address)
 	if err != nil {
 		return unreachable(podName, err)
@@ -1666,7 +1368,7 @@ func transientNetErr(err error) bool {
 // fetchExternalIPs maps each pod to the LoadBalancer IP its Service was
 // given, or names a Service with no address yet (pending).
 func (r *ValkeyReconciler) fetchExternalIPs(ctx context.Context, valkey *hyperv1.Valkey) (map[string]string, string, error) {
-	sel := selectorLabels(valkey)
+	sel := resources.SelectorLabels(valkey)
 	sel["app.kubernetes.io/component"] = "valkey-external"
 	svcs := &corev1.ServiceList{}
 	if err := r.List(ctx, svcs, client.InNamespace(valkey.Namespace), client.MatchingLabels(sel)); err != nil {
@@ -1711,40 +1413,8 @@ func (r *ValkeyReconciler) upsertExternalAccessLBSvc(ctx context.Context, valkey
 
 	logger.Info("upserting external access (NodePort/LoadBalancer)")
 
-	for i := 0; i < int(shardCount(valkey)); i++ {
-		podSelector := selectorLabels(valkey)
-		podSelector["apps.kubernetes.io/pod-index"] = fmt.Sprintf("%d", i)
-		svcLabels := labels(valkey)
-		svcLabels["app.kubernetes.io/component"] = "valkey-external"
-		svc := &corev1.Service{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      fmt.Sprintf("%s-external-%d", valkey.Name, i),
-				Namespace: valkey.Namespace,
-				Labels:    svcLabels,
-			},
-			Spec: corev1.ServiceSpec{
-				Type: corev1.ServiceType(valkey.Spec.ExternalAccess.Type),
-				Ports: []corev1.ServicePort{
-					{
-						Name:       valkeyPortName,
-						Port:       ValkeyPort,
-						TargetPort: intstr.FromString(valkeyPortName),
-						Protocol:   corev1.ProtocolTCP,
-					},
-					{
-						Name:       valkeyBusPortName,
-						Port:       16379,
-						TargetPort: intstr.FromString(valkeyBusPortName),
-						Protocol:   corev1.ProtocolTCP,
-					},
-				},
-				Selector: podSelector,
-			},
-		}
-		if valkey.Spec.ExternalAccess.LoadBalancer != nil && len(valkey.Spec.ExternalAccess.LoadBalancer.Annotations) > 0 {
-			svc.Annotations = valkey.Spec.ExternalAccess.LoadBalancer.Annotations
-		}
-
+	for i := 0; i < int(resources.ShardCount(valkey)); i++ {
+		svc := resources.ExternalService(valkey, i)
 		if err := controllerutil.SetControllerReference(valkey, svc, r.Scheme); err != nil {
 			return err
 		}
@@ -1766,30 +1436,7 @@ func (r *ValkeyReconciler) upsertExternalAccessProxySvc(ctx context.Context, val
 
 	logger.Info("upserting external proxy load balancer service")
 
-	proxyLabels := labels(valkey)
-	proxyLabels["app.kubernetes.io/component"] = ValkeyProxy
-	svc := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      valkey.Name + "-proxy",
-			Namespace: valkey.Namespace,
-			Labels:    proxyLabels,
-		},
-		Spec: corev1.ServiceSpec{
-			Type: corev1.ServiceTypeLoadBalancer,
-			Ports: []corev1.ServicePort{
-				{
-					Name:       valkeyPortName,
-					Port:       ValkeyPort,
-					TargetPort: intstr.FromString(valkeyPortName),
-					Protocol:   corev1.ProtocolTCP,
-				},
-			},
-			Selector: componentSelector(valkey, ValkeyProxy),
-		},
-	}
-	if valkey.Spec.ExternalAccess.Proxy != nil && valkey.Spec.ExternalAccess.Proxy.Annotations != nil && len(valkey.Spec.ExternalAccess.Proxy.Annotations) > 0 {
-		svc.Annotations = valkey.Spec.ExternalAccess.Proxy.Annotations
-	}
+	svc := resources.ProxyService(valkey)
 	if err := controllerutil.SetControllerReference(valkey, svc, r.Scheme); err != nil {
 		return err
 	}
@@ -1811,30 +1458,9 @@ func (r *ValkeyReconciler) upsertProxyCertificate(ctx context.Context, valkey *h
 	logger.Info("upserting proxy certificate")
 
 	if ea := valkey.Spec.ExternalAccess; ea != nil && ea.IssuerRef != nil {
-		r.warnIssuerKind(ctx, valkey, "spec.externalAccess.issuerRef", toIssuerReference(ea.IssuerRef))
+		r.warnIssuerKind(ctx, valkey, "spec.externalAccess.issuerRef", resources.ToIssuerReference(ea.IssuerRef))
 	}
-	cert := &certv1.Certificate{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      valkey.Name + "-proxy",
-			Namespace: valkey.Namespace,
-			Labels:    labels(valkey),
-		},
-		Spec: certv1.CertificateSpec{
-			SecretName: valkey.Name + "-proxy-tls",
-			IssuerRef:  proxyIssuerRef(valkey),
-			CommonName: valkey.Name + "-proxy",
-			DNSNames: []string{
-				valkey.Name + "-proxy",
-				valkey.Name + "-proxy." + valkey.Namespace,
-				valkey.Name + "-proxy." + valkey.Namespace + ".svc",
-				valkey.Name + "-proxy." + valkey.Namespace + ".svc." + clusterDomain(valkey),
-			},
-		},
-	}
-	// proxy is optional: externalAccess {enabled, type: Proxy} alone is valid.
-	if p := valkey.Spec.ExternalAccess.Proxy; p != nil && p.Hostname != "" {
-		cert.Spec.DNSNames = append(cert.Spec.DNSNames, p.Hostname)
-	}
+	cert := resources.ProxyCertificate(valkey)
 	op, err := r.applyCertificate(ctx, valkey, cert)
 	if err != nil {
 		logger.Error(err, "failed to upsert proxy certificate")
@@ -1867,50 +1493,6 @@ func (r *ValkeyReconciler) warnIssuerKind(ctx context.Context, valkey *hyperv1.V
 			field, ref.Name, valkey.Namespace, field))
 }
 
-// toIssuerReference converts the API's issuerRef to cert-manager's.
-func toIssuerReference(ref *hyperv1.IssuerRef) cmetav1.IssuerReference {
-	return cmetav1.IssuerReference{Name: ref.Name, Kind: ref.Kind, Group: ref.Group}
-}
-
-// serverIssuerRef is the issuer of the server certificate: spec.issuerRef,
-// or the deprecated certIssuer and certIssuerType.
-//
-//nolint:staticcheck // SA1019: the deprecated issuer fields still work.
-func serverIssuerRef(valkey *hyperv1.Valkey) cmetav1.IssuerReference {
-	if valkey.Spec.IssuerRef != nil {
-		return toIssuerReference(valkey.Spec.IssuerRef)
-	}
-	return cmetav1.IssuerReference{Name: valkey.Spec.CertIssuer, Kind: valkey.Spec.CertIssuerType}
-}
-
-// proxyIssuerRef is the issuer of the external access certificate. The
-// external access settings win; without them it falls back to the server
-// certificate's issuer. The deprecated fields resolve as they always have,
-// name and kind separately.
-//
-//nolint:staticcheck // SA1019: the deprecated issuer fields still work.
-func proxyIssuerRef(valkey *hyperv1.Valkey) cmetav1.IssuerReference {
-	ea := valkey.Spec.ExternalAccess
-	if ea != nil && ea.IssuerRef != nil {
-		return toIssuerReference(ea.IssuerRef)
-	}
-	if valkey.Spec.IssuerRef != nil && (ea == nil || ea.CertIssuer == "") {
-		return toIssuerReference(valkey.Spec.IssuerRef)
-	}
-	ref := cmetav1.IssuerReference{}
-	if ea != nil {
-		ref.Name = ea.CertIssuer
-		ref.Kind = ea.CertIssuerType
-	}
-	if ref.Kind == "" {
-		ref.Kind = valkey.Spec.CertIssuerType
-	}
-	if ref.Name == "" {
-		ref.Name = valkey.Spec.CertIssuer
-	}
-	return ref
-}
-
 // applyCertificate creates the certificate or updates the fields the operator
 // owns on the live object. Updating the live object keeps its resourceVersion,
 // which cert-manager >= 1.20 requires on every update.
@@ -1935,155 +1517,21 @@ func (r *ValkeyReconciler) upsertExternalAccessProxySecret(ctx context.Context, 
 
 	logger.Info("upserting external proxy configmap")
 
-	endpoints := []string{}
-	for i := 0; i < int(shardCount(valkey)); i++ {
-		host := fmt.Sprintf("%s-%d.%s-headless.%s.svc", valkey.Name, i, valkey.Name, valkey.Namespace)
-		endpoints = append(endpoints, `        - endpoint:
-            address:
-              socket_address:
-                address: `+host+`
-                port_value: `+fmt.Sprintf("%d", ValkeyPort))
-	}
-	tlsServer := ""
-	tlsClient := ""
-	if valkey.Spec.TLS {
-		tlsServer = `      transport_socket:
-        name: envoy.transport_sockets.tls
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
-          # Explicit: Envoy will start requiring client certs by default when a
-          # validation context is set, which would break existing clients.
-          require_client_certificate: false # @TODO mtls auth
-          common_tls_context:
-            tls_certificate_sds_secret_configs:
-            - name: ` + proxySDSServerCert + `
-              sds_config:
-                path_config_source:
-                  path: ` + proxySDSMountPath + "/" + proxySDSServerCert + `.yaml
-                  watched_directory:
-                    path: ` + proxySDSMountPath + `
-            validation_context_sds_secret_config:
-              name: ` + proxySDSServerCA + `
-              sds_config:
-                path_config_source:
-                  path: ` + proxySDSMountPath + "/" + proxySDSServerCA + `.yaml
-                  watched_directory:
-                    path: ` + proxySDSMountPath
-		tlsClient = `    transport_socket:
-      name: envoy.transport_sockets.tls
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
-        common_tls_context:
-          # Inline, not SDS: Envoy loads SDS secrets only after its clusters
-          # initialize, and this cluster can't initialize without it. Only a
-          # new CA would change it, which renewals don't.
-          validation_context:
-            trusted_ca:
-              filename: "` + tlsCertsMountPath + `/ca.crt"`
-	}
-	upstreamPassword := ""
-	downstreamPassword := ""
+	var password, upstream string
 	if !valkey.Spec.AnonymousAuth {
 		// Clients use the Valkey's password; the proxy reaches the pods
 		// with the one they run with, which differs during a rotation.
-		password, err := r.GetPassword(ctx, valkey)
-		if err != nil {
+		var err error
+		if password, err = r.GetPassword(ctx, valkey); err != nil {
 			logger.Error(err, "failed to get password")
 			return err
 		}
-		upstream, err := r.clusterPassword(ctx, valkey)
-		if err != nil {
+		if upstream, err = r.clusterPassword(ctx, valkey); err != nil {
 			logger.Error(err, "failed to get password")
 			return err
 		}
-		downstreamPassword = `          downstream_auth_passwords:
-          - inline_string: "` + password + `"`
-		upstreamPassword = `            inline_string: "` + upstream + `"`
 	}
-	// envoy.clusters.redis discovers the topology with CLUSTER SLOTS, which a
-	// standalone server rejects; it is reached as a plain DNS upstream instead.
-	upstreamCluster := `    lb_policy: CLUSTER_PROVIDED
-    load_assignment:
-      cluster_name: redis_cluster
-      endpoints:
-      - lb_endpoints:
-` + strings.Join(endpoints, "\n") + `
-    cluster_type:
-      name: envoy.clusters.redis
-      typed_config:
-        "@type": type.googleapis.com/google.protobuf.Struct
-        value:
-          cluster_refresh_rate: 1s
-          cluster_refresh_timeout: 4s`
-	if valkey.Spec.Standalone {
-		upstreamCluster = `    type: STRICT_DNS
-    lb_policy: ROUND_ROBIN
-    load_assignment:
-      cluster_name: redis_cluster
-      endpoints:
-      - lb_endpoints:
-` + strings.Join(endpoints, "\n")
-	}
-	proxyLabels := labels(valkey)
-	proxyLabels["app.kubernetes.io/component"] = ValkeyProxy
-	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      valkey.Name + "-proxy",
-			Namespace: valkey.Namespace,
-			Labels:    proxyLabels,
-		},
-		Data: map[string][]byte{
-			// node is required by the SDS-loaded TLS contexts.
-			"envoy.yaml": []byte(`
-node:
-  id: ` + valkey.Name + `-proxy
-  cluster: ` + valkey.Name + `-proxy
-static_resources:
-  listeners:
-  - name: redis_listener
-    address:
-      socket_address:
-        address: 0.0.0.0
-        port_value: ` + fmt.Sprintf("%d", ValkeyPort) + `
-    filter_chains:
-    - filters:
-      - name: envoy.filters.network.redis_proxy
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.filters.network.redis_proxy.v3.RedisProxy
-          stat_prefix: egress_redis
-          settings:
-            op_timeout: 5s
-            enable_redirection: false
-          prefix_routes:
-            catch_all_route:
-              cluster: redis_cluster
-` + downstreamPassword + `
-` + tlsServer + `
-  clusters:
-  - name: redis_cluster
-    # type: STRICT_DNS  # static
-` + upstreamCluster + `
-    typed_extension_protocol_options:
-      envoy.filters.network.redis_proxy:
-        "@type": type.googleapis.com/google.protobuf.Struct
-        value:
-          auth_password:
-` + upstreamPassword + `
-` + tlsClient + `
-admin:
-  address:
-    socket_address:
-      address: 0.0.0.0
-      port_value: 8001
-`),
-		},
-	}
-	if valkey.Spec.TLS {
-		for name, content := range proxySDSSecrets() {
-			secret.Data[name+".yaml"] = []byte(content)
-		}
-	}
-
+	secret := resources.ProxySecret(valkey, password, upstream)
 	if err := controllerutil.SetControllerReference(valkey, secret, r.Scheme); err != nil {
 		return err
 	}
@@ -2099,153 +1547,12 @@ admin:
 	return nil
 }
 
-// Envoy reloads certificates only when they come from SDS: inline
-// tls_certificates and trusted_ca filenames are read once at startup and
-// would be served until the pod restarts, long after cert-manager renewed
-// them. Each SDS file below points at the mounted proxy certificate Secret
-// and watches its directory, where the kubelet swaps the ..data symlink on
-// renewal, so Envoy loads the new files in place. The upstream CA stays
-// inline (see upsertExternalAccessProxySecret).
-const (
-	proxyConfigVolumeName = "envoy-config"
-	proxySDSMountPath     = "/etc/envoy/sds"
-	proxySDSServerCert    = "server-cert"
-	proxySDSServerCA      = "server-ca"
-)
-
-// proxySDSSecrets returns the SDS resource files, by secret name, that the
-// proxy's TLS contexts load.
-func proxySDSSecrets() map[string]string {
-	resource := func(name, body string) string {
-		return `resources:
-- "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
-  name: ` + name + `
-` + body
-	}
-	return map[string]string{
-		proxySDSServerCert: resource(proxySDSServerCert, `  tls_certificate:
-    certificate_chain:
-      filename: /etc/envoy/certs/tls.crt
-    private_key:
-      filename: /etc/envoy/certs/tls.key
-    watched_directory:
-      path: /etc/envoy/certs
-`),
-		proxySDSServerCA: resource(proxySDSServerCA, `  validation_context:
-    trusted_ca:
-      filename: /etc/envoy/certs/ca.crt
-    watched_directory:
-      path: /etc/envoy/certs
-`),
-	}
-}
-
 func (r *ValkeyReconciler) upsertExternalAccessProxyDeployment(ctx context.Context, valkey *hyperv1.Valkey) error {
 	logger := log.FromContext(ctx)
 
 	logger.Info("upserting external proxy deployment")
 
-	proxyLabels := labels(valkey)
-	proxyLabels["app.kubernetes.io/component"] = ValkeyProxy
-
-	proxyEnvoyConfigMap := valkey.Name + "-proxy"
-
-	replicas := int32(1)
-	if valkey.Spec.ExternalAccess.Proxy != nil && valkey.Spec.ExternalAccess.Proxy.Replicas != nil {
-		replicas = *valkey.Spec.ExternalAccess.Proxy.Replicas
-	}
-	image := DefaultProxyImage
-	if valkey.Spec.ExternalAccess.Proxy != nil && valkey.Spec.ExternalAccess.Proxy.Image != "" {
-		image = valkey.Spec.ExternalAccess.Proxy.Image
-	}
-	proxyDeployment := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      valkey.Name + "-proxy",
-			Namespace: valkey.Namespace,
-			Labels:    proxyLabels,
-		},
-		Spec: appsv1.DeploymentSpec{
-			Replicas: &replicas,
-			Selector: &metav1.LabelSelector{
-				MatchLabels: componentSelector(valkey, ValkeyProxy),
-			},
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: proxyLabels,
-				},
-				Spec: corev1.PodSpec{
-					ImagePullSecrets: valkey.Spec.ImagePullSecrets,
-					Containers: []corev1.Container{
-						{
-							Name:            "envoy",
-							Image:           image,
-							SecurityContext: proxySecurityContext(valkey),
-							Args: []string{
-								"-c", "/etc/envoy.yaml",
-							},
-							Ports: []corev1.ContainerPort{
-								{
-									Name:          valkeyPortName,
-									ContainerPort: ValkeyPort,
-									Protocol:      corev1.ProtocolTCP,
-								},
-							},
-							VolumeMounts: []corev1.VolumeMount{
-								{
-									Name:      proxyConfigVolumeName,
-									MountPath: "/etc/envoy.yaml",
-									SubPath:   "envoy.yaml",
-								},
-							},
-						},
-					},
-					Volumes: []corev1.Volume{
-						{
-							Name: proxyConfigVolumeName,
-							VolumeSource: corev1.VolumeSource{
-								Secret: &corev1.SecretVolumeSource{
-									SecretName: proxyEnvoyConfigMap,
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-	if valkey.Spec.TLS {
-		// The whole config Secret, not a subPath, so the SDS files live in a
-		// directory the kubelet keeps up to date.
-		proxyDeployment.Spec.Template.Spec.Containers[0].VolumeMounts = append(proxyDeployment.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
-			Name:      proxyConfigVolumeName,
-			MountPath: proxySDSMountPath,
-			ReadOnly:  true,
-		})
-		proxyDeployment.Spec.Template.Spec.Containers[0].VolumeMounts = append(proxyDeployment.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
-			Name:      "envoy-certs",
-			MountPath: "/etc/envoy/certs",
-		})
-		proxyDeployment.Spec.Template.Spec.Volumes = append(proxyDeployment.Spec.Template.Spec.Volumes, corev1.Volume{
-			Name: "envoy-certs",
-			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{
-					SecretName: valkey.Name + "-proxy-tls",
-				},
-			},
-		})
-		proxyDeployment.Spec.Template.Spec.Containers[0].VolumeMounts = append(proxyDeployment.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
-			Name:      "valkey-certs",
-			MountPath: tlsCertsMountPath,
-		})
-		proxyDeployment.Spec.Template.Spec.Volumes = append(proxyDeployment.Spec.Template.Spec.Volumes, corev1.Volume{
-			Name: "valkey-certs",
-			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{
-					SecretName: valkey.Name + "-tls",
-				},
-			},
-		})
-	}
+	proxyDeployment := resources.ProxyDeployment(valkey)
 
 	if err := controllerutil.SetControllerReference(valkey, proxyDeployment, r.Scheme); err != nil {
 		return err
@@ -2255,7 +1562,7 @@ func (r *ValkeyReconciler) upsertExternalAccessProxyDeployment(ctx context.Conte
 		// The selector is immutable; keep the live one and make sure the
 		// pod template still matches it.
 		proxyDeployment.Spec.Selector = existing.Spec.Selector
-		proxyDeployment.Spec.Template.Labels = mergeLabels(proxyDeployment.Spec.Template.Labels, existing.Spec.Selector.MatchLabels)
+		proxyDeployment.Spec.Template.Labels = resources.MergeLabels(proxyDeployment.Spec.Template.Labels, existing.Spec.Selector.MatchLabels)
 	} else if !apierrors.IsNotFound(err) {
 		logger.Error(err, "failed to fetch external proxy deployment")
 		return err
@@ -2277,33 +1584,7 @@ func (r *ValkeyReconciler) upsertServiceHeadless(ctx context.Context, valkey *hy
 
 	logger.Info("upserting service")
 
-	svc := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      valkey.Name + "-headless",
-			Namespace: valkey.Namespace,
-			Labels:    labels(valkey),
-		},
-		Spec: corev1.ServiceSpec{
-			Type:                     corev1.ServiceTypeClusterIP,
-			ClusterIP:                "None",
-			PublishNotReadyAddresses: true,
-			Ports: []corev1.ServicePort{
-				{
-					Name:       valkeyPortName,
-					Port:       ValkeyPort,
-					TargetPort: intstr.FromString(valkeyPortName),
-					Protocol:   corev1.ProtocolTCP,
-				},
-				{
-					Name:       valkeyBusPortName,
-					Port:       16379,
-					TargetPort: intstr.FromString(valkeyBusPortName),
-					Protocol:   corev1.ProtocolTCP,
-				},
-			},
-			Selector: selectorLabels(valkey),
-		},
-	}
+	svc := resources.HeadlessService(valkey)
 	if err := controllerutil.SetControllerReference(valkey, svc, r.Scheme); err != nil {
 		return err
 	}
@@ -2324,30 +1605,7 @@ func (r *ValkeyReconciler) upsertMetricsService(ctx context.Context, valkey *hyp
 
 	logger.Info("upserting metrics service")
 
-	l := labels(valkey)
-	l["app.kubernetes.io/component"] = Metrics
-
-	svc := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      valkey.Name + "-metrics",
-			Namespace: valkey.Namespace,
-			Labels:    l,
-		},
-		Spec: corev1.ServiceSpec{
-			Type:      corev1.ServiceTypeClusterIP,
-			ClusterIP: "None",
-			// Omit the publishNotReadyAddresses field as this is metrics!
-			Ports: []corev1.ServicePort{
-				{
-					Name:       metricsPortName,
-					Port:       9121,
-					TargetPort: intstr.FromString(metricsPortName),
-					Protocol:   corev1.ProtocolTCP,
-				},
-			},
-			Selector: selectorLabels(valkey),
-		},
-	}
+	svc := resources.MetricsService(valkey)
 	if err := controllerutil.SetControllerReference(valkey, svc, r.Scheme); err != nil {
 		return err
 	}
@@ -2368,30 +1626,7 @@ func (r *ValkeyReconciler) upsertServiceMonitor(ctx context.Context, valkey *hyp
 
 	logger.Info("upserting prometheus service monitor")
 
-	labelSelector := componentSelector(valkey, Metrics)
-	l := labels(valkey)
-	l["app.kubernetes.io/component"] = Metrics
-	for k, v := range valkey.Spec.PrometheusLabels {
-		l[k] = v
-	}
-
-	sm := &monitoringv1.ServiceMonitor{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      valkey.Name,
-			Namespace: valkey.Namespace,
-			Labels:    l,
-		},
-		Spec: monitoringv1.ServiceMonitorSpec{
-			Selector: metav1.LabelSelector{
-				MatchLabels: labelSelector,
-			},
-			Endpoints: []monitoringv1.Endpoint{
-				{
-					Port: metricsPortName,
-				},
-			},
-		},
-	}
+	sm := resources.ServiceMonitor(valkey)
 	if err := controllerutil.SetControllerReference(valkey, sm, r.Scheme); err != nil {
 		return err
 	}
@@ -2421,48 +1656,19 @@ func (r *ValkeyReconciler) upsertCertificate(ctx context.Context, valkey *hyperv
 
 	logger.Info("upserting certificate")
 
-	domain := clusterDomain(valkey)
-	r.warnIssuerKind(ctx, valkey, "spec.issuerRef", serverIssuerRef(valkey))
-	cert := &certv1.Certificate{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      valkey.Name,
-			Namespace: valkey.Namespace,
-			Labels:    labels(valkey),
-		},
-		Spec: certv1.CertificateSpec{
-			CommonName: valkey.Name + "." + valkey.Namespace + ".svc",
-			SecretName: valkey.Name + "-tls",
-			IssuerRef:  serverIssuerRef(valkey),
-			DNSNames: []string{
-				"localhost",
-				valkey.Name,
-				valkey.Name + "." + valkey.Namespace + ".svc",
-				valkey.Name + "." + valkey.Namespace + ".svc." + domain,
-				valkey.Name + "-headless",
-				valkey.Name + "-headless." + valkey.Namespace + ".svc",
-				valkey.Name + "-headless." + valkey.Namespace + ".svc." + domain,
-				"*." + valkey.Name + "-headless." + valkey.Namespace + ".svc",
-				"*." + valkey.Name + "-headless." + valkey.Namespace + ".svc." + domain,
-				// The temporary pods of a surge rollout.
-				"*." + surgeName(valkey) + "-headless." + valkey.Namespace + ".svc",
-				"*." + surgeName(valkey) + "-headless." + valkey.Namespace + ".svc." + domain,
-			},
-			IPAddresses: []string{
-				"127.0.0.1",
-			},
-		},
-	}
+	r.warnIssuerKind(ctx, valkey, "spec.issuerRef", resources.ServerIssuerRef(valkey))
 	global, err := r.loadGlobal(ctx, valkey)
 	if err != nil {
 		return err
 	}
+	var domains []string
 	if global != nil {
 		// Every member's nodes, by the clusterset names they announce.
 		for _, m := range global.spec.Members {
-			cert.Spec.DNSNames = append(cert.Spec.DNSNames,
-				"*."+headlessDomain(valkey, m.Name, global.spec.ClusterSetDomain))
+			domains = append(domains, "*."+resources.HeadlessDomain(valkey, m.Name, global.spec.ClusterSetDomain))
 		}
 	}
+	cert := resources.Certificate(valkey, domains...)
 
 	op, err := r.applyCertificate(ctx, valkey, cert)
 	if err != nil {
@@ -2481,36 +1687,22 @@ func (r *ValkeyReconciler) upsertCertificate(ctx context.Context, valkey *hyperv
 	return nil
 }
 
-func getServicePasswordKey(valkey *hyperv1.Valkey) string {
-	if valkey.Spec.ServicePassword == nil {
-		return "password"
-	}
-	return valkey.Spec.ServicePassword.Key
-}
-
-func getServicePasswordName(valkey *hyperv1.Valkey) string {
-	if valkey.Spec.ServicePassword == nil {
-		return valkey.Name
-	}
-	return valkey.Spec.ServicePassword.Name
-}
-
 func (r *ValkeyReconciler) getServicePassword(ctx context.Context, valkey *hyperv1.Valkey) (string, error) {
 	logger := log.FromContext(ctx)
 
 	secret := &corev1.Secret{}
-	err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: getServicePasswordName(valkey)}, secret)
+	err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: resources.PasswordSecretName(valkey)}, secret)
 	if err != nil {
-		logger.Error(err, "failed to fetch secret", "name", getServicePasswordName(valkey))
+		logger.Error(err, "failed to fetch secret", "name", resources.PasswordSecretName(valkey))
 		return "", err
 	}
 	if secret.Data == nil {
-		return "", fmt.Errorf("secret %s/%s is empty", valkey.Namespace, getServicePasswordName(valkey))
+		return "", fmt.Errorf("secret %s/%s is empty", valkey.Namespace, resources.PasswordSecretName(valkey))
 	}
-	if secret.Data[getServicePasswordKey(valkey)] == nil {
-		return "", fmt.Errorf("key %s is empty in secret %s/%s", getServicePasswordKey(valkey), valkey.Namespace, getServicePasswordName(valkey))
+	if secret.Data[resources.PasswordSecretKey(valkey)] == nil {
+		return "", fmt.Errorf("key %s is empty in secret %s/%s", resources.PasswordSecretKey(valkey), valkey.Namespace, resources.PasswordSecretName(valkey))
 	}
-	return string(secret.Data[getServicePasswordKey(valkey)]), nil
+	return string(secret.Data[resources.PasswordSecretKey(valkey)]), nil
 }
 
 func (r *ValkeyReconciler) upsertSecret(ctx context.Context, valkey *hyperv1.Valkey, once bool) (string, error) {
@@ -2526,16 +1718,7 @@ func (r *ValkeyReconciler) upsertSecret(ctx context.Context, valkey *hyperv1.Val
 		return "", err
 	}
 
-	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      valkey.Name,
-			Namespace: valkey.Namespace,
-			Labels:    labels(valkey),
-		},
-		Data: map[string][]byte{
-			"password": []byte(rs),
-		},
-	}
+	secret := resources.PasswordSecret(valkey, rs)
 	if err := controllerutil.SetControllerReference(valkey, secret, r.Scheme); err != nil {
 		return "", err
 	}
@@ -2563,13 +1746,7 @@ func (r *ValkeyReconciler) upsertServiceAccount(ctx context.Context, valkey *hyp
 	logger := log.FromContext(ctx)
 
 	logger.Info("upserting service account")
-	sa := &corev1.ServiceAccount{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      valkey.Name,
-			Namespace: valkey.Namespace,
-			Labels:    labels(valkey),
-		},
-	}
+	sa := resources.ServiceAccount(valkey)
 	if err := controllerutil.SetControllerReference(valkey, sa, r.Scheme); err != nil {
 		return err
 	}
@@ -2583,7 +1760,7 @@ func (r *ValkeyReconciler) upsertServiceAccount(ctx context.Context, valkey *hyp
 			}
 
 			// Check if changes are needed
-			desiredLabels := labels(valkey)
+			desiredLabels := resources.Labels(valkey)
 			labelsChanged := !labelsContains(existingSA.Labels, desiredLabels)
 			hasControllerRef := hasValkeyControllerReferences(existingSA.OwnerReferences, sa.OwnerReferences)
 
@@ -2598,7 +1775,7 @@ func (r *ValkeyReconciler) upsertServiceAccount(ctx context.Context, valkey *hyp
 
 			// Update labels if changed
 			if labelsChanged {
-				existingSA.Labels = mergeLabels(existingSA.Labels, desiredLabels)
+				existingSA.Labels = resources.MergeLabels(existingSA.Labels, desiredLabels)
 			}
 
 			// Add controller reference if missing
@@ -2646,15 +1823,6 @@ func labelsContains(existing, desired map[string]string) bool {
 	return true
 }
 
-// mergeLabels returns a new map with desired laid over existing. It never
-// modifies existing, which is often shared with other objects' metadata.
-func mergeLabels(existing, desired map[string]string) map[string]string {
-	out := make(map[string]string, len(existing)+len(desired))
-	maps.Copy(out, existing)
-	maps.Copy(out, desired)
-	return out
-}
-
 func hasValkeyControllerReferences(ownerRefs []metav1.OwnerReference, valkeyRefs []metav1.OwnerReference) bool {
 	for _, valkeyRef := range valkeyRefs {
 		if !hasValkeyControllerReference(ownerRefs, valkeyRef) {
@@ -2684,7 +1852,7 @@ func (r *ValkeyReconciler) balanceNodes(ctx context.Context, valkey *hyperv1.Val
 
 	// connect to the first node!
 	initHost := fmt.Sprintf("%s-0.%s-headless.%s.svc", valkey.Name, valkey.Name, valkey.Namespace)
-	initAddress := fmt.Sprintf("%s:%d", initHost, ValkeyPort)
+	initAddress := fmt.Sprintf("%s:%d", initHost, resources.ValkeyPort)
 	// getClient is a single-node client: with a cluster-mode client this PING
 	// went to the node's advertised endpoint, a stale IP after a restart, and
 	// the CLUSTER MEET below that repairs it never ran.
@@ -2724,7 +1892,7 @@ func (r *ValkeyReconciler) balanceNodes(ctx context.Context, valkey *hyperv1.Val
 		//namespace := strings.Split(addrs[0], ".")[1]
 		ids[addr] = id
 	}
-	expectedPodsLen := int(podCount(valkey))
+	expectedPodsLen := int(resources.PodCount(valkey))
 	pods, err := r.getPodIPs(ctx, valkey)
 	if err != nil {
 		logger.Error(err, "failed to get pod ips")
@@ -2749,14 +1917,14 @@ func (r *ValkeyReconciler) balanceNodes(ctx context.Context, valkey *hyperv1.Val
 			// The new pod must accept connections before CLUSTER MEET; if it
 			// doesn't yet, requeue instead of skipping it (which used to leave
 			// it out of the cluster with nothing to retry).
-			network, err := net.DialTimeout("tcp", net.JoinHostPort(ipPod, strconv.Itoa(ValkeyPort)), 5*time.Second)
+			network, err := net.DialTimeout("tcp", net.JoinHostPort(ipPod, strconv.Itoa(resources.ValkeyPort)), 5*time.Second)
 			if err != nil {
 				return notReadyf("pod %s not accepting connections yet: %v", pod, err)
 			}
 			if err := network.Close(); err != nil {
 				logger.Error(err, "failed to close network")
 			}
-			res, err := vClient.Do(ctx, vClient.B().ClusterMeet().Ip(ipPod).Port(ValkeyPort).Build()).ToString()
+			res, err := vClient.Do(ctx, vClient.B().ClusterMeet().Ip(ipPod).Port(resources.ValkeyPort).Build()).ToString()
 			logger.Info("meeting node "+res, "node", pod)
 			if err != nil {
 				logger.Error(err, "failed to meet node", "node", pod)
@@ -2773,7 +1941,7 @@ func (r *ValkeyReconciler) getPodIPs(ctx context.Context, valkey *hyperv1.Valkey
 	logger := log.FromContext(ctx)
 
 	pods := &corev1.PodList{}
-	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(selectorLabels(valkey))); err != nil {
+	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(resources.SelectorLabels(valkey))); err != nil {
 		logger.Error(err, "failed to list pods")
 		return nil, err
 	}
@@ -2785,21 +1953,6 @@ func (r *ValkeyReconciler) getPodIPs(ctx context.Context, valkey *hyperv1.Valkey
 		ret[pod.Status.PodIP] = pod.Name + "." + valkey.Name + "-headless." + valkey.Namespace + ".svc"
 	}
 	return ret, nil
-}
-
-// clusterDomain is the DNS domain of the Kubernetes cluster: spec.clusterDomain
-// (which the CRD defaults to cluster.local), else the operator's
-// CLUSTER_DOMAIN, else cluster.local. It is never written back to the spec:
-// the spec belongs to whoever applies it, and a controller that rewrites it
-// fights GitOps tools over the field.
-func clusterDomain(valkey *hyperv1.Valkey) string {
-	if valkey.Spec.ClusterDomain != "" {
-		return valkey.Spec.ClusterDomain
-	}
-	if d := os.Getenv("CLUSTER_DOMAIN"); d != "" {
-		return d
-	}
-	return "cluster.local"
 }
 
 // preserveNodesEnv copies VALKEY_NODES from existing into desired when both
@@ -2820,32 +1973,13 @@ func preserveNodesEnv(existing, desired []corev1.EnvVar) {
 	}
 }
 
-func getNodeNames(valkey *hyperv1.Valkey) string {
-	var nodes []string
-	for i := 0; i < int(podCount(valkey)); i++ {
-		nodes = append(nodes, valkey.Name+"-"+fmt.Sprint(i)+"."+valkey.Name+"-headless")
-	}
-	return strings.Join(nodes, " ")
-}
-
 func (r *ValkeyReconciler) upsertPodDisruptionBudget(ctx context.Context, valkey *hyperv1.Valkey) error {
 	logger := log.FromContext(ctx)
 
 	logger.Info("upserting pod disruption budget")
-	desired := policyv1.PodDisruptionBudgetSpec{
-		MaxUnavailable: func(i intstr.IntOrString) *intstr.IntOrString { return &i }(intstr.FromInt32(1)),
-		Selector: &metav1.LabelSelector{
-			MatchLabels: selectorLabels(valkey),
-		},
-	}
-	pdb := &policyv1.PodDisruptionBudget{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      valkey.Name,
-			Namespace: valkey.Namespace,
-			Labels:    labels(valkey),
-		},
-		Spec: desired,
-	}
+	pdb := resources.PodDisruptionBudget(valkey)
+	// A copy: the Get below reads the stored budget into pdb.
+	desired := pdb.Spec.DeepCopy()
 	if err := controllerutil.SetControllerReference(valkey, pdb, r.Scheme); err != nil {
 		return err
 	}
@@ -2891,7 +2025,7 @@ func (r *ValkeyReconciler) upsertPodDisruptionBudget(ctx context.Context, valkey
 			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Adopted", "Adopt", "%s",
 				fmt.Sprintf("PodDisruptionBudget %s/%s is adopted", valkey.Namespace, valkey.Name))
 		}
-		if merged := mergeLabels(pdb.Labels, labels(valkey)); !maps.Equal(merged, pdb.Labels) {
+		if merged := resources.MergeLabels(pdb.Labels, resources.Labels(valkey)); !maps.Equal(merged, pdb.Labels) {
 			pdb.Labels = merged
 			changed = true
 		}
@@ -2918,272 +2052,6 @@ func (r *ValkeyReconciler) upsertPodDisruptionBudget(ctx context.Context, valkey
 	return nil
 }
 
-func (r *ValkeyReconciler) exporter(valkey *hyperv1.Valkey) corev1.Container {
-	image := r.GlobalConfig.SidecarImage
-	if valkey.Spec.ExporterImage != "" {
-		image = valkey.Spec.ExporterImage
-	}
-
-	container := corev1.Container{
-		Name:            Metrics,
-		Image:           image,
-		ImagePullPolicy: corev1.PullIfNotPresent,
-		Ports: []corev1.ContainerPort{
-			{
-				Name:          metricsPortName,
-				ContainerPort: 9121,
-			},
-		},
-		Env: []corev1.EnvVar{
-			{
-				Name:  "VALKEY_ADDR",
-				Value: fmt.Sprintf("valkey://127.0.0.1:%d", ValkeyPort),
-			},
-			{
-				Name:  "VALKEY_EXPORTER_WEB_LISTEN_ADDRESS",
-				Value: ":9121",
-			},
-			{
-				Name:  "VALKY_ALIAS",
-				Value: valkey.Name,
-			},
-			{
-				Name:  "BITNAMI_DEBUG",
-				Value: "false",
-			},
-		},
-		Command: []string{
-			"/sidecar",
-			"daemon",
-		},
-		Resources: getExporterResourceRequirements(valkey),
-		SecurityContext: &corev1.SecurityContext{
-			AllowPrivilegeEscalation: func(b bool) *bool { return &b }(false),
-			Capabilities: &corev1.Capabilities{
-				Drop: []corev1.Capability{
-					"ALL",
-				},
-			},
-			Privileged:             func(b bool) *bool { return &b }(false),
-			ReadOnlyRootFilesystem: func(b bool) *bool { return &b }(true),
-			RunAsNonRoot:           func(b bool) *bool { return &b }(true),
-			RunAsUser:              getRunAsUser(valkey),
-			RunAsGroup:             getRunAsGroup(valkey),
-			SELinuxOptions:         getSELinuxOptions(valkey),
-			SeccompProfile: &corev1.SeccompProfile{
-				Type: "RuntimeDefault",
-			},
-		},
-	}
-	if !valkey.Spec.AnonymousAuth {
-		container.Env = append(container.Env,
-			authPasswordEnv(valkey, "VALKEY_PASSWORD"),
-			authPasswordEnv(valkey, "REDIS_PASSWORD"))
-	}
-	if valkey.Spec.TLS {
-		container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{
-			Name:      tlsVolumeName,
-			MountPath: tlsCertsMountPath,
-		})
-
-		tlsExporterEnv := []corev1.EnvVar{
-			{
-				Name:  "REDIS_ADDR",
-				Value: fmt.Sprintf("rediss://localhost:%d", ValkeyPort),
-			},
-			{
-				Name:  "REDIS_EXPORTER_SKIP_TLS_VERIFICATION",
-				Value: "true",
-			},
-			/*
-				{
-					Name:  "REDIS_EXPORTER_TLS_CLIENT_KEY_FILE",
-					Value: "/etc/valkey/certs/tls.key",
-				},
-				{
-					Name:  "REDIS_EXPORTER_TLS_CLIENT_CERT_FILE",
-					Value: "/etc/valkey/certs/tls.crt",
-				}, */
-			{
-				Name:  "REDIS_EXPORTER_TLS_CA_FILE",
-				Value: "/etc/valkey/certs/ca.crt",
-			},
-		}
-		container.Env = append(container.Env, tlsExporterEnv...)
-	}
-	return container
-}
-
-func generatePVC(valkey *hyperv1.Valkey) corev1.PersistentVolumeClaim {
-	pv := corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:   dataVolumeName,
-			Labels: labels(valkey),
-		},
-		Spec: corev1.PersistentVolumeClaimSpec{
-			AccessModes: []corev1.PersistentVolumeAccessMode{
-				"ReadWriteOnce",
-			},
-			Resources: corev1.VolumeResourceRequirements{
-				Requests: corev1.ResourceList{
-					"storage": func(s string) resource.Quantity { return resource.MustParse(s) }(DefaultVolumeSize),
-				},
-			},
-		},
-	}
-	if valkey.Spec.Storage != nil {
-		pv = *valkey.Spec.Storage
-		pv.ObjectMeta.Name = dataVolumeName //nolint:staticcheck
-		if pv.ObjectMeta.Labels == nil {    //nolint:staticcheck
-			pv.ObjectMeta.Labels = labels(valkey) //nolint:staticcheck
-		} else {
-			for k, v := range labels(valkey) {
-				pv.ObjectMeta.Labels[k] = v //nolint:staticcheck
-			}
-		}
-		if len(pv.Spec.AccessModes) == 0 {
-			pv.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{
-				"ReadWriteOnce",
-			}
-		}
-		if pv.Spec.Resources.Requests == nil {
-			pv.Spec.Resources.Requests = corev1.ResourceList{}
-		}
-		_, ok := pv.Spec.Resources.Requests["storage"]
-		if !ok {
-			pv.Spec.Resources.Requests["storage"] = func(s string) resource.Quantity { return resource.MustParse(s) }(DefaultVolumeSize)
-		}
-	}
-	return pv
-}
-
-func getResourceRequirements(valkey *hyperv1.Valkey) corev1.ResourceRequirements {
-	if valkey.Spec.Resources != nil {
-		return *valkey.Spec.Resources
-	}
-
-	// Default resource requirements if not specified in the CR
-	return corev1.ResourceRequirements{
-		Requests: corev1.ResourceList{
-			corev1.ResourceCPU:              resource.MustParse("100m"),
-			corev1.ResourceEphemeralStorage: resource.MustParse("50Mi"),
-			corev1.ResourceMemory:           resource.MustParse("128Mi"),
-		},
-		Limits: corev1.ResourceList{
-			corev1.ResourceCPU:              resource.MustParse("150m"),
-			corev1.ResourceEphemeralStorage: resource.MustParse("2Gi"),
-			corev1.ResourceMemory:           resource.MustParse("192Mi"),
-		},
-	}
-}
-
-func getExporterResourceRequirements(valkey *hyperv1.Valkey) corev1.ResourceRequirements {
-	if valkey.Spec.ExporterResources != nil {
-		return *valkey.Spec.ExporterResources
-	}
-	return corev1.ResourceRequirements{
-		Requests: corev1.ResourceList{
-			corev1.ResourceCPU:              resource.MustParse("50m"),
-			corev1.ResourceEphemeralStorage: resource.MustParse("50Mi"),
-			corev1.ResourceMemory:           resource.MustParse("64Mi"),
-		},
-		Limits: corev1.ResourceList{
-			corev1.ResourceCPU:              resource.MustParse("100m"),
-			corev1.ResourceEphemeralStorage: resource.MustParse("2Gi"),
-			corev1.ResourceMemory:           resource.MustParse("128Mi"),
-		},
-	}
-}
-
-func getInitContainerResourceRequirements() corev1.ResourceRequirements {
-	return corev1.ResourceRequirements{
-		Requests: corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("50m"),
-			corev1.ResourceMemory: resource.MustParse("64Mi"),
-		},
-		Limits: corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("100m"),
-			corev1.ResourceMemory: resource.MustParse("128Mi"),
-		},
-	}
-}
-
-func getRunAsUser(valkey *hyperv1.Valkey) *int64 {
-	if valkey.Spec.PlatformManagedSecurityContext {
-		return nil
-	}
-	// Default to 1001
-	return func(i int64) *int64 { return &i }(1001)
-}
-
-func getRunAsGroup(valkey *hyperv1.Valkey) *int64 {
-	if valkey.Spec.PlatformManagedSecurityContext {
-		return nil
-	}
-	// Default to 1001
-	return func(i int64) *int64 { return &i }(1001)
-}
-
-func getFSGroup(valkey *hyperv1.Valkey) *int64 {
-	if valkey.Spec.PlatformManagedSecurityContext {
-		return nil
-	}
-	// Default to 1001
-	return func(i int64) *int64 { return &i }(1001)
-}
-
-func getFSGroupChangePolicy(valkey *hyperv1.Valkey) *corev1.PodFSGroupChangePolicy {
-	if valkey.Spec.PlatformManagedSecurityContext {
-		return nil
-	}
-	// Default to Always
-	return func(s corev1.PodFSGroupChangePolicy) *corev1.PodFSGroupChangePolicy { return &s }(corev1.FSGroupChangeAlways)
-}
-
-func getSupplementalGroups(valkey *hyperv1.Valkey) []int64 {
-	if valkey.Spec.PlatformManagedSecurityContext {
-		return nil
-	}
-	// Default to empty array
-	return []int64{}
-}
-
-// envoyUID is the envoy user in the upstream Envoy image. Running as it
-// directly (rather than as root, which the image's entrypoint then drops)
-// lets the proxy run under the "restricted" Pod Security Standard.
-const envoyUID int64 = 101
-
-// capabilityAll drops every Linux capability.
-const capabilityAll corev1.Capability = "ALL"
-
-// proxySecurityContext is the Envoy container's securityContext. With
-// platformManagedSecurityContext the UID and runAsNonRoot are left to the
-// platform: the Envoy image's default user is root, so forcing runAsNonRoot
-// without a UID would stop the container on any platform that doesn't
-// assign one.
-func proxySecurityContext(valkey *hyperv1.Valkey) *corev1.SecurityContext {
-	sc := &corev1.SecurityContext{
-		AllowPrivilegeEscalation: func(b bool) *bool { return &b }(false),
-		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{capabilityAll}},
-		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
-	}
-	if !valkey.Spec.PlatformManagedSecurityContext {
-		uid := envoyUID
-		sc.RunAsNonRoot = func(b bool) *bool { return &b }(true)
-		sc.RunAsUser = &uid
-		sc.RunAsGroup = &uid
-	}
-	return sc
-}
-
-func getSELinuxOptions(valkey *hyperv1.Valkey) *corev1.SELinuxOptions {
-	if valkey.Spec.PlatformManagedSecurityContext {
-		return nil
-	}
-	// Default to empty options
-	return &corev1.SELinuxOptions{}
-}
-
 func (r *ValkeyReconciler) upsertStatefulSet(ctx context.Context, valkey *hyperv1.Valkey) error {
 	return r.reconcileStatefulSet(ctx, valkey, false)
 }
@@ -3199,360 +2067,15 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	if err != nil {
 		return err
 	}
-	tls := "no"
-	endpointType := resolveEndpointType(valkey)
-	if valkey.Spec.TLS {
-		tls = envYes
-	}
-	image := r.GlobalConfig.ValkeyImage
-	if valkey.Spec.Image != "" {
-		image = valkey.Spec.Image
-	}
-	sts := &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      valkey.Name,
-			Namespace: valkey.Namespace,
-			Labels:    labels(valkey),
-		},
-		Spec: appsv1.StatefulSetSpec{
-			Replicas: func(i int32) *int32 { return &i }(podCount(valkey)),
-			Selector: &metav1.LabelSelector{
-				MatchLabels: selectorLabels(valkey),
-			},
-			ServiceName:                          valkey.Name + "-headless",
-			PodManagementPolicy:                  appsv1.ParallelPodManagement,
-			VolumeClaimTemplates:                 volumeClaimTemplates(valkey),
-			PersistentVolumeClaimRetentionPolicy: pvcRetentionPolicy(valkey),
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels:      labels(valkey),
-					Annotations: podAnnotations(valkey),
-				},
-				Spec: corev1.PodSpec{
-					ServiceAccountName: valkey.Name,
-					EnableServiceLinks: func(b bool) *bool { return &b }(false),
-					HostNetwork:        false,
-					SecurityContext: &corev1.PodSecurityContext{
-						RunAsUser:           getRunAsUser(valkey),
-						RunAsGroup:          getRunAsGroup(valkey),
-						FSGroup:             getFSGroup(valkey),
-						FSGroupChangePolicy: getFSGroupChangePolicy(valkey),
-						SupplementalGroups:  getSupplementalGroups(valkey),
-						Sysctls:             []corev1.Sysctl{},
-					},
-					AutomountServiceAccountToken:  func(b bool) *bool { return &b }(false),
-					TerminationGracePeriodSeconds: ptr.To(terminationGracePeriod(valkey)),
-					Affinity:                      podAffinity(valkey),
-					TopologySpreadConstraints:     topologySpreadConstraints(valkey),
-					Tolerations:                   valkey.Spec.Tolerations,
-					NodeSelector:                  valkey.Spec.NodeSelector,
-					ImagePullSecrets:              valkey.Spec.ImagePullSecrets,
-					Containers: []corev1.Container{
-						{
-							Image: image,
-							SecurityContext: &corev1.SecurityContext{
-								AllowPrivilegeEscalation: func(b bool) *bool { return &b }(false),
-								Capabilities: &corev1.Capabilities{
-									Drop: []corev1.Capability{
-										"ALL",
-									},
-								},
-								Privileged:             func(b bool) *bool { return &b }(false),
-								ReadOnlyRootFilesystem: func(b bool) *bool { return &b }(true),
-								RunAsNonRoot:           func(b bool) *bool { return &b }(true),
-								RunAsUser:              getRunAsUser(valkey),
-								RunAsGroup:             getRunAsGroup(valkey),
-								SELinuxOptions:         getSELinuxOptions(valkey),
-								SeccompProfile: &corev1.SeccompProfile{
-									Type: "RuntimeDefault",
-								},
-							},
-							Name:            Valkey,
-							ImagePullPolicy: corev1.PullIfNotPresent,
-							Command:         valkeyCommandFor(valkey, global),
-							Env: []corev1.EnvVar{
-								{
-									Name: "POD_NAME",
-									ValueFrom: &corev1.EnvVarSource{
-										FieldRef: &corev1.ObjectFieldSelector{
-											APIVersion: "v1",
-											FieldPath:  "metadata.name",
-										},
-									},
-								},
-								{
-									Name:  "VALKEY_NODES",
-									Value: getNodeNames(valkey),
-								},
-								{
-									Name:  "VALKEY_CLUSTER_PREFERRED_ENDPOINT_TYPE",
-									Value: endpointType,
-								},
-								{
-									Name:  "VALKEY_AOF_ENABLED",
-									Value: envYes,
-								},
-								{
-									Name:  "VALKEY_TLS_ENABLED",
-									Value: tls,
-								},
-								{
-									Name:  "VALKEY_PORT_NUMBER",
-									Value: fmt.Sprintf("%d", ValkeyPort),
-								},
-								{
-									Name:  "VALKEY_PRESTOP_FAILOVER_WAIT",
-									Value: strconv.FormatInt(preStopFailoverWait(valkey), 10),
-								},
-							},
-							Lifecycle: &corev1.Lifecycle{
-								PreStop: &corev1.LifecycleHandler{
-									Exec: &corev1.ExecAction{
-										Command: []string{"sh", "-c", "/scripts/prestop.sh"},
-									},
-								},
-							},
-							Ports: []corev1.ContainerPort{
-								{
-									Name:          valkeyPortName,
-									ContainerPort: ValkeyPort,
-								},
-								{
-									Name:          valkeyBusPortName,
-									ContainerPort: 16379,
-								},
-							},
-							LivenessProbe: &corev1.Probe{
-								InitialDelaySeconds: 5,
-								PeriodSeconds:       5,
-								FailureThreshold:    5,
-								TimeoutSeconds:      6,
-								SuccessThreshold:    1,
-								ProbeHandler: corev1.ProbeHandler{
-									Exec: &corev1.ExecAction{
-										Command: []string{
-											"sh",
-											"-c",
-											"/scripts/ping_liveness_local.sh 5",
-										},
-									},
-								},
-							},
-							// TimeoutSeconds covers the slowest probe, the first
-							// of a server process: PING, CLUSTER INFO, INFO and
-							// CLUSTER NODES at up to 1s each.
-							ReadinessProbe: &corev1.Probe{
-								InitialDelaySeconds: 5,
-								PeriodSeconds:       5,
-								FailureThreshold:    5,
-								TimeoutSeconds:      5,
-								SuccessThreshold:    1,
-								ProbeHandler: corev1.ProbeHandler{
-									Exec: &corev1.ExecAction{
-										Command: []string{
-											"sh",
-											"-c",
-											"/scripts/ping_readiness_local.sh 1",
-										},
-									},
-								},
-							},
-							Resources: getResourceRequirements(valkey),
-							VolumeMounts: []corev1.VolumeMount{
-								{
-									Name:      "scripts",
-									MountPath: "/scripts",
-								},
-								{
-									Name:      dataVolumeName,
-									MountPath: dataMountPath,
-								},
-								{
-									Name:      emptyDirVolumeName,
-									MountPath: "/valkey/etc",
-									SubPath:   "app-conf-dir",
-								},
-								{
-									Name:      "valkey-conf",
-									MountPath: valkeyConfPath,
-									SubPath:   "valkey.conf",
-								},
-								{
-									Name:      emptyDirVolumeName,
-									MountPath: "/valkey/tmp",
-									SubPath:   "app-tmp-dir",
-								},
-								{
-									Name:      emptyDirVolumeName,
-									MountPath: "/var/logs/valkey",
-									SubPath:   "app-logs-dir",
-								},
-								{
-									Name:      emptyDirVolumeName,
-									MountPath: "/tmp",
-									SubPath:   "tmp-dir",
-								},
-							},
-						},
-					},
-					Volumes: []corev1.Volume{
-						{
-							Name: "scripts",
-							VolumeSource: corev1.VolumeSource{
-								ConfigMap: &corev1.ConfigMapVolumeSource{
-									LocalObjectReference: corev1.LocalObjectReference{
-										Name: valkey.Name,
-									},
-									DefaultMode: func(i int32) *int32 { return &i }(0755),
-								},
-							},
-						},
-						{
-							Name: "valkey-conf",
-							VolumeSource: corev1.VolumeSource{
-								ConfigMap: &corev1.ConfigMapVolumeSource{
-									LocalObjectReference: corev1.LocalObjectReference{
-										Name: valkey.Name,
-									},
-								},
-							},
-						},
-						{
-							Name: emptyDirVolumeName,
-							VolumeSource: corev1.VolumeSource{
-								EmptyDir: &corev1.EmptyDirVolumeSource{},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-	if global != nil {
-		// The preStop hook hands a primary's slots to a replica in this
-		// member first, so a rollout doesn't move a shard to another region.
-		for i := range sts.Spec.Template.Spec.Containers {
-			c := &sts.Spec.Template.Spec.Containers[i]
-			if c.Name == Valkey {
-				c.Env = append(c.Env, corev1.EnvVar{Name: "VALKEY_LOCAL_HOST_SUFFIX", Value: "." + global.localDomain(valkey)})
-				if global.loadBalancer() {
-					c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: "global-lb", MountPath: globalLBMountPath, ReadOnly: true})
-				}
-			}
-		}
-		if global.loadBalancer() {
-			// Optional: the pods start before any Service has an address. Not
-			// a subPath mount, so the addresses written later show up.
-			sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, corev1.Volume{
-				Name: "global-lb",
-				VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
-					LocalObjectReference: corev1.LocalObjectReference{Name: globalLBConfigMapName(valkey)},
-					Optional:             ptr.To(true),
-				}},
-			})
-		}
-	}
-	if valkey.Spec.EmptyDir != nil {
-		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, corev1.Volume{
-			Name:         dataVolumeName,
-			VolumeSource: corev1.VolumeSource{EmptyDir: valkey.Spec.EmptyDir.DeepCopy()},
-		})
-	}
-	if valkey.Spec.VolumePermissions {
-		sts.Spec.Template.Spec.InitContainers = []corev1.Container{
-			{
-				Name:            "volume-permissions",
-				Image:           image,
-				ImagePullPolicy: corev1.PullIfNotPresent,
-				Command: []string{
-					"/bin/chown",
-					"-R",
-					"1001:1001",
-					dataMountPath,
-				},
-				Resources: getInitContainerResourceRequirements(),
-				SecurityContext: &corev1.SecurityContext{
-					RunAsUser: func(i int64) *int64 { return &i }(0),
-				},
-				VolumeMounts: []corev1.VolumeMount{
-					{
-						Name:      dataVolumeName,
-						MountPath: dataMountPath,
-					},
-					{
-						Name:      emptyDirVolumeName,
-						MountPath: "/tmp",
-						SubPath:   "tmp-dir",
-					},
-				},
-			},
-		}
-	}
-	if valkey.Spec.TLS {
-		tlsEnv := []corev1.EnvVar{
-			{
-				Name:  "VALKEY_TLS_AUTH_CLIENTS",
-				Value: "no",
-			},
-			{
-				Name:  "VALKEY_TLS_PORT_NUMBER",
-				Value: fmt.Sprintf("%d", ValkeyPort),
-			},
-			{
-				Name:  "VALKEY_TLS_CERT_FILE",
-				Value: "/etc/valkey/certs/tls.crt",
-			},
-			{
-				Name:  "VALKEY_TLS_KEY_FILE",
-				Value: "/etc/valkey/certs/tls.key",
-			},
-			{
-				Name:  "VALKEY_TLS_CA_FILE",
-				Value: "/etc/valkey/certs/ca.crt",
-			},
-		}
-		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env, tlsEnv...)
-		sts.Spec.Template.Spec.Containers[0].VolumeMounts = append(sts.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
-			Name:      tlsVolumeName,
-			MountPath: tlsCertsMountPath,
-		})
-		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, corev1.Volume{
-			Name: tlsVolumeName,
-			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{
-					SecretName: valkey.Name + "-tls",
-				},
-			},
-		})
-	}
+	opts := resources.StatefulSetOptions{Config: r.GlobalConfig, Global: global.view(valkey)}
 	if !valkey.Spec.AnonymousAuth {
-		// A rotation's revision restarts the pods on the new auth.conf.
 		st, err := r.readAuthConf(ctx, valkey)
 		if err != nil {
 			return err
 		}
-		if st.revision != "" {
-			if sts.Spec.Template.Annotations == nil {
-				sts.Spec.Template.Annotations = map[string]string{}
-			}
-			sts.Spec.Template.Annotations[passwordRevisionAnnotation] = st.revision
-		}
-		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, authConfVolume(valkey))
-		sts.Spec.Template.Spec.Containers[0].VolumeMounts = append(sts.Spec.Template.Spec.Containers[0].VolumeMounts,
-			corev1.VolumeMount{Name: authConfVolumeName, MountPath: authConfMountPath, ReadOnly: true})
-		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env,
-			authPasswordEnv(valkey, "REDISCLI_AUTH"),
-			authPasswordEnv(valkey, "VALKEY_PASSWORD"))
+		opts.PasswordRevision = st.revision
 	}
-	if valkey.Spec.ExternalAccess != nil && valkey.Spec.ExternalAccess.Enabled {
-		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{
-			Name:  "VALKEY_EXTERNAL_ACCESS",
-			Value: envYes,
-		})
-	}
-	if valkey.Spec.Prometheus || valkey.Spec.ServiceMonitor {
-		sts.Spec.Template.Spec.Containers = append(sts.Spec.Template.Spec.Containers, r.exporter(valkey))
-	}
+	sts := resources.StatefulSet(valkey, opts)
 	if err := controllerutil.SetControllerReference(valkey, sts, r.Scheme); err != nil {
 		return err
 	}
@@ -3584,7 +2107,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	sts.Spec.Selector = existingSts.Spec.Selector
 	sts.Spec.VolumeClaimTemplates = existingSts.Spec.VolumeClaimTemplates
 	if existingSts.Spec.Selector != nil {
-		sts.Spec.Template.Labels = mergeLabels(sts.Spec.Template.Labels, existingSts.Spec.Selector.MatchLabels)
+		sts.Spec.Template.Labels = resources.MergeLabels(sts.Spec.Template.Labels, existingSts.Spec.Selector.MatchLabels)
 	}
 
 	// A live template from an operator before auth.conf is compared
@@ -3615,14 +2138,14 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	if !equality.Semantic.DeepEqual(existingSts.Spec.Template.Spec.TerminationGracePeriodSeconds, sts.Spec.Template.Spec.TerminationGracePeriodSeconds) {
 		updateReasons = append(updateReasons, "terminationGracePeriod")
 	}
-	if existingSts.Spec.Template.Annotations[userConfigHashAnnotation] != sts.Spec.Template.Annotations[userConfigHashAnnotation] {
+	if existingSts.Spec.Template.Annotations[resources.UserConfigHashAnnotation] != sts.Spec.Template.Annotations[resources.UserConfigHashAnnotation] {
 		updateReasons = append(updateReasons, "config")
 	}
-	if existingSts.Spec.Template.Annotations[passwordRevisionAnnotation] != sts.Spec.Template.Annotations[passwordRevisionAnnotation] {
+	if existingSts.Spec.Template.Annotations[resources.PasswordRevisionAnnotation] != sts.Spec.Template.Annotations[resources.PasswordRevisionAnnotation] {
 		updateReasons = append(updateReasons, "password")
 	}
 
-	desiredReplicas := podCount(valkey)
+	desiredReplicas := resources.PodCount(valkey)
 	switch {
 	case holdReplicas && *existingSts.Spec.Replicas > desiredReplicas:
 		// Keep the pods until their slots have moved; apply everything else.
@@ -3640,9 +2163,9 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	if !equality.Semantic.DeepEqual(dataEmptyDir(existingSts), dataEmptyDir(sts)) {
 		updateReasons = append(updateReasons, "emptyDir")
 	}
-	desiredPolicy := normalizeRetentionPolicy(sts.Spec.PersistentVolumeClaimRetentionPolicy)
+	desiredPolicy := resources.NormalizeRetentionPolicy(sts.Spec.PersistentVolumeClaimRetentionPolicy)
 	policyDiffers := !equality.Semantic.DeepEqual(
-		normalizeRetentionPolicy(existingSts.Spec.PersistentVolumeClaimRetentionPolicy), desiredPolicy)
+		resources.NormalizeRetentionPolicy(existingSts.Spec.PersistentVolumeClaimRetentionPolicy), desiredPolicy)
 	// A server that drops the field (StatefulSetAutoDeletePVC off) stores
 	// Retain whatever is sent; once that is recorded for this generation,
 	// don't update the StatefulSet again for it on every reconcile.
@@ -3652,11 +2175,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	if !policyDiffers {
 		r.setRetentionPolicyCondition(valkey, true)
 	}
-	if existingSts.Spec.Template.Spec.Containers[0].Image != image {
-		sts.Spec.Template.Spec.Containers[0].Image = image
-		if valkey.Spec.VolumePermissions {
-			sts.Spec.Template.Spec.InitContainers[0].Image = image
-		}
+	if existingSts.Spec.Template.Spec.Containers[0].Image != sts.Spec.Template.Spec.Containers[0].Image {
 		updateReasons = append(updateReasons, "image")
 	}
 	if err := r.checkStorageSpec(ctx, valkey, existingSts); err != nil {
@@ -3678,7 +2197,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		}
 		// Update fills sts with what the server stored.
 		if policyDiffers {
-			stored := normalizeRetentionPolicy(sts.Spec.PersistentVolumeClaimRetentionPolicy)
+			stored := resources.NormalizeRetentionPolicy(sts.Spec.PersistentVolumeClaimRetentionPolicy)
 			r.setRetentionPolicyCondition(valkey, equality.Semantic.DeepEqual(stored, desiredPolicy))
 		}
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Update", "%s",
@@ -3693,64 +2212,6 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	return nil
 }
 
-// defaultTerminationGracePeriod covers a preStop failover plus a shutdown save.
-const defaultTerminationGracePeriod int64 = 60
-
-// terminationGracePeriod is spec.terminationGracePeriodSeconds, or 60s.
-func terminationGracePeriod(valkey *hyperv1.Valkey) int64 {
-	if p := valkey.Spec.TerminationGracePeriodSeconds; p != nil && *p > 0 {
-		return *p
-	}
-	return defaultTerminationGracePeriod
-}
-
-// preStopFailoverWait is how long the preStop hook waits for a primary's
-// failover: half the grace period, so the shutdown save keeps the rest, and
-// at most 30s.
-func preStopFailoverWait(valkey *hyperv1.Valkey) int64 {
-	return max(1, min(30, terminationGracePeriod(valkey)/2))
-}
-
-// podAffinity is spec.affinity, or by default a preferred anti-affinity that
-// spreads the pods over nodes.
-func podAffinity(valkey *hyperv1.Valkey) *corev1.Affinity {
-	if valkey.Spec.Affinity != nil {
-		return valkey.Spec.Affinity.DeepCopy()
-	}
-	return &corev1.Affinity{
-		PodAntiAffinity: &corev1.PodAntiAffinity{
-			PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{
-				{
-					Weight: 1,
-					PodAffinityTerm: corev1.PodAffinityTerm{
-						LabelSelector: &metav1.LabelSelector{
-							MatchLabels: selectorLabels(valkey),
-						},
-						TopologyKey: corev1.LabelHostname,
-					},
-				},
-			},
-		},
-	}
-}
-
-// topologySpreadConstraints is spec.topologySpreadConstraints, with the
-// cluster's pods as the selector of any constraint that names none.
-func topologySpreadConstraints(valkey *hyperv1.Valkey) []corev1.TopologySpreadConstraint {
-	if len(valkey.Spec.TopologySpreadConstraints) == 0 {
-		return nil
-	}
-	out := make([]corev1.TopologySpreadConstraint, 0, len(valkey.Spec.TopologySpreadConstraints))
-	for _, c := range valkey.Spec.TopologySpreadConstraints {
-		c = *c.DeepCopy()
-		if c.LabelSelector == nil {
-			c.LabelSelector = &metav1.LabelSelector{MatchLabels: selectorLabels(valkey)}
-		}
-		out = append(out, c)
-	}
-	return out
-}
-
 // schedulingChanged reports whether the affinity, topology spread
 // constraints, node selector or tolerations differ. Nil and empty compare
 // equal, so a StatefulSet written before these fields existed matches the
@@ -3763,13 +2224,13 @@ func schedulingChanged(existing, desired *corev1.PodSpec) bool {
 }
 
 // checkStorageSpec compares the storage the spec asks for with the
-// StatefulSet's (immutable) volume claim templates. volumeClaimTemplates
+// StatefulSet's (immutable) volume claim templates. VolumeClaimTemplates
 // yields exactly one claim template (a default one when spec.storage is
 // unset) or, with emptyDir, none; compare against that rather than
 // spec.storage.
 func (r *ValkeyReconciler) checkStorageSpec(ctx context.Context, valkey *hyperv1.Valkey, existingSts *appsv1.StatefulSet) error {
 	logger := log.FromContext(ctx)
-	if want := len(volumeClaimTemplates(valkey)); len(existingSts.Spec.VolumeClaimTemplates) != want {
+	if want := len(resources.VolumeClaimTemplates(valkey)); len(existingSts.Spec.VolumeClaimTemplates) != want {
 		err := fmt.Errorf("statefulset has %d volume claim templates, expected %d; volume claim templates cannot be updated in a statefulset",
 			len(existingSts.Spec.VolumeClaimTemplates), want)
 		logger.Error(err, "unable to update storage in statefulset")
@@ -3789,7 +2250,7 @@ func (r *ValkeyReconciler) checkStorageSpec(ctx context.Context, valkey *hyperv1
 		return nil
 	}
 	currentPVCSpec := existingSts.Spec.VolumeClaimTemplates[0].Spec
-	definedPVCSpec := generatePVC(valkey).Spec
+	definedPVCSpec := resources.DataClaim(valkey).Spec
 	if definedPVCSpec.VolumeMode == nil {
 		// The default is Filesystem
 		fs := corev1.PersistentVolumeFilesystem
@@ -3809,49 +2270,11 @@ func (r *ValkeyReconciler) checkStorageSpec(ctx context.Context, valkey *hyperv1
 	return nil
 }
 
-// volumeClaimTemplates returns the StatefulSet's claim templates: the data
-// volume, or none when it is an emptyDir.
-func volumeClaimTemplates(valkey *hyperv1.Valkey) []corev1.PersistentVolumeClaim {
-	if valkey.Spec.EmptyDir != nil {
-		return nil
-	}
-	return []corev1.PersistentVolumeClaim{generatePVC(valkey)}
-}
-
-// pvcRetentionPolicy maps spec.persistentVolumeClaimRetentionPolicy onto the
-// StatefulSet's, filling in Retain for an unset field.
-func pvcRetentionPolicy(valkey *hyperv1.Valkey) *appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy {
-	p := valkey.Spec.PersistentVolumeClaimRetentionPolicy
-	if p == nil || valkey.Spec.EmptyDir != nil {
-		return nil
-	}
-	return normalizeRetentionPolicy(&appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{
-		WhenDeleted: p.WhenDeleted,
-		WhenScaled:  p.WhenScaled,
-	})
-}
-
-// normalizeRetentionPolicy spells out the API server's defaults (Retain for
-// both), so an unset policy compares equal to the one the server stores.
-func normalizeRetentionPolicy(p *appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy) *appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy {
-	out := &appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{
-		WhenDeleted: appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
-		WhenScaled:  appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
-	}
-	if p != nil && p.WhenDeleted != "" {
-		out.WhenDeleted = p.WhenDeleted
-	}
-	if p != nil && p.WhenScaled != "" {
-		out.WhenScaled = p.WhenScaled
-	}
-	return out
-}
-
 // dataEmptyDir returns the data volume's emptyDir source, or nil when the
 // data volume is a claim.
 func dataEmptyDir(sts *appsv1.StatefulSet) *corev1.EmptyDirVolumeSource {
 	for _, v := range sts.Spec.Template.Spec.Volumes {
-		if v.Name == dataVolumeName {
+		if v.Name == resources.DataVolumeName {
 			return v.EmptyDir
 		}
 	}
@@ -3863,7 +2286,7 @@ func dataEmptyDir(sts *appsv1.StatefulSet) *corev1.EmptyDirVolumeSource {
 func exporterChange(existing, desired []corev1.Container) string {
 	find := func(cs []corev1.Container) *corev1.Container {
 		for i := range cs {
-			if cs[i].Name == Metrics {
+			if cs[i].Name == resources.Metrics {
 				return &cs[i]
 			}
 		}
@@ -4017,7 +2440,7 @@ func UncachedObjects() []client.Object {
 
 // managedByLabel selects the objects the operator creates for a Valkey: every
 // one of them carries labels(valkey), which sets it.
-var managedByLabel = k8slabels.SelectorFromSet(k8slabels.Set{labelName: Valkey})
+var managedByLabel = k8slabels.SelectorFromSet(k8slabels.Set{resources.LabelName: resources.Valkey})
 
 // ownedKinds are the kinds of the Valkey's children that are watched on
 // metadata only, so that a change to one (an edit, a deletion) is repaired

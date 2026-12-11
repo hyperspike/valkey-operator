@@ -18,6 +18,7 @@ import (
 
 	hyperspikeiov1 "hyperspike.io/valkey-operator/api/v1"
 	globalcfg "hyperspike.io/valkey-operator/cfg"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 // What an operator before this one wrote must keep working after the
@@ -73,7 +74,7 @@ var _ = Describe("Children written by an older operator", func() {
 		valkey.Spec.Shards = 4
 		Expect(r().reconcileStatefulSet(ctx, valkey, false)).To(Succeed())
 		Expect(k8sClient.Get(ctx, key, sts)).To(Succeed())
-		Expect(*sts.Spec.Replicas).To(Equal(podCount(valkey)))
+		Expect(*sts.Spec.Replicas).To(Equal(resources.PodCount(valkey)))
 		Expect(equality.Semantic.DeepEqual(sts.Spec.Template, *legacy)).To(BeTrue(),
 			"the scale carried the new pod template: %v", sts.Spec.Template.Spec.Containers[0].Command)
 
@@ -84,7 +85,7 @@ var _ = Describe("Children written by an older operator", func() {
 		Expect(usesAuthConf(&sts.Spec.Template)).To(BeTrue())
 		Expect(sts.Spec.Template.Spec.Containers[0].Command).NotTo(ContainElement("--requirepass"))
 		Expect(sts.Spec.UpdateStrategy.RollingUpdate).NotTo(BeNil())
-		Expect(*sts.Spec.UpdateStrategy.RollingUpdate.Partition).To(Equal(podCount(valkey)))
+		Expect(*sts.Spec.UpdateStrategy.RollingUpdate.Partition).To(Equal(resources.PodCount(valkey)))
 	})
 
 	// The older operator wrote its children with Create and Update, as the
@@ -92,7 +93,7 @@ var _ = Describe("Children written by an older operator", func() {
 	// a field the operator stops setting is never removed.
 	It("removes a field an older operator set on a LoadBalancer Service", func() {
 		valkey := create("vk-legacy-lb", hyperspikeiov1.ValkeySpec{Shards: 1,
-			ExternalAccess: &hyperspikeiov1.ExternalAccess{Enabled: true, Type: LoadBalancer,
+			ExternalAccess: &hyperspikeiov1.ExternalAccess{Enabled: true, Type: resources.LoadBalancer,
 				LoadBalancer: &hyperspikeiov1.LoadBalancerSettings{Annotations: map[string]string{"example.com/lb": "internal"}}}})
 		upsert := func() error { return r().upsertExternalAccessLBSvc(ctx, valkey) }
 

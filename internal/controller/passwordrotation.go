@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 // Rotating the password.
@@ -46,10 +47,6 @@ const (
 	// authConfPreviousKey holds the password a rotation replaced, until
 	// every pod has restarted with the new one.
 	authConfPreviousKey = "previous-password"
-	// passwordRevisionAnnotation names the rotation auth.conf is at, on its
-	// Secret and on the pod template. Absent until the first rotation, so an
-	// operator upgrade restarts nothing.
-	passwordRevisionAnnotation = "hyperspike.io/password-revision" // #nosec G101 -- an annotation name, not a credential
 )
 
 // authConfState is what the auth.conf Secret holds.
@@ -64,7 +61,7 @@ type authConfState struct {
 // Valkey doesn't control counts as none: upsertAuthConf reports it.
 func (r *ValkeyReconciler) readAuthConf(ctx context.Context, valkey *hyperv1.Valkey) (authConfState, error) {
 	secret := &corev1.Secret{}
-	err := r.Get(ctx, client.ObjectKey{Namespace: valkey.Namespace, Name: authConfSecretName(valkey)}, secret)
+	err := r.Get(ctx, client.ObjectKey{Namespace: valkey.Namespace, Name: resources.AuthConfSecretName(valkey)}, secret)
 	if apierrors.IsNotFound(err) {
 		return authConfState{}, nil
 	}
@@ -76,9 +73,9 @@ func (r *ValkeyReconciler) readAuthConf(ctx context.Context, valkey *hyperv1.Val
 	}
 	return authConfState{
 		found:    true,
-		password: string(secret.Data[authConfPasswordKey]),
+		password: string(secret.Data[resources.AuthConfPasswordKey]),
 		previous: string(secret.Data[authConfPreviousKey]),
-		revision: secret.Annotations[passwordRevisionAnnotation],
+		revision: secret.Annotations[resources.PasswordRevisionAnnotation],
 	}, nil
 }
 
@@ -162,7 +159,7 @@ func (r *ValkeyReconciler) valkeyPods(ctx context.Context, valkey *hyperv1.Valke
 	out := make([]corev1.Pod, 0, len(pods.Items))
 	for _, p := range pods.Items {
 		c := p.Labels["app.kubernetes.io/component"]
-		if (c != Valkey && c != ValkeySurge) || p.DeletionTimestamp != nil {
+		if (c != resources.Valkey && c != resources.ValkeySurge) || p.DeletionTimestamp != nil {
 			continue
 		}
 		out = append(out, p)
@@ -191,7 +188,7 @@ func (r *ValkeyReconciler) acceptPassword(ctx context.Context, valkey *hyperv1.V
 		if pod.Status.PodIP == "" {
 			return notReadyf("pod %s has no IP yet", pod.Name)
 		}
-		addr := net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(ValkeyPort))
+		addr := net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(resources.ValkeyPort))
 		vc, err := r.dialWithAny(ctx, valkey, addr, append([]string{password}, others...))
 		if err != nil {
 			return unreachable(pod.Name, fmt.Errorf("dialling %s: %w", pod.Name, err))
@@ -259,7 +256,7 @@ func (r *ValkeyReconciler) podsOnPasswordRevision(ctx context.Context, valkey *h
 		return false, err
 	}
 	for _, p := range pods {
-		if p.Annotations[passwordRevisionAnnotation] != revision {
+		if p.Annotations[resources.PasswordRevisionAnnotation] != revision {
 			return false, nil
 		}
 	}

@@ -1,18 +1,12 @@
-package controller
+package resources
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/events"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/yaml"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
@@ -23,27 +17,9 @@ import (
 // `envoy --mode validate -c <file>` when bumping DefaultProxyImage.
 func TestProxyEnvoyConfig(t *testing.T) {
 	for _, tls := range []bool{false, true} {
-		s := runtime.NewScheme()
-		if err := corev1.AddToScheme(s); err != nil {
-			t.Fatal(err)
-		}
-		if err := hyperv1.AddToScheme(s); err != nil {
-			t.Fatal(err)
-		}
 		vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default", UID: "u"},
 			Spec: hyperv1.ValkeySpec{Shards: 3, TLS: tls}}
-		c := fake.NewClientBuilder().WithScheme(s).WithObjects(vk, &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"},
-			Data:       map[string][]byte{"password": []byte("pw")},
-		}).Build()
-		r := &ValkeyReconciler{Client: c, Scheme: s, Recorder: events.NewFakeRecorder(10)}
-		if err := r.upsertExternalAccessProxySecret(context.Background(), vk); err != nil {
-			t.Fatal(err)
-		}
-		sec := &corev1.Secret{}
-		if err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "vk-proxy"}, sec); err != nil {
-			t.Fatal(err)
-		}
+		sec := ProxySecret(vk, "pw", "pw")
 		cfg := string(sec.Data["envoy.yaml"])
 
 		var parsed map[string]any

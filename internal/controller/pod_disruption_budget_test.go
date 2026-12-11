@@ -16,6 +16,7 @@ import (
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 	globalcfg "hyperspike.io/valkey-operator/cfg"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 func pdbFixture(t *testing.T, vk *hyperv1.Valkey, existing ...client.Object) (*ValkeyReconciler, client.Client, *int) {
@@ -55,7 +56,7 @@ func pdbObject() *policyv1.PodDisruptionBudget {
 // so a budget built without them is a takeover, not a match.
 func pdbOwned(t *testing.T, vk *hyperv1.Valkey, existing *policyv1.PodDisruptionBudget) *policyv1.PodDisruptionBudget {
 	t.Helper()
-	existing.Labels = mergeLabels(existing.Labels, labels(vk))
+	existing.Labels = resources.MergeLabels(existing.Labels, resources.Labels(vk))
 	existing.OwnerReferences = []metav1.OwnerReference{
 		*metav1.NewControllerRef(vk, hyperv1.GroupVersion.WithKind("Valkey")),
 	}
@@ -125,7 +126,7 @@ func TestUpsertPodDisruptionBudgetLeavesAMatchingBudgetAlone(t *testing.T) {
 	vk := pdbValkey()
 	existing := pdbOwned(t, vk, pdbObject())
 	existing.Spec.MaxUnavailable = pdbInt(1)
-	existing.Spec.Selector = &metav1.LabelSelector{MatchLabels: selectorLabels(vk)}
+	existing.Spec.Selector = &metav1.LabelSelector{MatchLabels: resources.SelectorLabels(vk)}
 	r, c, updates := pdbFixture(t, vk, existing)
 
 	if err := r.upsertPodDisruptionBudget(context.Background(), vk); err != nil {
@@ -163,7 +164,7 @@ func TestUpsertPodDisruptionBudgetKeepsAPersonsUnhealthyPodEvictionPolicy(t *tes
 	vk := pdbValkey()
 	existing := pdbOwned(t, vk, pdbObject())
 	existing.Spec.MaxUnavailable = pdbInt(2)
-	existing.Spec.Selector = &metav1.LabelSelector{MatchLabels: selectorLabels(vk)}
+	existing.Spec.Selector = &metav1.LabelSelector{MatchLabels: resources.SelectorLabels(vk)}
 	alwaysAllow := policyv1.AlwaysAllow
 	existing.Spec.UnhealthyPodEvictionPolicy = &alwaysAllow
 	r, c, updates := pdbFixture(t, vk, existing)
@@ -197,7 +198,7 @@ func TestUpsertPodDisruptionBudgetMergesItsLabelsAndKeepsForeignOnes(t *testing.
 	}
 	existing.Labels = map[string]string{"foreign": "kept"}
 	existing.Spec.MaxUnavailable = pdbInt(1)
-	existing.Spec.Selector = &metav1.LabelSelector{MatchLabels: selectorLabels(vk)}
+	existing.Spec.Selector = &metav1.LabelSelector{MatchLabels: resources.SelectorLabels(vk)}
 	r, c, updates := pdbFixture(t, vk, existing)
 
 	if err := r.upsertPodDisruptionBudget(context.Background(), vk); err != nil {

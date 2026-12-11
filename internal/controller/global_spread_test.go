@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 // spreadGlobal is a placement Spread context over east, north and west,
@@ -205,7 +206,7 @@ func lbFixture(t *testing.T, objs ...client.Object) (*ValkeyReconciler, client.C
 func TestUpsertGlobalLBServices(t *testing.T) {
 	ctx := context.Background()
 	stale := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "cache-global-9", Namespace: "cache",
-		Labels: componentSelector(&hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "cache"}}, globalLBComponent)}}
+		Labels: resources.ComponentSelector(&hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "cache"}}, globalLBComponent)}}
 	r, c, g, vk := lbFixture(t, stale)
 	if err := r.upsertGlobalLBServices(ctx, vk, g); err != nil {
 		t.Fatal(err)
@@ -246,7 +247,7 @@ func TestUpsertGlobalLBServices(t *testing.T) {
 
 func TestUpsertGlobalLBServicesKeepsDrainingPods(t *testing.T) {
 	ctx := context.Background()
-	sel := componentSelector(&hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "cache"}}, globalLBComponent)
+	sel := resources.ComponentSelector(&hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "cache"}}, globalLBComponent)
 	draining := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "cache-global-6", Namespace: "cache", Labels: sel},
 		Spec:   corev1.ServiceSpec{Selector: map[string]string{"statefulset.kubernetes.io/pod-name": "cache-6"}},
 		Status: corev1.ServiceStatus{LoadBalancer: corev1.LoadBalancerStatus{Ingress: []corev1.LoadBalancerIngress{{IP: "10.59.1.6"}}}}}
@@ -284,7 +285,7 @@ func TestAnnounceLoadBalancerWaitsForAddresses(t *testing.T) {
 		svc := &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{Name: globalLBServiceName(&hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "cache"}}, i),
 				Namespace: "cache",
-				Labels:    componentSelector(&hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "cache"}}, globalLBComponent)},
+				Labels:    resources.ComponentSelector(&hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "cache"}}, globalLBComponent)},
 			Spec: corev1.ServiceSpec{Selector: map[string]string{"statefulset.kubernetes.io/pod-name": "cache-" + string(rune('0'+i))}},
 		}
 		if ip != "" {
@@ -319,15 +320,15 @@ func TestMergeServicePorts(t *testing.T) {
 func TestGlobalLBCommand(t *testing.T) {
 	vk, _, g := testGlobal("east")
 	g.spec.Network = hyperv1.GlobalNetworkLoadBalancer
-	cmd := valkeyCommandFor(vk, g)
+	cmd := resources.Command(vk, g.view(vk))
 	if len(cmd) != 3 || cmd[0] != "sh" || cmd[1] != "-c" {
 		t.Fatalf("command = %q, want a shell", cmd)
 	}
 	script := cmd[2]
 	for _, want := range []string{
-		globalLBMountPath + `/$POD_NAME`,
+		resources.GlobalLBMountPath + `/$POD_NAME`,
 		`--cluster-announce-ip "$ip" --replica-announce-ip "$ip"`,
-		`--include ` + authConfPath,
+		`--include ` + resources.AuthConfPath,
 		`--cluster-announce-hostname "$POD_NAME.east.cache-headless.cache.svc.clusterset.local"`,
 		`exec valkey-server "$@"`,
 	} {

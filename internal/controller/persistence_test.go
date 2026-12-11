@@ -9,6 +9,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 func TestNormalizePersistence(t *testing.T) {
@@ -103,11 +104,12 @@ func TestPersistenceSettingsPhases(t *testing.T) {
 func TestRenderValkeyConfPersistence(t *testing.T) {
 	render := func(status *hyperv1.PersistenceSpec, spec *hyperv1.PersistenceSpec) string {
 		t.Helper()
-		conf, err := renderValkeyConf(&hyperv1.Valkey{
+		vk := &hyperv1.Valkey{
 			ObjectMeta: metav1.ObjectMeta{Name: "test"},
 			Spec:       hyperv1.ValkeySpec{Persistence: spec},
 			Status:     hyperv1.ValkeyStatus{Persistence: status},
-		})
+		}
+		conf, err := resources.ValkeyConf(vk, persistenceConf(vk))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -4,21 +4,19 @@ import (
 	"context"
 	"fmt"
 	"sort"
-	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 // A cluster without replicas has nothing to fail over to: rolling a pod
@@ -59,13 +57,6 @@ import (
 // surge pods exist the rest of the cluster reconcile is held: it would forget
 // the surge nodes it doesn't know.
 
-// ValkeySurge is the component label of the temporary surge pods.
-const ValkeySurge = "valkey-surge"
-
-func surgeName(valkey *hyperv1.Valkey) string {
-	return valkey.Name + "-surge"
-}
-
 // surgeEligible reports whether a rollout of this Valkey uses surge pods: by
 // default without replicas, and with them only when spec.rollout.surge is
 // set.
@@ -86,15 +77,15 @@ func surgeEligible(valkey *hyperv1.Valkey) bool {
 	if r := valkey.Spec.Rollout; r != nil && r.Surge != nil {
 		return *r.Surge
 	}
-	return replicaCount(valkey) == 0
+	return resources.ReplicaCount(valkey) == 0
 }
 
 // surgePodCount is how many surge pods a rollout starts: one per main pod
 // without replicas (each takes its pod's shard over), one per shard with
 // them (each is an extra replica).
 func surgePodCount(valkey *hyperv1.Valkey, main *appsv1.StatefulSet) int32 {
-	if replicaCount(valkey) > 0 {
-		return shardCount(valkey)
+	if resources.ReplicaCount(valkey) > 0 {
+		return resources.ShardCount(valkey)
 	}
 	if main.Spec.Replicas != nil {
 		return *main.Spec.Replicas
@@ -106,7 +97,7 @@ func surgePodCount(valkey *hyperv1.Valkey, main *appsv1.StatefulSet) int32 {
 // StatefulSet or any of its pods still exist.
 func (r *ValkeyReconciler) surgeInProgress(ctx context.Context, valkey *hyperv1.Valkey) (bool, error) {
 	sts := &appsv1.StatefulSet{}
-	err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: surgeName(valkey)}, sts)
+	err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: resources.SurgeName(valkey)}, sts)
 	if err == nil {
 		return true, nil
 	}
@@ -115,7 +106,7 @@ func (r *ValkeyReconciler) surgeInProgress(ctx context.Context, valkey *hyperv1.
 	}
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace),
-		client.MatchingLabels(componentSelector(valkey, ValkeySurge))); err != nil {
+		client.MatchingLabels(resources.ComponentSelector(valkey, resources.ValkeySurge))); err != nil {
 		return false, err
 	}
 	return len(pods.Items) > 0, nil
@@ -124,14 +115,14 @@ func (r *ValkeyReconciler) surgeInProgress(ctx context.Context, valkey *hyperv1.
 // startSurge creates the surge Service and StatefulSet from the main
 // StatefulSet's (new) pod template.
 func (r *ValkeyReconciler) startSurge(ctx context.Context, valkey *hyperv1.Valkey, main *appsv1.StatefulSet) error {
-	svc := surgeService(valkey)
+	svc := resources.SurgeService(valkey)
 	if err := controllerutil.SetControllerReference(valkey, svc, r.Scheme); err != nil {
 		return err
 	}
 	if err := r.Create(ctx, svc); err != nil && !apierrors.IsAlreadyExists(err) {
 		return err
 	}
-	sts := surgeStatefulSet(valkey, main, surgePodCount(valkey, main))
+	sts := resources.SurgeStatefulSet(valkey, main, surgePodCount(valkey, main))
 	if err := controllerutil.SetControllerReference(valkey, sts, r.Scheme); err != nil {
 		return err
 	}
@@ -139,77 +130,12 @@ func (r *ValkeyReconciler) startSurge(ctx context.Context, valkey *hyperv1.Valke
 		return err
 	}
 	why := "so every shard can fail over during the rollout"
-	if replicaCount(valkey) > 0 {
+	if resources.ReplicaCount(valkey) > 0 {
 		why = "so no shard is a copy short during the rollout"
 	}
 	r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Surge", "Rollout", "%s",
 		fmt.Sprintf("Starting %d temporary pods (%s) %s", *sts.Spec.Replicas, sts.Name, why))
 	return nil
-}
-
-// surgeService is the headless Service the surge pods' DNS names live under.
-func surgeService(valkey *hyperv1.Valkey) *corev1.Service {
-	return &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      surgeName(valkey) + "-headless",
-			Namespace: valkey.Namespace,
-			Labels:    mergeLabels(labels(valkey), componentSelector(valkey, ValkeySurge)),
-		},
-		Spec: corev1.ServiceSpec{
-			Type:                     corev1.ServiceTypeClusterIP,
-			ClusterIP:                corev1.ClusterIPNone,
-			PublishNotReadyAddresses: true,
-			Ports: []corev1.ServicePort{
-				{Name: valkeyPortName, Port: ValkeyPort, TargetPort: intstr.FromString(valkeyPortName)},
-				{Name: valkeyBusPortName, Port: 16379, TargetPort: intstr.FromString(valkeyBusPortName)},
-			},
-			Selector: componentSelector(valkey, ValkeySurge),
-		},
-	}
-}
-
-// surgeStatefulSet builds the surge StatefulSet of `replicas` pods: the main
-// pod template with the surge component label, data on an emptyDir and its
-// hostname under the surge Service. It is never updated: OnDelete keeps its
-// pods (which may hold every primary) from being rolled by a later template
-// change.
-func surgeStatefulSet(valkey *hyperv1.Valkey, main *appsv1.StatefulSet, replicas int32) *appsv1.StatefulSet {
-	tmpl := main.Spec.Template.DeepCopy()
-	sel := componentSelector(valkey, ValkeySurge)
-	tmpl.Labels = mergeLabels(tmpl.Labels, sel)
-	delete(tmpl.Labels, appsv1.ControllerRevisionHashLabelKey)
-
-	vols := make([]corev1.Volume, 0, len(tmpl.Spec.Volumes)+1)
-	for _, v := range tmpl.Spec.Volumes {
-		if v.Name != dataVolumeName {
-			vols = append(vols, v)
-		}
-	}
-	tmpl.Spec.Volumes = append(vols, corev1.Volume{
-		Name:         dataVolumeName,
-		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
-	})
-	if len(tmpl.Spec.Containers) > 0 {
-		c := &tmpl.Spec.Containers[0]
-		for i, arg := range c.Command {
-			c.Command[i] = strings.Replace(arg, "."+valkey.Name+"-headless.", "."+surgeName(valkey)+"-headless.", 1)
-		}
-	}
-	return &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      surgeName(valkey),
-			Namespace: valkey.Namespace,
-			Labels:    mergeLabels(labels(valkey), sel),
-		},
-		Spec: appsv1.StatefulSetSpec{
-			Replicas:            &replicas,
-			Selector:            &metav1.LabelSelector{MatchLabels: sel},
-			ServiceName:         surgeName(valkey) + "-headless",
-			PodManagementPolicy: appsv1.ParallelPodManagement,
-			UpdateStrategy:      appsv1.StatefulSetUpdateStrategy{Type: appsv1.OnDeleteStatefulSetStrategyType},
-			Template:            *tmpl,
-		},
-	}
 }
 
 type surgeAction int
@@ -371,7 +297,7 @@ func (r *ValkeyReconciler) reconcileSurge(ctx context.Context, valkey *hyperv1.V
 		return ctrl.Result{}, err
 	}
 	surgeSts := &appsv1.StatefulSet{}
-	err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: surgeName(valkey)}, surgeSts)
+	err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: resources.SurgeName(valkey)}, surgeSts)
 	if apierrors.IsNotFound(err) {
 		// Deleted; its pods are still stopping.
 		logger.Info("waiting for the surge pods to stop")
@@ -381,12 +307,12 @@ func (r *ValkeyReconciler) reconcileSurge(ctx context.Context, valkey *hyperv1.V
 		return ctrl.Result{}, err
 	}
 
-	mainNodes, closeMain, err := r.getClusterNodes(ctx, valkey, selectorLabels(valkey))
+	mainNodes, closeMain, err := r.getClusterNodes(ctx, valkey, resources.SelectorLabels(valkey))
 	defer closeMain()
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	surgeNodes, closeSurge, err := r.getClusterNodes(ctx, valkey, componentSelector(valkey, ValkeySurge))
+	surgeNodes, closeSurge, err := r.getClusterNodes(ctx, valkey, resources.ComponentSelector(valkey, resources.ValkeySurge))
 	defer closeSurge()
 	if err != nil {
 		return ctrl.Result{}, err
@@ -518,7 +444,7 @@ func (r *ValkeyReconciler) runSurgeStep(ctx context.Context, valkey *hyperv1.Val
 		if err := r.Delete(ctx, surgeSts); client.IgnoreNotFound(err) != nil {
 			return ctrl.Result{}, err
 		}
-		if err := r.Delete(ctx, surgeService(valkey)); client.IgnoreNotFound(err) != nil {
+		if err := r.Delete(ctx, resources.SurgeService(valkey)); client.IgnoreNotFound(err) != nil {
 			return ctrl.Result{}, err
 		}
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Surge", "Rollout", "%s",

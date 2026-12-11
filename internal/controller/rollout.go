@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 // The StatefulSet controller replaces the next pod as soon as the previous
@@ -164,7 +165,7 @@ func (r *ValkeyReconciler) stepRollout(ctx context.Context, valkey *hyperv1.Valk
 		// There is no replica to resync from: the new pod starts empty.
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "Rolling", "Rollout", "%s",
 			fmt.Sprintf("Replacing pod %s; standalone with emptyDir has no replica, so its data is lost", pod))
-	case replicaCount(valkey) == 0:
+	case resources.ReplicaCount(valkey) == 0:
 		msg := fmt.Sprintf("Replacing pod %s; with no replicas its shard is unavailable until the pod is back", pod)
 		if valkey.Spec.EmptyDir != nil {
 			msg += ", and on emptyDir its data is lost"
@@ -191,7 +192,7 @@ const failoverTimeout = 30 * time.Second
 // replaced yet, or "": the failover is never escalated to a TAKEOVER or a
 // plain delete.
 func (r *ValkeyReconciler) handOffPrimary(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet, idx int) (string, error) {
-	nodes, closeNodes, err := r.getClusterNodes(ctx, valkey, selectorLabels(valkey))
+	nodes, closeNodes, err := r.getClusterNodes(ctx, valkey, resources.SelectorLabels(valkey))
 	defer closeNodes()
 	if err != nil {
 		return "", err
@@ -217,7 +218,7 @@ func (r *ValkeyReconciler) handOffPrimary(ctx context.Context, valkey *hyperv1.V
 	}
 	to := failoverCandidate(target, all, updated)
 	if to == nil {
-		if replicaCount(valkey) == 0 {
+		if resources.ReplicaCount(valkey) == 0 {
 			// Nothing to hand over to; advanceRollout warns about the outage.
 			return "", nil
 		}
@@ -270,7 +271,7 @@ func betterCandidate(a, b *valkeyNode, updated map[string]bool) bool {
 // update revision.
 func (r *ValkeyReconciler) updatedPods(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet) (map[string]bool, error) {
 	pods := &corev1.PodList{}
-	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(selectorLabels(valkey))); err != nil {
+	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(resources.SelectorLabels(valkey))); err != nil {
 		return nil, err
 	}
 	out := map[string]bool{}
@@ -324,7 +325,7 @@ func (t *failoverTracker) clear(valkey *hyperv1.Valkey) {
 // rolloutBlocked returns why the next pod may not be replaced yet, or "".
 func (r *ValkeyReconciler) rolloutBlocked(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet, partition int32) (string, error) {
 	pods := &corev1.PodList{}
-	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(selectorLabels(valkey))); err != nil {
+	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(resources.SelectorLabels(valkey))); err != nil {
 		return "", err
 	}
 	replicas := 0
@@ -362,7 +363,7 @@ func (r *ValkeyReconciler) replicationBlocked(ctx context.Context, valkey *hyper
 	}
 	primaries := 0
 	for ip, pod := range pods {
-		vc, err := r.getClient(ctx, valkey, net.JoinHostPort(ip, strconv.Itoa(ValkeyPort)))
+		vc, err := r.getClient(ctx, valkey, net.JoinHostPort(ip, strconv.Itoa(resources.ValkeyPort)))
 		if err != nil {
 			return fmt.Sprintf("%s unreachable: %v", pod, err), nil
 		}
@@ -386,8 +387,8 @@ func (r *ValkeyReconciler) replicationBlocked(ctx context.Context, valkey *hyper
 			return fmt.Sprintf("%s reports role %q", pod, f["role"]), nil
 		}
 	}
-	if primaries != int(shardCount(valkey)) {
-		return fmt.Sprintf("%d primaries, want %d", primaries, shardCount(valkey)), nil
+	if primaries != int(resources.ShardCount(valkey)) {
+		return fmt.Sprintf("%d primaries, want %d", primaries, resources.ShardCount(valkey)), nil
 	}
 	return "", nil
 }

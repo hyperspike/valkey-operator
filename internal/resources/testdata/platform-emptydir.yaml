@@ -1,0 +1,366 @@
+---
+# ConfigMap
+data:
+  ping_liveness_local.sh: (591 bytes)
+  ping_readiness_local.sh: (3393 bytes)
+  prestop.sh: (3482 bytes)
+  valkey.conf: |
+    bind * -::*
+    protected-mode yes
+    tcp-backlog 511
+    timeout 0
+    tcp-keepalive 300
+    daemonize no
+    pidfile /tmp/valkey_6379.pid
+    loglevel notice
+    logfile ""
+    databases 16
+    always-show-logo yes
+    set-proc-title yes
+    proc-title-template "{title} {listen-addr} {server-mode}"
+    save 900 1
+    stop-writes-on-bgsave-error yes
+    rdbcompression yes
+    rdbchecksum yes
+    dbfilename dump.rdb
+    rdb-del-sync-files no
+    dir /data
+    replica-serve-stale-data yes
+    replica-read-only yes
+    repl-diskless-sync no
+    repl-diskless-sync-delay 5
+    repl-diskless-sync-max-replicas 0
+    repl-diskless-load disabled
+    repl-disable-tcp-nodelay no
+    replica-priority 100
+    acllog-max-len 128
+    lazyfree-lazy-eviction no
+    lazyfree-lazy-expire no
+    lazyfree-lazy-server-del no
+    replica-lazy-flush no
+    lazyfree-lazy-user-del no
+    lazyfree-lazy-user-flush no
+    oom-score-adj no
+    oom-score-adj-values 0 200 800
+    disable-thp yes
+    appendonly no
+    appendfilename "appendonly.aof"
+    appenddirname "appendonlydir"
+    appendfsync everysec
+    no-appendfsync-on-rewrite no
+    auto-aof-rewrite-percentage 100
+    auto-aof-rewrite-min-size 64mb
+    aof-load-truncated yes
+    aof-use-rdb-preamble yes
+    aof-timestamp-enabled no
+    lua-time-limit 5000
+    cluster-enabled yes
+    cluster-config-file /data/nodes.conf
+    cluster-preferred-endpoint-type hostname
+    slowlog-log-slower-than 10000
+    slowlog-max-len 128
+    latency-monitor-threshold 0
+    notify-keyspace-events ""
+    hash-max-listpack-entries 512
+    hash-max-listpack-value 64
+    list-max-listpack-size -2
+    list-compress-depth 0
+    set-max-intset-entries 512
+    zset-max-listpack-entries 128
+    zset-max-listpack-value 64
+    hll-sparse-max-bytes 3000
+    stream-node-max-bytes 4096
+    stream-node-max-entries 100
+    activerehashing yes
+    client-output-buffer-limit normal 0 0 0
+    client-output-buffer-limit replica 256mb 64mb 60
+    client-output-buffer-limit pubsub 32mb 8mb 60
+    hz 10
+    dynamic-hz yes
+    aof-rewrite-incremental-fsync yes
+    rdb-save-incremental-fsync yes
+    jemalloc-bg-thread yes
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk
+  namespace: ns
+---
+# ServiceAccount
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk
+  namespace: ns
+---
+# Service
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk
+  namespace: ns
+spec:
+  ports:
+  - name: tcp-valkey
+    port: 6379
+    protocol: TCP
+    targetPort: tcp-valkey
+  selector:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+  type: ClusterIP
+status:
+  loadBalancer: {}
+---
+# Service
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk-headless
+  namespace: ns
+spec:
+  clusterIP: None
+  ports:
+  - name: tcp-valkey
+    port: 6379
+    protocol: TCP
+    targetPort: tcp-valkey
+  - name: tcp-valkey-bus
+    port: 16379
+    protocol: TCP
+    targetPort: tcp-valkey-bus
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+  type: ClusterIP
+status:
+  loadBalancer: {}
+---
+# PodDisruptionBudget
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk
+  namespace: ns
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: valkey
+      app.kubernetes.io/instance: vk
+      app.kubernetes.io/name: valkey
+status:
+  currentHealthy: 0
+  desiredHealthy: 0
+  disruptionsAllowed: 0
+  expectedPods: 0
+---
+# StatefulSet
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk
+  namespace: ns
+spec:
+  podManagementPolicy: Parallel
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: valkey
+      app.kubernetes.io/instance: vk
+      app.kubernetes.io/name: valkey
+  serviceName: vk-headless
+  template:
+    metadata:
+      annotations:
+        note: b
+      labels:
+        app.kubernetes.io/component: valkey
+        app.kubernetes.io/instance: vk
+        app.kubernetes.io/name: valkey
+        team: a
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - podAffinityTerm:
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/component: valkey
+                  app.kubernetes.io/instance: vk
+                  app.kubernetes.io/name: valkey
+              topologyKey: kubernetes.io/hostname
+            weight: 1
+      automountServiceAccountToken: false
+      containers:
+      - command:
+        - valkey-server
+        - /valkey/etc/valkey.conf
+        - --include
+        - /valkey/auth/auth.conf
+        - --cluster-announce-hostname
+        - $(POD_NAME).vk-headless.ns.svc.cluster.local
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              apiVersion: v1
+              fieldPath: metadata.name
+        - name: VALKEY_NODES
+          value: vk-0.vk-headless
+        - name: VALKEY_CLUSTER_PREFERRED_ENDPOINT_TYPE
+          value: hostname
+        - name: VALKEY_AOF_ENABLED
+          value: "yes"
+        - name: VALKEY_TLS_ENABLED
+          value: "no"
+        - name: VALKEY_PORT_NUMBER
+          value: "6379"
+        - name: VALKEY_PRESTOP_FAILOVER_WAIT
+          value: "30"
+        - name: REDISCLI_AUTH
+          valueFrom:
+            secretKeyRef:
+              key: password
+              name: vk.auth-conf
+        - name: VALKEY_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              key: password
+              name: vk.auth-conf
+        image: valkey:default
+        imagePullPolicy: IfNotPresent
+        lifecycle:
+          preStop:
+            exec:
+              command:
+              - sh
+              - -c
+              - /scripts/prestop.sh
+        livenessProbe:
+          exec:
+            command:
+            - sh
+            - -c
+            - /scripts/ping_liveness_local.sh 5
+          failureThreshold: 5
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 6
+        name: valkey
+        ports:
+        - containerPort: 6379
+          name: tcp-valkey
+        - containerPort: 16379
+          name: tcp-valkey-bus
+        readinessProbe:
+          exec:
+            command:
+            - sh
+            - -c
+            - /scripts/ping_readiness_local.sh 1
+          failureThreshold: 5
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: 150m
+            ephemeral-storage: 2Gi
+            memory: 192Mi
+          requests:
+            cpu: 100m
+            ephemeral-storage: 50Mi
+            memory: 128Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          privileged: false
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          seccompProfile:
+            type: RuntimeDefault
+        volumeMounts:
+        - mountPath: /scripts
+          name: scripts
+        - mountPath: /data
+          name: valkey-data
+        - mountPath: /valkey/etc
+          name: empty-dir
+          subPath: app-conf-dir
+        - mountPath: /valkey/etc/valkey.conf
+          name: valkey-conf
+          subPath: valkey.conf
+        - mountPath: /valkey/tmp
+          name: empty-dir
+          subPath: app-tmp-dir
+        - mountPath: /var/logs/valkey
+          name: empty-dir
+          subPath: app-logs-dir
+        - mountPath: /tmp
+          name: empty-dir
+          subPath: tmp-dir
+        - mountPath: /valkey/auth
+          name: valkey-auth
+          readOnly: true
+      enableServiceLinks: false
+      securityContext: {}
+      serviceAccountName: vk
+      terminationGracePeriodSeconds: 60
+      volumes:
+      - configMap:
+          defaultMode: 493
+          name: vk
+        name: scripts
+      - configMap:
+          name: vk
+        name: valkey-conf
+      - emptyDir: {}
+        name: empty-dir
+      - emptyDir:
+          medium: Memory
+        name: valkey-data
+      - name: valkey-auth
+        secret:
+          secretName: vk.auth-conf
+  updateStrategy: {}
+status:
+  availableReplicas: 0
+  replicas: 0
+---
+# Secret
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk
+  namespace: ns
+stringData:
+  password: pw

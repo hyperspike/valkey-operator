@@ -13,6 +13,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 // HibernationAnnotation, set to "on", stops every Valkey pod while keeping
@@ -35,7 +36,7 @@ func hibernationBlocked(valkey *hyperv1.Valkey) string {
 	if valkey.Spec.EmptyDir != nil {
 		return "the data is on emptyDir volumes, which are deleted with the pods"
 	}
-	if p := pvcRetentionPolicy(valkey); p != nil && p.WhenScaled == appsv1.DeletePersistentVolumeClaimRetentionPolicyType {
+	if p := resources.RetentionPolicy(valkey); p != nil && p.WhenScaled == appsv1.DeletePersistentVolumeClaimRetentionPolicyType {
 		return "persistentVolumeClaimRetentionPolicy.whenScaled is Delete, so the volumes would be deleted with the pods"
 	}
 	// status.persistence is what the nodes run; a switch away from none

@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 func testGlobal(member string) (*hyperv1.Valkey, *hyperv1.ValkeyGlobal, *globalContext) {
@@ -122,13 +123,10 @@ func TestGlobalMismatch(t *testing.T) {
 func TestValkeyCommandForGlobal(t *testing.T) {
 	vk, _, g := testGlobal("west")
 	vk.Spec.TLS = true // would otherwise announce the cluster-local name
-	cmd := strings.Join(valkeyCommandFor(vk, g), " ")
+	cmd := strings.Join(resources.Command(vk, g.view(vk)), " ")
 	want := "--cluster-announce-hostname $(POD_NAME).west.cache-headless.cache.svc.clusterset.local"
 	if !strings.Contains(cmd, want) || strings.Count(cmd, "--cluster-announce-hostname") != 1 {
 		t.Errorf("command %q, want one %q", cmd, want)
-	}
-	if strings.Join(valkeyCommandFor(vk, nil), " ") != strings.Join(valkeyCommand(vk), " ") {
-		t.Error("valkeyCommand differs from valkeyCommandFor without a global")
 	}
 }
 
