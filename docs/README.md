@@ -1,0 +1,33 @@
+# valkey-operator documentation
+
+valkey-operator deploys and manages [Valkey](https://valkey.io) on Kubernetes, as a
+cluster or a single server.
+
+## Start here
+
+- [Getting started](getting-started.md): a running cluster, and how to connect to it
+- [Installation](installation.md): Helm, plain manifests and OLM, and how CRDs are upgraded
+- [Verifying releases](signing.md): checking the signatures on images, charts and manifests
+
+## Configuring a cluster
+
+- [Storage and persistence](storage.md): volumes, `emptyDir`, snapshots and append-only files
+- [TLS](tls.md): certificates from cert-manager
+- [Network policies](network-policies.md): who can connect, with Kubernetes, Calico or Cilium policies
+- [Scheduling](scheduling.md): spreading pods over nodes and zones
+
+## Running a cluster
+
+- [Rollouts](rollouts.md): how pods are replaced without losing writes
+- [Hibernation](hibernation.md): stopping an idle cluster and keeping its data
+- [Monitoring and status](monitoring.md): metrics, conditions and what each node reports
+- [Stream consumer groups](stream-consumer-groups.md): cleaning up dead consumers
+
+## Contributing
+
+- [Development](development.md): building and running the operator locally
+- [Debugging with delve](debugging.md)
+
+## Reference
+
+Every field is listed in the [API reference](https://doc.crds.dev/github.com/hyperspike/valkey-operator).
