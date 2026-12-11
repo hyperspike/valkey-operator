@@ -149,6 +149,10 @@ func (r *ValkeyReconciler) finishStatus(ctx context.Context, valkey *hyperv1.Val
 	if t != nil {
 		setStandardConditions(valkey, t, rerr)
 	}
+	recordValkeyMetrics(valkey)
+	if rerr == nil {
+		valkeyLastSuccess.WithLabelValues(valkey.Namespace, valkey.Name).SetToCurrentTime()
+	}
 	if err := r.patchStatus(ctx, valkey); err != nil {
 		if apierrors.IsNotFound(err) {
 			return result, rerr
@@ -214,7 +218,7 @@ func setStandardConditions(valkey *hyperv1.Valkey, t *statusTracker, rerr error)
 	}
 
 	hib := meta.FindStatusCondition(valkey.Status.Conditions, ConditionHibernated)
-	hibernating := hib != nil && hib.Reason != "Refused" && hib.Reason != "WaitingForRollout"
+	hibernating := hibernating(hib)
 
 	switch {
 	case hibernating && hib.Status == metav1.ConditionTrue:

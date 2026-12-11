@@ -177,6 +177,9 @@ func (r *ValkeyReconciler) observeAfresh(ctx context.Context, valkey *hyperv1.Va
 			log.FromContext(ctx).Info("node does not answer", "node", n.Name, "error", n.Err.Error())
 		}
 	}
+	if component == resources.Valkey {
+		recordSlotsAssigned(valkey, snap)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.snapshots[component] = snap

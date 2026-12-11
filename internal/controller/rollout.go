@@ -83,6 +83,15 @@ func statefulSetRolling(sts *appsv1.StatefulSet) bool {
 	return sts.Status.UpdateRevision != "" && sts.Status.UpdatedReplicas < replicas
 }
 
+// podsToRoll is how many pods of the StatefulSet don't run its latest
+// template yet.
+func podsToRoll(sts *appsv1.StatefulSet) int32 {
+	if sts.Status.UpdateRevision == sts.Status.CurrentRevision {
+		return 0
+	}
+	return max(ptr.Deref(sts.Spec.Replicas, 1)-sts.Status.UpdatedReplicas, 0)
+}
+
 // rolloutUnfinished reports whether a rollout the operator paces still has
 // pods to replace. The partition reaching 0 doesn't end it: that is what has
 // the last pod replaced.
@@ -91,9 +100,7 @@ func (r *ValkeyReconciler) rolloutUnfinished(ctx context.Context, valkey *hyperv
 	if err := r.Get(ctx, client.ObjectKeyFromObject(valkey), sts); err != nil {
 		return false, client.IgnoreNotFound(err)
 	}
-	ru := sts.Spec.UpdateStrategy.RollingUpdate
-	held := ru != nil && ptr.Deref(ru.Partition, 0) > 0
-	return gatedRollout(valkey) && (held || statefulSetRolling(sts)), nil
+	return gatedRollout(valkey) && (rolloutHeld(sts) || statefulSetRolling(sts)), nil
 }
 
 // advanceRollout lowers the partition of a held rollout by one pod once
@@ -234,6 +241,7 @@ func (r *ValkeyReconciler) handOffPrimary(ctx context.Context, valkey *hyperv1.V
 		return "", fmt.Errorf("failing over %s to %s: %w", target.Name, to.Name, err)
 	}
 	r.failovers.set(valkey, target.Name)
+	countFailover(valkey, failoverRollout)
 	r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Failover", "Rollout", "%s",
 		fmt.Sprintf("Handing primary %s over to %s before replacing it", target.Name, to.Name))
 	return fmt.Sprintf("waiting for %s to take over from %s", to.Name, target.Name), nil

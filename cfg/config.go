@@ -10,6 +10,9 @@ var (
 	// DefaultNodeStatusRefresh is how often a healthy Valkey is reconciled
 	// again to refresh status.nodes.
 	DefaultNodeStatusRefresh = 5 * time.Minute
+	// DefaultMaxConcurrentUpgrades is how many Valkeys at a time take a
+	// change to their pods that comes with the operator.
+	DefaultMaxConcurrentUpgrades = 1
 )
 
 type Config struct {
@@ -22,6 +25,15 @@ type Config struct {
 	// How often a healthy Valkey is reconciled again so status.nodes picks
 	// up changes that raise no Kubernetes event; 0 turns it off.
 	NodeStatusRefresh time.Duration `json:"nodeStatusRefresh"`
+	// How many Valkeys at a time replace their pods because the operator (or
+	// one of the default images) changed, rather than their spec; 0 is no
+	// limit.
+	MaxConcurrentUpgrades int `json:"maxConcurrentUpgrades"`
+	// OperatorVersion is the version of this operator.
+	OperatorVersion string `json:"-"`
+	// WatchNamespaces are the only namespaces the operator works in. Empty
+	// is all of them.
+	WatchNamespaces []string `json:"-"`
 	// OperatorNamespace is the namespace the operator runs in. Network
 	// policies let it reach the Valkey pods. Empty when it runs outside the
 	// cluster.
@@ -34,6 +46,7 @@ func Defaults() *Config {
 		ValkeyImage:  DefaultValkeyImage,
 		Nodes:        DefaultNodes,
 
-		NodeStatusRefresh: DefaultNodeStatusRefresh,
+		NodeStatusRefresh:     DefaultNodeStatusRefresh,
+		MaxConcurrentUpgrades: DefaultMaxConcurrentUpgrades,
 	}
 }

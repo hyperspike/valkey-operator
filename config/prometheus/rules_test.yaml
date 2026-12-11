@@ -1,0 +1,73 @@
+# promtool unit tests of rules.yaml; run with make test-alerts.
+rule_files:
+- rules.generated.yaml
+evaluation_interval: 1m
+tests:
+- interval: 1m
+  input_series:
+  # Down for good; down on purpose; frozen while paused; rolling for long.
+  - series: valkey_cluster_available{namespace="a", name="down"}
+    values: 0x1500
+  - series: valkey_cluster_available{namespace="a", name="asleep"}
+    values: 0x1500
+  - series: valkey_cluster_hibernated{namespace="a", name="asleep"}
+    values: 1x1500
+  - series: valkey_cluster_available{namespace="a", name="paused"}
+    values: 0x1500
+  - series: valkey_cluster_paused{namespace="a", name="paused"}
+    values: 1x1500
+  - series: valkey_cluster_ready{namespace="a", name="rolling"}
+    values: 0x1500
+  # The same name elsewhere is another Valkey.
+  - series: valkey_cluster_hibernated{namespace="b", name="rolling"}
+    values: 1x1500
+  - series: valkey_reshard_failures_total{namespace="a", name="rolling"}
+    values: 0+1x1500
+  - series: controller_runtime_reconcile_total{controller="valkey", result="error"}
+    values: 0+5x1500
+  - series: controller_runtime_reconcile_total{controller="valkey", result="success"}
+    values: 0+5x1500
+  - series: controller_runtime_reconcile_errors_total{controller="valkey"}
+    values: 0+5x1500
+  - series: workqueue_depth{controller="valkey", name="valkey", priority="0"}
+    values: 8x1500
+  - series: workqueue_depth{controller="valkey", name="valkey", priority="-100"}
+    values: 8x1500
+  alert_rule_test:
+  - alertname: ValkeyUnavailable
+    eval_time: 4m
+  - alertname: ValkeyUnavailable
+    eval_time: 6m
+    exp_alerts:
+    - exp_labels: {severity: critical, namespace: a, name: down}
+      exp_annotations:
+        summary: Valkey a/down is unavailable
+        description: >-
+          A node of Valkey a/down is unreachable, or some hash slots have no
+          owner, for 5 minutes. The Available condition says which.
+  - alertname: ValkeyNotReady
+    eval_time: 30m
+  - alertname: ValkeyOperatorDown
+    eval_time: 30m
+  promql_expr_test:
+  - expr: count by (alertname) (ALERTS{alertstate="firing"})
+    eval_time: 61m
+    exp_samples:
+    - {labels: '{alertname="ValkeyUnavailable"}', value: 1}
+    - {labels: '{alertname="ValkeyNotReady"}', value: 1}
+    - {labels: '{alertname="ValkeyReshardFailing"}', value: 1}
+    - {labels: '{alertname="ValkeyOperatorReconcileErrors"}', value: 1}
+    - {labels: '{alertname="ValkeyOperatorQueueBacklog"}', value: 1}
+  - expr: count(ALERTS{alertname="ValkeyPaused", alertstate="firing"})
+    eval_time: 1441m
+    exp_samples:
+    - {labels: '{}', value: 1}
+- interval: 1m
+  input_series:
+  - series: up{job="something-else"}
+    values: 1x60
+  promql_expr_test:
+  - expr: count by (alertname) (ALERTS{alertstate="firing"})
+    eval_time: 16m
+    exp_samples:
+    - {labels: '{alertname="ValkeyOperatorDown"}', value: 1}

@@ -412,6 +412,7 @@ func (r *ValkeyReconciler) runSurgeStep(ctx context.Context, valkey *hyperv1.Val
 			return ctrl.Result{}, fmt.Errorf("failing over to %s: %w", step.node.Name, err)
 		}
 		r.failovers.set(valkey, step.node.Name)
+		countFailover(valkey, failoverRollout)
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Failover", "Rollout", "%s",
 			fmt.Sprintf("Failing over to %s", step.node.Name))
 	case surgeForget:

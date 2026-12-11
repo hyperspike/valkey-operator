@@ -1,0 +1,245 @@
+package controller
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/resources"
+)
+
+// A new operator, or new default images, can change the pod template of every
+// Valkey at once. Each cluster's own rollout is safe, but all of them
+// together are a lot of failovers, syncs and surge pods in one moment, and if
+// the new template is broken it breaks everything.
+//
+// So such a change is admitted to a few Valkeys at a time
+// (maxConcurrentUpgrades). The others keep the template they have, and serve
+// their spec with it, until a place is free. A Valkey gives its place back
+// once its rollout is done and it is healthy: one that the upgrade breaks
+// keeps it, and the upgrade goes no further.
+//
+// A change the user made is never held back, also not one made while the
+// upgrade waits: it may be the repair of a broken cluster. It takes the
+// operator's change along.
+//
+// Everything this needs to know is in annotations on the StatefulSets, so it
+// survives the restart that an upgrade is.
+const (
+	// operatorAnnotation is the operator (see operatorID) the pod template
+	// is from.
+	operatorAnnotation = "hyperspike.io/operator"
+	// pendingUpgradeAnnotation is the operator and the hash of the pod
+	// template that waits for a place. A template with another hash is one
+	// the user changed since.
+	pendingUpgradeAnnotation = "hyperspike.io/pending-upgrade"
+	// upgradingAnnotation marks a StatefulSet that holds a place.
+	upgradingAnnotation = "hyperspike.io/upgrading"
+)
+
+// ConditionUpgradePending is True while a change of the operator's own to the
+// pods waits. It is absent otherwise.
+const ConditionUpgradePending = "UpgradePending"
+
+// upgradePoll is how soon a waiting Valkey looks for a free place again.
+const upgradePoll = 30 * time.Second
+
+// operatorID names this operator as far as the pod templates it writes go:
+// its version, and a hash of that and the default images.
+func (r *ValkeyReconciler) operatorID() string {
+	c := r.GlobalConfig
+	return c.OperatorVersion + "/" + shortHash([]byte(c.OperatorVersion+"\n"+c.ValkeyImage+"\n"+c.SidecarImage))
+}
+
+func shortHash(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:6])
+}
+
+// operatorVersion is the version in an operatorID.
+func operatorVersion(id string) string {
+	i := strings.LastIndex(id, "/")
+	return id[:max(i, 0)]
+}
+
+// admitTemplate decides whether the new pod template may be applied now. It
+// returns the annotations to apply with the StatefulSet either way, and, if
+// the template has to wait, why.
+//
+// The caller holds r.upgrades until the StatefulSet is applied, so that two
+// reconciles can't take the same place.
+func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Valkey, existing *appsv1.StatefulSet, desired *corev1.PodTemplateSpec) (annotations map[string]string, wait string, err error) {
+	id := r.operatorID()
+	now := map[string]string{operatorAnnotation: id}
+	if r.GlobalConfig.MaxConcurrentUpgrades < 1 || existing.Annotations[operatorAnnotation] == id {
+		return now, "", nil
+	}
+	b, err := json.Marshal(desired)
+	if err != nil {
+		return nil, "", err
+	}
+	pending := id + "/" + shortHash(b)
+	if last, ok := strings.CutPrefix(existing.Annotations[pendingUpgradeAnnotation], id+"/"); ok {
+		if last != shortHash(b) {
+			return now, "", nil
+		}
+	} else if seen := valkey.Status.ObservedGeneration; seen != 0 && seen != valkey.Generation {
+		// Edited while no operator ran.
+		return now, "", nil
+	}
+
+	now[upgradingAnnotation] = "true"
+	if rolloutHeld(existing) || existing.Status.UpdateRevision != existing.Status.CurrentRevision {
+		// Its pods are being replaced as it is. (A scale replaces none, so
+		// statefulSetRolling would say too much here.)
+		return now, "", nil
+	}
+	later := map[string]string{pendingUpgradeAnnotation: pending}
+	if from, ok := existing.Annotations[operatorAnnotation]; ok {
+		later[operatorAnnotation] = from
+	}
+	if !valkey.Status.Ready && !pullSecretTwice(&existing.Spec.Template) {
+		if !gatedRollout(valkey) {
+			// Nothing to lose, and the new template may be what it needs.
+			return now, "", nil
+		}
+		// Its rollout could not start before it is healthy.
+		return later, "waiting until the cluster is healthy", nil
+	}
+	if pullSecretTwice(&existing.Spec.Template) {
+		// The template it has can't be applied again as it is.
+		return now, "", nil
+	}
+	busy, err := r.upgrading(ctx, valkey)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(busy) >= r.GlobalConfig.MaxConcurrentUpgrades {
+		return later, "waiting for " + strings.Join(busy, ", "), nil
+	}
+	return now, "", nil
+}
+
+// pullSecretTwice reports whether a template lists an image pull secret more
+// than once: operators that wrote it with Create could, but the API server
+// refuses to apply it.
+func pullSecretTwice(t *corev1.PodTemplateSpec) bool {
+	seen := map[string]bool{}
+	for _, s := range t.Spec.ImagePullSecrets {
+		if seen[s.Name] {
+			return true
+		}
+		seen[s.Name] = true
+	}
+	return false
+}
+
+// upgrading lists the other Valkeys that hold a place. Those that can't move
+// on because the user stopped them (paused, hibernating) don't count.
+func (r *ValkeyReconciler) upgrading(ctx context.Context, self *hyperv1.Valkey) ([]string, error) {
+	namespaces := r.GlobalConfig.WatchNamespaces
+	if len(namespaces) == 0 {
+		namespaces = []string{metav1.NamespaceAll}
+	}
+	var out []string
+	for _, ns := range namespaces {
+		list := &appsv1.StatefulSetList{}
+		// Read live: it has to show what another reconcile just applied.
+		if err := r.List(ctx, list, client.InNamespace(ns), client.MatchingLabelsSelector{Selector: managedByLabel}); err != nil {
+			return nil, fmt.Errorf("listing the StatefulSets that are being upgraded: %w", err)
+		}
+		for i := range list.Items {
+			sts := &list.Items[i]
+			if sts.Annotations[upgradingAnnotation] == "" || metav1.IsControlledBy(sts, self) ||
+				sts.DeletionTimestamp != nil || ptr.Deref(sts.Spec.Replicas, 1) == 0 {
+				continue
+			}
+			key := client.ObjectKeyFromObject(sts)
+			other := &hyperv1.Valkey{}
+			if err := r.Get(ctx, key, other); client.IgnoreNotFound(err) != nil {
+				return nil, err
+			} else if err != nil || paused(other) {
+				continue
+			}
+			out = append(out, key.String())
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// settledAnnotations are the annotations of a StatefulSet whose pod template
+// needs no change. It keeps its place until its rollout is done.
+func (r *ValkeyReconciler) settledAnnotations(ctx context.Context, valkey *hyperv1.Valkey, existing *appsv1.StatefulSet) (map[string]string, error) {
+	out := map[string]string{operatorAnnotation: r.operatorID()}
+	if existing.Annotations[upgradingAnnotation] == "" {
+		return out, nil
+	}
+	done := valkey.Status.Ready && !rolloutHeld(existing) && !statefulSetRolling(existing) &&
+		existing.Status.ReadyReplicas >= ptr.Deref(existing.Spec.Replicas, 1)
+	if done && !valkey.Spec.Standalone {
+		surging, err := r.surgeInProgress(ctx, valkey)
+		if err != nil {
+			return nil, err
+		}
+		done = !surging
+	}
+	if !done {
+		out[upgradingAnnotation] = existing.Annotations[upgradingAnnotation]
+	}
+	return out, nil
+}
+
+// rolloutHeld reports whether the partition still holds a rollout back.
+func rolloutHeld(sts *appsv1.StatefulSet) bool {
+	ru := sts.Spec.UpdateStrategy.RollingUpdate
+	return ru != nil && ptr.Deref(ru.Partition, 0) > 0
+}
+
+// setUpgradePending records why the operator's change waits, or that it
+// doesn't.
+func (r *ValkeyReconciler) setUpgradePending(valkey *hyperv1.Valkey, wait string) {
+	if wait == "" {
+		meta.RemoveStatusCondition(&valkey.Status.Conditions, ConditionUpgradePending)
+		return
+	}
+	was := meta.IsStatusConditionTrue(valkey.Status.Conditions, ConditionUpgradePending)
+	meta.SetStatusCondition(&valkey.Status.Conditions, metav1.Condition{
+		Type:               ConditionUpgradePending,
+		Status:             metav1.ConditionTrue,
+		Reason:             "Waiting",
+		Message:            "the pods will be replaced for the new operator version or default images: " + wait,
+		ObservedGeneration: valkey.Generation,
+	})
+	if !was {
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "UpgradePending", "Upgrade", "%s",
+			"Keeping the pods for now; the new operator's changes to them are rolled out a few Valkeys at a time")
+	}
+}
+
+// recordWorkload puts what the pods are made from into the status.
+func recordWorkload(valkey *hyperv1.Valkey, sts *appsv1.StatefulSet) {
+	w := &hyperv1.WorkloadStatus{OperatorVersion: operatorVersion(sts.Annotations[operatorAnnotation])}
+	for _, c := range sts.Spec.Template.Spec.Containers {
+		switch c.Name {
+		case resources.Valkey:
+			w.ValkeyImage = c.Image
+		case resources.Metrics:
+			w.ExporterImage = c.Image
+		}
+	}
+	valkey.Status.Workload = w
+}

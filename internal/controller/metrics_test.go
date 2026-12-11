@@ -1,0 +1,107 @@
+package controller
+
+import (
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	appsv1 "k8s.io/api/apps/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
+
+	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/cluster"
+)
+
+func TestValkeyMetrics(t *testing.T) {
+	key := types.NamespacedName{Namespace: "metrics", Name: "vk"}
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}
+	vk.Status.Ready = true
+	// Rolling: available, not ready.
+	setStandardConditions(vk, &statusTracker{progressing: &metav1.Condition{Reason: "RollingOut"}}, nil)
+	vk.Status.SlotMigration = &hyperv1.SlotMigrationStatus{StartedAt: ptr.To(metav1.NewTime(time.Now().Add(-time.Minute)))}
+	recordValkeyMetrics(vk)
+	recordSlotsAssigned(vk, &cluster.Snapshot{Nodes: []*cluster.Node{
+		{Connected: true, SlotsAssigned: 16384}, {Connected: true, SlotsAssigned: 100}, {SlotsAssigned: 0}}})
+	countFailover(vk, failoverRollout)
+	observeMigration(vk, vk.Status.SlotMigration)
+	observeMigration(vk, &hyperv1.SlotMigrationStatus{})
+
+	gauge := func(m interface {
+		valkeyVec
+	}) float64 {
+		t.Helper()
+		return testutil.ToFloat64(m)
+	}
+	for name, tc := range map[string]struct {
+		got, want float64
+	}{
+		"ready":     {gauge(valkeyReady), 0},
+		"available": {gauge(valkeyAvailable), 1},
+		"in flight": {gauge(valkeyReshardInFlight), 1},
+		"slots":     {gauge(valkeySlotsAssigned), 100},
+		"failovers": {gauge(valkeyFailovers), 1},
+		"durations": {float64(testutil.CollectAndCount(valkeyReshardDuration)), 1},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s = %v, want %v", name, tc.got, tc.want)
+		}
+	}
+
+	// No node to ask is no news about the slots.
+	recordSlotsAssigned(vk, &cluster.Snapshot{Nodes: []*cluster.Node{{}}})
+	if got := gauge(valkeySlotsAssigned); got != 100 {
+		t.Errorf("slots = %v after no node answered", got)
+	}
+
+	deleteValkeyMetrics(key)
+	for _, m := range valkeyMetrics() {
+		if n := testutil.CollectAndCount(m); n != 0 {
+			t.Errorf("%d series of a deleted Valkey are left", n)
+		}
+	}
+}
+
+func TestPodsToRoll(t *testing.T) {
+	sts := &appsv1.StatefulSet{Spec: appsv1.StatefulSetSpec{Replicas: ptr.To(int32(6))}}
+	sts.Status = appsv1.StatefulSetStatus{CurrentRevision: "a", UpdateRevision: "b", UpdatedReplicas: 2}
+	if got := podsToRoll(sts); got != 4 {
+		t.Errorf("rolling: %d", got)
+	}
+	// A scale up is no rollout.
+	sts.Status = appsv1.StatefulSetStatus{CurrentRevision: "a", UpdateRevision: "a", UpdatedReplicas: 2}
+	if got := podsToRoll(sts); got != 0 {
+		t.Errorf("settled: %d", got)
+	}
+}
+
+// The shipped alerts only use metrics the operator exports.
+func TestAlertMetricsExist(t *testing.T) {
+	rules, err := os.ReadFile(filepath.Join("..", "..", "config", "prometheus", "rules.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.ReadFile("metrics.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := regexp.MustCompile(`\bvalkey_[a-z_]+`).FindAllString(string(rules), -1)
+	if len(found) == 0 {
+		t.Fatal("no metric in the rules")
+	}
+	for _, name := range found {
+		if !strings.Contains(string(src), `"`+name+`"`) {
+			t.Errorf("rules.yaml uses %s, which metrics.go doesn't define", name)
+		}
+	}
+	problems, err := testutil.GatherAndLint(metrics.Registry, "valkey_cluster_ready", "valkey_failovers_total", "valkey_reshard_duration_seconds")
+	if err != nil || len(problems) > 0 {
+		t.Errorf("%v, %v", problems, err)
+	}
+}

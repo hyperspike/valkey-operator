@@ -13,6 +13,9 @@ spec:
     - path: /metrics
       port: https # the metrics Service's port name
       scheme: https
+      # The namespace label of the valkey_ metrics is the Valkey's, not the
+      # operator's.
+      honorLabels: true
       # The manager checks this token with TokenReview and SubjectAccessReview:
       # bind the metrics-reader ClusterRole to Prometheus's service account.
       bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token

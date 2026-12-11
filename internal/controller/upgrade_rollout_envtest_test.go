@@ -1,0 +1,198 @@
+//go:build integration
+// +build integration
+
+package controller
+
+import (
+	"context"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	globalcfg "hyperspike.io/valkey-operator/cfg"
+)
+
+// The audit's item 3.10: what a new operator changes about the pods reaches
+// the Valkeys one after the other, not all at once.
+var _ = Describe("An operator upgrade that changes the pod template", func() {
+	ctx := context.Background()
+
+	operator := func(version, image string) *ValkeyReconciler {
+		return &ValkeyReconciler{
+			Client: client.WithFieldOwner(k8sClient, fieldManager), Scheme: k8sClient.Scheme(),
+			Recorder: events.NewFakeRecorder(100),
+			GlobalConfig: &globalcfg.Config{OperatorVersion: version, ValkeyImage: image, SidecarImage: "sidecar:1",
+				Nodes: 3, MaxConcurrentUpgrades: 1},
+		}
+	}
+	get := func(name string) *appsv1.StatefulSet {
+		GinkgoHelper()
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: "default", Name: name}, sts)).To(Succeed())
+		return sts
+	}
+	image := func(name string) string {
+		GinkgoHelper()
+		return get(name).Spec.Template.Spec.Containers[0].Image
+	}
+	// settle plays the StatefulSet controller (and advanceRollout) to the end
+	// of a rollout.
+	settle := func(name string) {
+		GinkgoHelper()
+		sts := get(name)
+		Expect(operator("", "").setPartition(ctx, sts, 0)).To(Succeed())
+		sts = get(name)
+		n := *sts.Spec.Replicas
+		sts.Status = appsv1.StatefulSetStatus{ObservedGeneration: sts.Generation, Replicas: n, ReadyReplicas: n,
+			UpdatedReplicas: n, CurrentReplicas: n, CurrentRevision: "r", UpdateRevision: "r"}
+		Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
+	}
+	// reconcile applies the StatefulSet as a reconcile of v would.
+	reconcile := func(r *ValkeyReconciler, v *hyperv1.Valkey) *metav1.Condition {
+		GinkgoHelper()
+		Expect(r.reconcileStatefulSet(ctx, v, false)).To(Succeed())
+		return meta.FindStatusCondition(v.Status.Conditions, ConditionUpgradePending)
+	}
+	// running creates a healthy Valkey that the old operator manages.
+	running := func(name string, spec hyperv1.ValkeySpec) *hyperv1.Valkey {
+		GinkgoHelper()
+		v := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}, Spec: spec}
+		Expect(k8sClient.Create(ctx, v)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, v))).To(Succeed())
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &appsv1.StatefulSet{ObjectMeta: v.ObjectMeta}))).To(Succeed())
+		})
+		v.Spec.AnonymousAuth = true
+		Expect(reconcile(operator("v1", "valkey:1"), v)).To(BeNil())
+		settle(name)
+		v.Status.Ready, v.Status.ObservedGeneration = true, v.Generation
+		return v
+	}
+
+	It("is admitted to one Valkey at a time", func() {
+		a, b := running("vk-up-a", hyperv1.ValkeySpec{Shards: 3}), running("vk-up-b", hyperv1.ValkeySpec{Shards: 3})
+		Expect(b.Status.Workload).To(Equal(&hyperv1.WorkloadStatus{OperatorVersion: "v1", ValkeyImage: "valkey:1"}))
+		next := operator("v2", "valkey:2")
+
+		Expect(reconcile(next, a)).To(BeNil())
+		Expect(image(a.Name)).To(Equal("valkey:2"))
+		Expect(*get(a.Name).Spec.UpdateStrategy.RollingUpdate.Partition).To(Equal(int32(3)))
+		Expect(a.Status.Workload.OperatorVersion).To(Equal("v2"))
+
+		// b keeps its pods, and says why. Looking again changes nothing.
+		before := get(b.Name)
+		cond := reconcile(next, b)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Message).To(ContainSubstring("default/vk-up-a"))
+		Expect(get(b.Name).Generation).To(Equal(before.Generation))
+		Expect(b.Status.Workload).To(Equal(&hyperv1.WorkloadStatus{OperatorVersion: "v1", ValkeyImage: "valkey:1"}))
+		waiting := get(b.Name).ResourceVersion
+		Expect(reconcile(next, b)).NotTo(BeNil())
+		Expect(get(b.Name).ResourceVersion).To(Equal(waiting))
+
+		// A scale isn't a reason to take the new template early.
+		b.Spec.Shards = 4
+		Expect(reconcile(next, b)).NotTo(BeNil())
+		Expect(*get(b.Name).Spec.Replicas).To(Equal(int32(4)))
+		Expect(image(b.Name)).To(Equal("valkey:1"))
+
+		// a is rolled but not healthy: the upgrade stops there.
+		settle(a.Name)
+		a.Status.Ready = false
+		Expect(reconcile(next, a)).To(BeNil())
+		Expect(reconcile(next, b)).NotTo(BeNil())
+
+		// Healthy again, it makes way.
+		a.Status.Ready = true
+		Expect(reconcile(next, a)).To(BeNil())
+		Expect(get(a.Name).Annotations).NotTo(HaveKey(upgradingAnnotation))
+		Expect(reconcile(next, b)).To(BeNil())
+		Expect(image(b.Name)).To(Equal("valkey:2"))
+		Expect(get(b.Name).Annotations).NotTo(HaveKey(pendingUpgradeAnnotation))
+	})
+
+	It("never holds back a change of the user's", func() {
+		a, b := running("vk-user-a", hyperv1.ValkeySpec{Shards: 3}), running("vk-user-b", hyperv1.ValkeySpec{Shards: 3})
+		c := running("vk-user-c", hyperv1.ValkeySpec{Shards: 3})
+		next := operator("v2", "valkey:2")
+		Expect(reconcile(next, a)).To(BeNil())
+		Expect(reconcile(next, b)).NotTo(BeNil())
+
+		// While it waits, and behind a Valkey that never finishes.
+		b.Spec.NodeSelector = map[string]string{"pool": "db"}
+		Expect(reconcile(next, b)).To(BeNil())
+		Expect(image(b.Name)).To(Equal("valkey:2"))
+		Expect(get(b.Name).Annotations).NotTo(HaveKey(upgradingAnnotation), "it took no place")
+
+		// Edited while no operator ran.
+		c.Generation = c.Status.ObservedGeneration + 1
+		c.Spec.Image = "valkey:mine"
+		Expect(reconcile(next, c)).To(BeNil())
+		Expect(image(c.Name)).To(Equal("valkey:mine"))
+
+		// Repairing the one the upgrade broke gives its place back.
+		a.Spec.Image = "valkey:fixed"
+		Expect(reconcile(next, a)).To(BeNil())
+		Expect(get(a.Name).Annotations).NotTo(HaveKey(upgradingAnnotation))
+	})
+
+	It("passes over a Valkey that is paused, hibernating or pins what changed", func() {
+		a, b := running("vk-pass-a", hyperv1.ValkeySpec{Shards: 3}), running("vk-pass-b", hyperv1.ValkeySpec{Shards: 3})
+		pinned := running("vk-pass-pinned", hyperv1.ValkeySpec{Shards: 3, Image: "valkey:mine"})
+		next := operator("v2", "valkey:2")
+		Expect(reconcile(next, a)).To(BeNil())
+		generation := get(pinned.Name).Generation
+		Expect(reconcile(next, pinned)).To(BeNil())
+		Expect(get(pinned.Name).Generation).To(Equal(generation))
+
+		Expect(reconcile(next, b)).NotTo(BeNil())
+		busy, err := next.upgrading(ctx, b)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(busy).To(Equal([]string{"default/vk-pass-a"}))
+		live := &hyperv1.Valkey{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(a), live)).To(Succeed())
+		live.Annotations = map[string]string{PausedAnnotation: "true"}
+		Expect(k8sClient.Update(ctx, live)).To(Succeed())
+		Expect(next.upgrading(ctx, b)).To(BeEmpty())
+	})
+
+	It("waits for an unhealthy cluster, but not for a lone server", func() {
+		a := running("vk-sick", hyperv1.ValkeySpec{Shards: 3})
+		lone := running("vk-sick-lone", hyperv1.ValkeySpec{Shards: 1, Standalone: true})
+		a.Status.Ready, lone.Status.Ready = false, false
+		next := operator("v2", "valkey:2")
+		Expect(reconcile(next, a).Message).To(ContainSubstring("healthy"))
+		Expect(reconcile(next, lone)).To(BeNil())
+		Expect(image(lone.Name)).To(Equal("valkey:2"))
+	})
+
+	// An older operator recorded nothing: neither on the StatefulSet nor, up
+	// to v0.3.1, in observedGeneration.
+	It("holds back what an operator that recorded nothing left", func() {
+		a, b := running("vk-old-a", hyperv1.ValkeySpec{Shards: 3}), running("vk-old-b", hyperv1.ValkeySpec{Shards: 3})
+		for _, v := range []*hyperv1.Valkey{a, b} {
+			v.Status.ObservedGeneration = 0
+			sts := get(v.Name)
+			sts.Annotations, sts.ManagedFields = nil, nil
+			Expect(k8sClient.Update(ctx, sts, client.FieldOwner("manager"))).To(Succeed())
+		}
+		next := operator("v2", "valkey:2")
+		Expect(reconcile(next, a)).To(BeNil())
+		Expect(reconcile(next, b)).NotTo(BeNil())
+		Expect(b.Status.Workload.OperatorVersion).To(BeEmpty())
+	})
+
+	It("rolls a template that can't be applied again as it is", func() {
+		v := running("vk-up-twice", hyperv1.ValkeySpec{Shards: 3})
+		t := &corev1.PodTemplateSpec{Spec: corev1.PodSpec{ImagePullSecrets: []corev1.LocalObjectReference{{Name: "a"}, {Name: "a"}}}}
+		Expect(pullSecretTwice(t)).To(BeTrue())
+		Expect(pullSecretTwice(&get(v.Name).Spec.Template)).To(BeFalse())
+	})
+})

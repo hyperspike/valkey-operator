@@ -42,6 +42,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -109,6 +110,9 @@ type ValkeyReconciler struct {
 	failovers failoverTracker
 	// nodeProbes throttles the status.nodes probes (see refreshNodeStatus).
 	nodeProbes nodeProbeTracker
+	// upgrades is held while a pod template change is admitted and applied
+	// (see admitTemplate).
+	upgrades sync.Mutex
 	// dial replaces the connections to the nodes in tests.
 	dial cluster.Dialer
 }
@@ -156,10 +160,17 @@ type zoneEntry struct {
 func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	valkey := &hyperv1.Valkey{}
 	if err := r.Get(ctx, req.NamespacedName, valkey); err != nil {
+		if apierrors.IsNotFound(err) {
+			deleteValkeyMetrics(req.NamespacedName)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	ctx, scope := newScope(ctx, valkey)
 	defer scope.close()
+	if paused, err := r.reconcilePause(ctx, valkey); err != nil || paused {
+		recordValkeyMetrics(valkey)
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
 	if err := r.validateValkeySpec(valkey); err != nil {
 		// Retrying cannot fix a spec: wait for the next edit.
 		scope.status.invalid = err.Error()

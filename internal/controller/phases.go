@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -279,7 +280,13 @@ func (r *ValkeyReconciler) workloadPhase(ctx context.Context, s *scope) (ctrl.Re
 			return r.waitUnready(ctx, s.valkey, err)
 		}
 	}
-	return ctrl.Result{}, r.upsertStatefulSet(ctx, s.valkey)
+	if err := r.upsertStatefulSet(ctx, s.valkey); err != nil {
+		return ctrl.Result{}, err
+	}
+	if meta.IsStatusConditionTrue(s.valkey.Status.Conditions, ConditionUpgradePending) {
+		return ctrl.Result{RequeueAfter: upgradePoll}, nil
+	}
+	return ctrl.Result{}, nil
 }
 
 // surge moves a rollout through temporary surge pods one step further.

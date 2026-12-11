@@ -198,6 +198,7 @@ func main() {
 		setupLog.Error(err, "unable to load the operator configuration")
 		os.Exit(1)
 	}
+	config.OperatorVersion = Version
 
 	if err = (&controller.ValkeyReconciler{
 		Client:       mgr.GetClient(),

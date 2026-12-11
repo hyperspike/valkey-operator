@@ -588,7 +588,8 @@ type ValkeyStatus struct {
 
 	// Conditions are the Valkey's standard conditions (Ready, Available,
 	// Progressing, Degraded) and the feature conditions (PersistenceApplied,
-	// Hibernated, StorageSynced, PVCRetentionPolicyApplied).
+	// Hibernated, Paused, UpgradePending, StorageSynced,
+	// PVCRetentionPolicyApplied).
 	// +optional
 	// +listType=map
 	// +listMapKey=type
@@ -619,6 +620,12 @@ type ValkeyStatus struct {
 	// slots in the background).
 	// +optional
 	SlotMigration *SlotMigrationStatus `json:"slotMigration,omitempty"`
+
+	// Workload is what the pods are made from. After an operator upgrade it
+	// shows which Valkeys have moved to the new version and images, and which
+	// still wait (the UpgradePending condition).
+	// +optional
+	Workload *WorkloadStatus `json:"workload,omitempty"`
 
 	// NetworkPolicy is the type of the network policy the operator last
 	// applied, so it can delete it when the type changes or the policy is
@@ -679,6 +686,21 @@ type NodeStatus struct {
 	Zone string `json:"zone,omitempty"`
 }
 
+// WorkloadStatus describes the pod template of the Valkey's StatefulSet.
+// While a rollout is in progress, some pods still run an older one.
+type WorkloadStatus struct {
+	// OperatorVersion is the version of the operator the pod template is
+	// from. It is empty when that operator did not record it.
+	// +optional
+	OperatorVersion string `json:"operatorVersion,omitempty"`
+	// ValkeyImage is the image of the Valkey server.
+	// +optional
+	ValkeyImage string `json:"valkeyImage,omitempty"`
+	// ExporterImage is the image of the metrics exporter, when there is one.
+	// +optional
+	ExporterImage string `json:"exporterImage,omitempty"`
+}
+
 // SlotMigrationStatus is a running slot migration.
 type SlotMigrationStatus struct {
 	// Name is the migration's name in the source's CLUSTER
@@ -690,6 +712,9 @@ type SlotMigrationStatus struct {
 	Target string `json:"target"`
 	// Slots is how many slots move.
 	Slots int32 `json:"slots"`
+	// StartedAt is when the operator started the migration.
+	// +optional
+	StartedAt *metav1.Time `json:"startedAt,omitempty"`
 }
 
 // PersistenceSwitchStatus tracks a persistence change across reconciles.

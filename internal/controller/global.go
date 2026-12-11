@@ -644,6 +644,7 @@ func (r *ValkeyReconciler) reconcileHomeForeign(ctx context.Context, valkey *hyp
 			return fmt.Errorf("taking over the shard of %s's primary: %w", n.Name, err)
 		}
 		acted++
+		countFailover(valkey, failoverPromotion)
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "Failover", "Takeover", "%s",
 			fmt.Sprintf("%s took over its shard from a failing primary of another member (home epoch %d)", n.Name, g.epoch()))
 	}
@@ -652,6 +653,11 @@ func (r *ValkeyReconciler) reconcileHomeForeign(ctx context.Context, valkey *hyp
 			return fmt.Errorf("failing shard back to %s: %w", n.Name, err)
 		}
 		acted++
+		if promoting {
+			countFailover(valkey, failoverPromotion)
+		} else {
+			countFailover(valkey, failoverPlacement)
+		}
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Failover", "Failover", "%s",
 			fmt.Sprintf("Failing the shard of %s back to the home member", n.Name))
 	}
@@ -1185,6 +1191,7 @@ func (r *ValkeyReconciler) reconcileSpread(ctx context.Context, valkey *hyperv1.
 		if err := n.Failover(ctx); err != nil {
 			return fmt.Errorf("moving the shard of %s back to member %s: %w", n.Name, g.member, err)
 		}
+		countFailover(valkey, failoverPlacement)
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Failover", "Failover", "%s",
 			fmt.Sprintf("Moving the shard %s replicates back to it: it belongs to member %s", n.Name, g.member))
 	}

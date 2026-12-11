@@ -61,11 +61,14 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	existing := &appsv1.StatefulSet{}
 	if err := r.Get(ctx, client.ObjectKeyFromObject(sts), existing); apierrors.IsNotFound(err) {
 		sessionFrom(ctx).changed()
+		sts.Annotations = map[string]string{operatorAnnotation: r.operatorID()}
+		recordWorkload(valkey, sts)
 		_, err := r.applyChild(ctx, valkey, sts)
 		return err
 	} else if err != nil {
 		return err
 	}
+	valkeyRolloutPods.WithLabelValues(valkey.Namespace, valkey.Name).Set(float64(podsToRoll(existing)))
 	if err := r.checkStorageSpec(ctx, valkey, existing); err != nil {
 		return err
 	}
@@ -84,11 +87,28 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	if err != nil {
 		return err
 	}
+	wait := ""
 	if equality.Semantic.DeepEqual(stored.Spec.Template, existing.Spec.Template) {
 		sts = quiet
-	} else if gatedRollout(valkey) {
-		sts.Spec.UpdateStrategy = holdAll(existing)
+		if sts.Annotations, err = r.settledAnnotations(ctx, valkey, existing); err != nil {
+			return err
+		}
+	} else {
+		r.upgrades.Lock()
+		defer r.upgrades.Unlock()
+		if sts.Annotations, wait, err = r.admitTemplate(ctx, valkey, existing, &quiet.Spec.Template); err != nil {
+			return err
+		}
+		switch {
+		case wait != "":
+			sts.Spec.Template = *existing.Spec.Template.DeepCopy()
+			stored.Spec.Template = existing.Spec.Template
+		case gatedRollout(valkey):
+			sts.Spec.UpdateStrategy = holdAll(existing)
+		}
 	}
+	r.setUpgradePending(valkey, wait)
+	recordWorkload(valkey, sts)
 	r.setRetentionPolicyCondition(valkey, equality.Semantic.DeepEqual(
 		resources.NormalizeRetentionPolicy(stored.Spec.PersistentVolumeClaimRetentionPolicy),
 		resources.NormalizeRetentionPolicy(sts.Spec.PersistentVolumeClaimRetentionPolicy)))

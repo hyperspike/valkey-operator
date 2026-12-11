@@ -88,5 +88,12 @@ func applyConfigData(config *cfg.Config, data map[string]string) error {
 		}
 		config.NodeStatusRefresh = d
 	}
+	if v := data["maxConcurrentUpgrades"]; v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return fmt.Errorf("maxConcurrentUpgrades must be a non-negative integer, got %q", v)
+		}
+		config.MaxConcurrentUpgrades = n
+	}
 	return nil
 }

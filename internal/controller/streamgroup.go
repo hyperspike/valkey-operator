@@ -50,6 +50,7 @@ const (
 	reasonStreamGroupReady    = "Reconciled"
 	reasonValkeyNotFound      = "ValkeyNotFound"
 	reasonValkeyNotReady      = "ValkeyNotReady"
+	reasonValkeyPaused        = "ValkeyPaused"
 	reasonConnectFailed       = "ConnectFailed"
 	reasonGroupNotFound       = "GroupNotFound"
 	reasonReapFailed          = "ReapFailed"
@@ -170,6 +171,9 @@ func (r *ValkeyStreamGroupReconciler) reconcileGroup(ctx context.Context, sg *hy
 			return retry, notReady(reasonValkeyNotFound, "Valkey %s not found", sg.Spec.ValkeyRef.Name), nil
 		}
 		return retry, notReady(reasonValkeyNotFound, "getting Valkey %s: %v", sg.Spec.ValkeyRef.Name, err), err
+	}
+	if paused(valkey) {
+		return retry, notReady(reasonValkeyPaused, "Valkey %s is paused", valkey.Name), nil
 	}
 	if !valkey.Status.Ready {
 		return retry, notReady(reasonValkeyNotReady, "Valkey %s is not ready", valkey.Name), nil
