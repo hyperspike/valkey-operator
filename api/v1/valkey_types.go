@@ -470,8 +470,8 @@ type ModuleConfig struct {
 	// nodes' container runtime must support image volumes too (containerd
 	// 2.1 or later, CRI-O 1.31 or later); with one that does not, the pods
 	// fail to start and their events say why. The module must be built for
-	// the Valkey version and CPU architecture the pods run. Changing it
-	// rolls the pods.
+	// the Valkey version and CPU architecture the pods run. Modules with an
+	// image load after those without one. Changing it rolls the pods.
 	// +optional
 	Image *ModuleImage `json:"image,omitempty"`
 }

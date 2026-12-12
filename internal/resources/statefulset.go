@@ -417,6 +417,8 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 //
 // With a password, valkey-server includes it from auth.conf (see auth.go)
 // rather than taking it on its command line.
+//
+// Modules with an image are loaded at the end of it (see moduleOptions).
 func Command(valkey *hyperv1.Valkey, global *Global) []string {
 	var cmd []string
 	if valkey.Spec.AnonymousAuth {
@@ -436,13 +438,12 @@ func Command(valkey *hyperv1.Valkey, global *Global) []string {
 		return globalLBCommand(valkey, global)
 	}
 	if global != nil {
-		return append(cmd, "--cluster-announce-hostname", "$(POD_NAME)."+global.LocalDomain)
-	}
-	if !valkey.Spec.Standalone && resolveEndpointType(valkey) == "hostname" {
+		cmd = append(cmd, "--cluster-announce-hostname", "$(POD_NAME)."+global.LocalDomain)
+	} else if !valkey.Spec.Standalone && resolveEndpointType(valkey) == "hostname" {
 		cmd = append(cmd, "--cluster-announce-hostname",
 			fmt.Sprintf("$(POD_NAME).%s-headless.%s.svc.%s", valkey.Name, valkey.Namespace, ClusterDomain(valkey)))
 	}
-	return cmd
+	return append(cmd, moduleOptions(valkey)...)
 }
 
 // globalLBCommand is the command of a member on network LoadBalancer: a
@@ -456,8 +457,13 @@ func globalLBCommand(valkey *hyperv1.Valkey, global *Global) []string {
 	if !valkey.Spec.AnonymousAuth {
 		auth = `--include ` + AuthConfPath
 	}
+	var modules strings.Builder
+	for _, opt := range moduleOptions(valkey) {
+		modules.WriteString(" " + shellQuote(opt))
+	}
 	script := `ip=""; f="` + GlobalLBMountPath + `/$POD_NAME"; if [ -r "$f" ]; then read -r ip < "$f" || true; fi; ` +
-		`set -- ` + ValkeyConfPath + ` ` + auth + ` --cluster-announce-hostname "$POD_NAME.` + global.LocalDomain + `"; ` +
+		`set -- ` + ValkeyConfPath + ` ` + auth + ` --cluster-announce-hostname "$POD_NAME.` + global.LocalDomain + `"` +
+		modules.String() + `; ` +
 		`if [ -n "$ip" ]; then set -- "$@" --cluster-announce-ip "$ip" --replica-announce-ip "$ip"; fi; ` +
 		`exec valkey-server "$@"`
 	return []string{"sh", "-c", script}
@@ -471,9 +477,11 @@ const (
 )
 
 // UserConfigHashAnnotation records a hash of the user-supplied parts of
-// valkey.conf (modules and extraConfig) on the pod template. valkey.conf is
-// mounted with subPath, so running pods never see a ConfigMap change; a new
-// hash rolls the pods instead.
+// valkey.conf (modules without an image, and extraConfig) on the pod
+// template. valkey.conf is mounted with subPath, so running pods never see a
+// ConfigMap change; a new hash rolls the pods instead. Modules with an image
+// are not hashed: they are in the pod template already, as image volumes and
+// on the command line.
 const UserConfigHashAnnotation = "hyperspike.io/user-config-hash"
 
 // UserConfigShapeAnnotation records on the StatefulSet the hash of the same
@@ -485,8 +493,9 @@ const UserConfigHashAnnotation = "hyperspike.io/user-config-hash"
 const UserConfigShapeAnnotation = "hyperspike.io/user-config-shape"
 
 // podAnnotations returns the StatefulSet pod template annotations. The config
-// hash is only set when modules or extraConfig are used, so clusters that use
-// neither keep an unchanged pod template across operator upgrades.
+// hash is only set when valkey.conf loads modules or extraConfig is used, so
+// clusters that do neither keep an unchanged pod template across operator
+// upgrades.
 func podAnnotations(valkey *hyperv1.Valkey) map[string]string {
 	a := annotations(valkey)
 	h := userConfigHash(valkey, valkey.Spec.ExtraConfig)
@@ -500,23 +509,19 @@ func podAnnotations(valkey *hyperv1.Valkey) map[string]string {
 	return a
 }
 
-// UserConfigShape is the value of UserConfigShapeAnnotation, or "" when the
-// Valkey has neither modules nor extraConfig.
+// UserConfigShape is the value of UserConfigShapeAnnotation, or "" when
+// valkey.conf loads no modules and extraConfig is empty.
 func UserConfigShape(valkey *hyperv1.Valkey) string {
 	return userConfigHash(valkey, withoutLiveValues(valkey.Spec.ExtraConfig))
 }
 
 func userConfigHash(valkey *hyperv1.Valkey, extra string) string {
-	if len(valkey.Spec.Modules) == 0 && valkey.Spec.ExtraConfig == "" {
+	if !confModules(valkey) && valkey.Spec.ExtraConfig == "" {
 		return ""
 	}
 	var b strings.Builder
-	if hasModuleImage(valkey) {
-		b.WriteString(moduleImageHashInput(valkey.Spec.Modules))
-	} else {
-		// Modules without images keep the encoding they had before images
-		// were supported, so upgrading the operator does not roll pods.
-		for _, m := range valkey.Spec.Modules {
+	for _, m := range valkey.Spec.Modules {
+		if m.Image == nil {
 			b.WriteString("module\x00" + m.Path + "\x00" + strings.Join(m.Args, "\x00") + "\x00")
 		}
 	}

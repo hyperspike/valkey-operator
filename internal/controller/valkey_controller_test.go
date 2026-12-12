@@ -29,10 +29,12 @@ import (
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -546,6 +548,17 @@ var _ = Describe("Valkey Controller", func() {
 			r := newReconciler()
 			valkey := &hyperspikeiov1.Valkey{}
 			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			if !serverServesImageVolumes() {
+				// The server would store the StatefulSet without the
+				// volumes: refused, before anything is written.
+				Expect(r.validateValkeySpec(valkey)).To(Succeed())
+				Expect(r.upsertStatefulSet(ctx, valkey)).To(MatchError(resources.ModuleImageUnsupportedMessage))
+				Expect(k8sClient.Get(ctx, nn, &appsv1.StatefulSet{})).To(Satisfy(errors.IsNotFound))
+				cond := meta.FindStatusCondition(valkey.Status.Conditions, ConditionModuleImagesSupported)
+				Expect(cond).NotTo(BeNil())
+				Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+				return
+			}
 			sts := upsert(r, valkey)
 
 			var vol *corev1.Volume
@@ -560,13 +573,15 @@ var _ = Describe("Valkey Controller", func() {
 			Expect(sts.Spec.Template.Spec.Containers[0].VolumeMounts).To(ContainElement(corev1.VolumeMount{
 				Name: "module-1", MountPath: "/valkey/modules/1", ReadOnly: true,
 			}))
+			// Loaded from the pod's own command line, not the shared valkey.conf.
+			Expect(sts.Spec.Template.Spec.Containers[0].Command).To(ContainElement("--loadmodule /valkey/modules/1/lib/bloom.so"))
 			generation := sts.Generation
 			Expect(upsert(r, valkey).Generation).To(Equal(generation), "idempotent")
 
-			hash := sts.Spec.Template.Annotations[resources.UserConfigHashAnnotation]
+			template := sts.Spec.Template.DeepCopy()
 			edit(valkey, func(s *hyperspikeiov1.ValkeySpec) { s.Modules[1].Image.Reference = "example.com/bloom:2" })
 			sts = upsert(r, valkey)
-			Expect(sts.Spec.Template.Annotations[resources.UserConfigHashAnnotation]).NotTo(Equal(hash))
+			Expect(equality.Semantic.DeepEqual(&sts.Spec.Template, template)).To(BeFalse(), "a new image changes the pod template")
 			Expect(sts.Spec.Template.Spec.Volumes).To(ContainElement(HaveField("VolumeSource.Image.Reference", "example.com/bloom:2")))
 		})
 
@@ -778,3 +793,15 @@ var _ = Describe("Valkey Controller", func() {
 		})
 	})
 })
+
+// serverServesImageVolumes reports whether the test API server serves image
+// volumes: on by default from Kubernetes 1.35.
+func serverServesImageVolumes() bool {
+	dc, err := discovery.NewDiscoveryClientForConfig(cfg)
+	Expect(err).NotTo(HaveOccurred())
+	v, err := dc.ServerVersion()
+	Expect(err).NotTo(HaveOccurred())
+	minor, err := strconv.Atoi(strings.TrimRight(v.Minor, "+"))
+	Expect(err).NotTo(HaveOccurred())
+	return v.Major != "1" || minor >= 35
+}

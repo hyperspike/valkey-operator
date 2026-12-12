@@ -57,6 +57,9 @@ func TLSAuthClients(valkey *hyperv1.Valkey) string {
 
 // ValkeyConf renders valkey.conf from the embedded template.
 func ValkeyConf(valkey *hyperv1.Valkey, p PersistenceConf) (string, error) {
+	if err := checkModulePaths(valkey); err != nil {
+		return "", err
+	}
 	tmpl, err := scripts.ReadFile("scripts/valkey.conf")
 	if err != nil {
 		return "", fmt.Errorf("reading valkey.conf: %w", err)
@@ -67,7 +70,6 @@ func ValkeyConf(valkey *hyperv1.Valkey, p PersistenceConf) (string, error) {
 		"confSave":        func() string { return p.Save },
 		"confAppendOnly":  func() string { return p.AppendOnly },
 		"confAppendFsync": func() string { return p.AppendFsync },
-		"modulePath":      modulePath,
 	}).Parse(string(tmpl))
 	if err != nil {
 		return "", fmt.Errorf("parsing valkey.conf: %w", err)

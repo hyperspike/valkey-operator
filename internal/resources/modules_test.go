@@ -1,16 +1,14 @@
 package resources
 
 import (
-	"errors"
+	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 )
@@ -22,7 +20,6 @@ func TestModulePath(t *testing.T) {
 		m    hyperv1.ModuleConfig
 		want string
 	}{
-		{"no image", 0, hyperv1.ModuleConfig{Path: "/usr/lib/valkey/libjson.so"}, "/usr/lib/valkey/libjson.so"},
 		{"image, relative path", 2, hyperv1.ModuleConfig{Path: "lib/bloom.so", Image: &hyperv1.ModuleImage{Reference: "x"}}, "/valkey/modules/2/lib/bloom.so"},
 		{"image, absolute path", 0, hyperv1.ModuleConfig{Path: "/bloom.so", Image: &hyperv1.ModuleImage{Reference: "x"}}, "/valkey/modules/0/bloom.so"},
 		{"image, path escaping the mount", 1, hyperv1.ModuleConfig{Path: "lib/../../../etc/x.so", Image: &hyperv1.ModuleImage{Reference: "x"}}, "/valkey/modules/1/etc/x.so"},
@@ -64,25 +61,22 @@ func TestModulePullPolicy(t *testing.T) {
 	}
 }
 
-func TestModuleImageVolumeError(t *testing.T) {
-	withImage := &hyperv1.Valkey{Spec: hyperv1.ValkeySpec{Modules: []hyperv1.ModuleConfig{
+func TestModuleVolumesDropped(t *testing.T) {
+	valkey := &hyperv1.Valkey{Spec: hyperv1.ValkeySpec{Modules: []hyperv1.ModuleConfig{
+		{Path: "/usr/lib/valkey/libjson.so"},
 		{Path: "bloom.so", Image: &hyperv1.ModuleImage{Reference: "example.com/bloom:1"}},
 	}}}
-	invalid := apierrors.NewInvalid(schema.GroupKind{Group: "apps", Kind: "StatefulSet"}, "test", field.ErrorList{
-		field.Required(field.NewPath("spec", "template", "spec", "volumes").Index(2), "must specify a volume type"),
-	})
-	if err := ModuleImageVolumeError(withImage, invalid); err == nil || !errors.Is(err, invalid) ||
-		!strings.Contains(err.Error(), "spec.modules[].image") {
-		t.Errorf("ModuleImageVolumeError = %v, want it to name spec.modules[].image and wrap the API error", err)
+	sent := &corev1.PodSpec{Containers: []corev1.Container{{Name: Valkey}}}
+	addModuleVolumes(sent, valkey)
+	if ModuleVolumesDropped(valkey, sent) {
+		t.Error("reported the volumes the operator builds as dropped")
 	}
-	if err := ModuleImageVolumeError(&hyperv1.Valkey{}, invalid); err != nil {
-		t.Errorf("blamed module images on a Valkey without any: %v", err)
+	// What a server without image volumes stores: neither volume nor mount.
+	if !ModuleVolumesDropped(valkey, &corev1.PodSpec{Containers: []corev1.Container{{Name: Valkey}}}) {
+		t.Error("missed the dropped module volume")
 	}
-	other := apierrors.NewInvalid(schema.GroupKind{Group: "apps", Kind: "StatefulSet"}, "test", field.ErrorList{
-		field.Invalid(field.NewPath("spec", "replicas"), -1, "must be greater than or equal to 0"),
-	})
-	if err := ModuleImageVolumeError(withImage, other); err != nil {
-		t.Errorf("blamed module images for an unrelated error: %v", err)
+	if ModuleVolumesDropped(&hyperv1.Valkey{}, &corev1.PodSpec{}) {
+		t.Error("reported dropped volumes for a Valkey without module images")
 	}
 }
 
@@ -98,13 +92,66 @@ func TestRenderValkeyConfModuleImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{
-		"\nloadmodule /usr/lib/valkey/libjson.so\n",
-		"\nloadmodule /valkey/modules/1/bloom.so BF_CAPACITY 100\n",
-	} {
-		if !strings.Contains(conf, want) {
-			t.Errorf("rendered valkey.conf is missing %q", want)
-		}
+	if !strings.Contains(conf, "\nloadmodule /usr/lib/valkey/libjson.so\n") {
+		t.Error("valkey.conf does not load the module without an image")
+	}
+	// The ConfigMap is shared by pods made from older templates, which
+	// don't mount the image: the module is loaded from the command line.
+	if strings.Contains(conf, "bloom") {
+		t.Errorf("valkey.conf loads the module with an image:\n%s", conf)
+	}
+
+	valkey.Spec.Modules[1].Path = "lib/.."
+	if _, err := ValkeyConf(valkey, PersistenceConf{}); err == nil {
+		t.Error("rendered valkey.conf for a module path naming the image root")
+	}
+}
+
+func TestCommandModuleImage(t *testing.T) {
+	valkey := &hyperv1.Valkey{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "ns"},
+		Spec: hyperv1.ValkeySpec{AnonymousAuth: true, Modules: []hyperv1.ModuleConfig{
+			{Path: "/usr/lib/valkey/libjson.so"},
+			{Path: "bloom.so", Args: []string{"BF_CAPACITY", "100"}, Image: &hyperv1.ModuleImage{Reference: "example.com/bloom:1"}},
+			{Path: "/lib/x.so", Args: []string{"$(HOME)", "it's"}, Image: &hyperv1.ModuleImage{Reference: "example.com/x:1"}},
+		}},
+	}
+	want := []string{
+		"--loadmodule /valkey/modules/1/bloom.so BF_CAPACITY 100",
+		"--loadmodule /valkey/modules/2/lib/x.so $$(HOME) it's",
+	}
+	cmd := Command(valkey, nil)
+	if got := cmd[len(cmd)-2:]; !equality.Semantic.DeepEqual(got, want) {
+		t.Errorf("command ends with %q, want %q", got, want)
+	}
+	if slices.ContainsFunc(cmd, func(s string) bool { return strings.Contains(s, "libjson") }) {
+		t.Error("the module without an image is on the command line too")
+	}
+	cmd = Command(valkey, &Global{LocalDomain: "m1.example"})
+	if got := cmd[len(cmd)-2:]; !equality.Semantic.DeepEqual(got, want) {
+		t.Errorf("global member's command ends with %q, want %q", got, want)
+	}
+
+	// A member on network LoadBalancer runs a shell script: the options must
+	// reach valkey-server as the same arguments. Run the script with the
+	// kubelet's $$ expansion applied, printing the arguments instead.
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	cmd = Command(valkey, &Global{LocalDomain: "m1.example", LoadBalancer: true})
+	script := strings.ReplaceAll(cmd[2], "$$", "$")
+	script = strings.Replace(script, "exec valkey-server", `printf '%s\n'`, 1)
+	out, err := exec.Command("sh", "-c", script).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	wantLB := []string{
+		"--loadmodule /valkey/modules/1/bloom.so BF_CAPACITY 100",
+		"--loadmodule /valkey/modules/2/lib/x.so $(HOME) it's",
+	}
+	if got := args[len(args)-2:]; !equality.Semantic.DeepEqual(got, wantLB) {
+		t.Errorf("LoadBalancer member runs valkey-server with %q, want it to end with %q", args, wantLB)
 	}
 }
 
@@ -142,47 +189,21 @@ func TestPodAnnotationsModuleImage(t *testing.T) {
 	// Guards the hash of existing clusters: modules without an image must
 	// hash as they did before images were supported, or upgrading the
 	// operator would roll their pods.
-	if got := podAnnotations(plain)[UserConfigHashAnnotation]; got != "886065fb38cd79fd" {
-		t.Errorf("hash for a module without an image is %s, want the pre-image 886065fb38cd79fd", got)
-	}
-	withImage := plain.DeepCopy()
-	withImage.Spec.Modules[0].Image = &hyperv1.ModuleImage{Reference: "example.com/m:1"}
-	h1 := podAnnotations(withImage)[UserConfigHashAnnotation]
-	if h1 == podAnnotations(plain)[UserConfigHashAnnotation] {
-		t.Error("adding an image did not change the config hash")
-	}
-	withImage.Spec.Modules[0].Image.PullPolicy = corev1.PullIfNotPresent
-	if podAnnotations(withImage)[UserConfigHashAnnotation] != h1 {
-		t.Error("writing out the default pull policy changed the config hash")
-	}
-	withImage.Spec.Modules[0].Image.PullPolicy = corev1.PullAlways
-	if podAnnotations(withImage)[UserConfigHashAnnotation] == h1 {
-		t.Error("changing the pull policy did not change the config hash")
+	const pinned = "886065fb38cd79fd"
+	if got := podAnnotations(plain)[UserConfigHashAnnotation]; got != pinned {
+		t.Errorf("hash for a module without an image is %s, want the pre-image %s", got, pinned)
 	}
 
-	// Args that spell out an image's fields must not hash like the image.
-	a := &hyperv1.Valkey{Spec: hyperv1.ValkeySpec{Modules: []hyperv1.ModuleConfig{
-		{Path: "p", Args: []string{"x"}, Image: &hyperv1.ModuleImage{Reference: "r"}},
-		{Path: "q", Image: &hyperv1.ModuleImage{Reference: "s"}},
-	}}}
-	b := &hyperv1.Valkey{Spec: hyperv1.ValkeySpec{Modules: []hyperv1.ModuleConfig{
-		{Path: "p", Args: []string{"x", "image", "r", "Always"}},
-		{Path: "q", Image: &hyperv1.ModuleImage{Reference: "s"}},
-	}}}
-	if podAnnotations(a)[UserConfigHashAnnotation] == podAnnotations(b)[UserConfigHashAnnotation] {
-		t.Error("a module with an image hashed like one whose args spell out the image")
+	// Modules with an image are in the pod template itself (volume and
+	// command line), so they stay out of the hash of valkey.conf.
+	mixed := plain.DeepCopy()
+	mixed.Spec.Modules = append(mixed.Spec.Modules,
+		hyperv1.ModuleConfig{Path: "b.so", Image: &hyperv1.ModuleImage{Reference: "example.com/b:1"}})
+	if got := podAnnotations(mixed)[UserConfigHashAnnotation]; got != pinned {
+		t.Errorf("a module with an image changed the hash of valkey.conf to %s", got)
 	}
-
-	// Edits that render the same valkey.conf and volumes must not roll pods.
-	same := func(name string, edit func(*hyperv1.ModuleConfig)) {
-		t.Helper()
-		v := a.DeepCopy()
-		edit(&v.Spec.Modules[1])
-		if podAnnotations(v)[UserConfigHashAnnotation] != podAnnotations(a)[UserConfigHashAnnotation] {
-			t.Errorf("%s changed the config hash", name)
-		}
+	onlyImage := &hyperv1.Valkey{Spec: hyperv1.ValkeySpec{Modules: mixed.Spec.Modules[1:]}}
+	if got, ok := podAnnotations(onlyImage)[UserConfigHashAnnotation]; ok {
+		t.Errorf("valkey.conf loads no module, yet the template has a config hash %s", got)
 	}
-	same("empty args instead of none", func(m *hyperv1.ModuleConfig) { m.Args = []string{} })
-	same("an absolute path for the same file", func(m *hyperv1.ModuleConfig) { m.Path = "/q" })
-	same("a path through ./", func(m *hyperv1.ModuleConfig) { m.Path = "./q" })
 }

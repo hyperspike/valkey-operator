@@ -60,11 +60,22 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	}
 	existing := &appsv1.StatefulSet{}
 	if err := r.Get(ctx, client.ObjectKeyFromObject(sts), existing); apierrors.IsNotFound(err) {
+		if resources.HasModuleImage(valkey) {
+			// Ask first whether the server keeps the module image volumes:
+			// once the StatefulSet is there, its pods are on their way.
+			stored := sts.DeepCopy()
+			if err := r.Create(ctx, stored, client.DryRunAll); err != nil {
+				return fmt.Errorf("checking StatefulSet %s: %w", client.ObjectKeyFromObject(sts), err)
+			}
+			if err := r.checkModuleVolumes(valkey, &stored.Spec.Template.Spec); err != nil {
+				return err
+			}
+		}
 		sessionFrom(ctx).changed()
 		sts.Annotations = r.appliedAnnotations(valkey)
 		setUserConfigShape(sts, resources.UserConfigShape(valkey))
 		if _, err := r.applyChild(ctx, valkey, sts); err != nil {
-			return r.moduleImageError(valkey, err)
+			return err
 		}
 		r.setModuleImageCondition(valkey, true)
 		if t := trackerFrom(ctx); t != nil {
@@ -95,7 +106,10 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	quiet.Spec.Template = *quietTemplate(valkey, &existing.Spec.Template, &sts.Spec.Template)
 	stored, err := r.dryRunApply(ctx, existing, quiet)
 	if err != nil {
-		return r.moduleImageError(valkey, err)
+		return err
+	}
+	if err := r.checkModuleVolumes(valkey, &stored.Spec.Template.Spec); err != nil {
+		return err
 	}
 	wait, applied := "", false
 	if equality.Semantic.DeepEqual(stored.Spec.Template, existing.Spec.Template) {
@@ -142,7 +156,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		sessionFrom(ctx).changed()
 	}
 	if _, err := r.applyChild(ctx, valkey, sts); err != nil {
-		return r.moduleImageError(valkey, err)
+		return err
 	}
 	applied = true
 	r.setModuleImageCondition(valkey, true)

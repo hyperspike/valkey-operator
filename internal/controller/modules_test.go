@@ -11,7 +11,12 @@ import (
 )
 
 func TestSetModuleImageCondition(t *testing.T) {
-	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"}}
+	vk := &hyperv1.Valkey{
+		ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"},
+		Spec: hyperv1.ValkeySpec{Modules: []hyperv1.ModuleConfig{
+			{Path: "bloom.so", Image: &hyperv1.ModuleImage{Reference: "example.com/bloom:1"}},
+		}},
+	}
 	r, _ := hibernationFixture(t, vk)
 	rec := r.Recorder.(*events.FakeRecorder)
 	get := func() *metav1.Condition {
@@ -40,5 +45,13 @@ func TestSetModuleImageCondition(t *testing.T) {
 	}
 	if n := len(rec.Events); n != 0 {
 		t.Errorf("clearing the condition sent %d events, want none", n)
+	}
+
+	r.setModuleImageCondition(vk, false)
+	<-rec.Events
+	vk.Spec.Modules[0].Image = nil
+	r.setModuleImageCondition(vk, true)
+	if cond := get(); cond != nil {
+		t.Errorf("the condition outlived the last module image: %+v", cond)
 	}
 }
