@@ -12,9 +12,9 @@ if [ ! -z "$VALKEY_PASSWORD" ]; then export REDISCLI_AUTH=$VALKEY_PASSWORD; fi;
 		-p $VALKEY_TLS_PORT_NUMBER \
 		--tls \
 		--cacert $VALKEY_TLS_CA_FILE \
+		--cert $VALKEY_TLS_CERT_FILE \
+		--key $VALKEY_TLS_KEY_FILE \
 		ping
-		#--cert $VALKEY_TLS_CERT_FILE \
-		#--key $VALKEY_TLS_KEY_FILE \
 ) || rc=$?
 
 # GNU timeout exits 124; BusyBox timeout exits 128+signal (143 for SIGTERM)
@@ -37,9 +37,9 @@ if [ ! -f "$VALKEY_STATUS_FILE" ] && [ "$nodes" != "1" ]; then
 			-p $VALKEY_TLS_PORT_NUMBER \
 			--tls \
 			--cacert $VALKEY_TLS_CA_FILE \
+			--cert $VALKEY_TLS_CERT_FILE \
+			--key $VALKEY_TLS_KEY_FILE \
 			CLUSTER INFO
-			#--cert $VALKEY_TLS_CERT_FILE \
-			#--key $VALKEY_TLS_KEY_FILE \
 	) || rc=$?
 	# GNU timeout exits 124; BusyBox timeout exits 128+signal (143 for SIGTERM)
 	if [ "$rc" -eq 124 ] || [ "$rc" -eq 143 ]; then
@@ -68,7 +68,7 @@ if [ "$nodes" != "1" ]; then
   rc=0
   # No pipe here: POSIX sh has no pipefail, so a pipe would hide valkey-cli's
   # exit status behind tr's.
-  info=$(timeout -s 15 $1 valkey-cli -h localhost -p $VALKEY_TLS_PORT_NUMBER --tls --cacert $VALKEY_TLS_CA_FILE INFO server replication) || rc=$?
+  info=$(timeout -s 15 $1 valkey-cli -h localhost -p $VALKEY_TLS_PORT_NUMBER --tls --cacert $VALKEY_TLS_CA_FILE --cert $VALKEY_TLS_CERT_FILE --key $VALKEY_TLS_KEY_FILE INFO server replication) || rc=$?
   # GNU timeout exits 124; BusyBox timeout exits 128+signal (143 for SIGTERM)
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 143 ]; then
     echo "Timed out"
@@ -86,7 +86,7 @@ if [ "$nodes" != "1" ]; then
         # CLUSTER NODES fields 9 and on are the slots a node owns, plus
         # [slot->-node] / [slot-<-node] entries for slots in migration, which
         # are not counted: an empty primary importing slots holds no data yet.
-        slots=$(timeout -s 15 $1 valkey-cli -h localhost -p $VALKEY_TLS_PORT_NUMBER --tls --cacert $VALKEY_TLS_CA_FILE CLUSTER NODES | tr -d '\r' | awk '/myself/ { n = 0; for (i = 9; i <= NF; i++) if ($i !~ /^\[/) n++; print n }') || true
+        slots=$(timeout -s 15 $1 valkey-cli -h localhost -p $VALKEY_TLS_PORT_NUMBER --tls --cacert $VALKEY_TLS_CA_FILE --cert $VALKEY_TLS_CERT_FILE --key $VALKEY_TLS_KEY_FILE CLUSTER NODES | tr -d '\r' | awk '/myself/ { n = 0; for (i = 9; i <= NF; i++) if ($i !~ /^\[/) n++; print n }') || true
         if [ "${slots:-0}" -le 0 ]; then
           echo "primary owns no slots"
           exit 1

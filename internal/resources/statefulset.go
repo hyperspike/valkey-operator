@@ -340,7 +340,7 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 		tlsEnv := []corev1.EnvVar{
 			{
 				Name:  "VALKEY_TLS_AUTH_CLIENTS",
-				Value: "no",
+				Value: TLSAuthClients(valkey),
 			},
 			{
 				Name:  "VALKEY_TLS_PORT_NUMBER",

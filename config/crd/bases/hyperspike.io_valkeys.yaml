@@ -2426,6 +2426,32 @@ spec:
                 default: false
                 description: TLS Support
                 type: boolean
+              tlsClientAuth:
+                description: |-
+                  TLSClientAuth asks clients for a certificate signed by the server
+                  certificate's CA (mutual TLS). Changing it rolls the pods.
+                properties:
+                  mode:
+                    description: |-
+                      Mode is Required, to refuse a client without a certificate the CA
+                      signed, or Optional, to check a certificate only when a client
+                      presents one.
+                    enum:
+                    - Required
+                    - Optional
+                    type: string
+                  userFrom:
+                    description: |-
+                      UserFrom logs a client in as the ACL user named by a field of its
+                      certificate, without AUTH: CN, its subject's common name. A client
+                      whose certificate names no user is the default user, which still
+                      needs AUTH. Needs Valkey 9.0 or later.
+                    enum:
+                    - CN
+                    type: string
+                required:
+                - mode
+                type: object
               tolerations:
                 description: Tolerations
                 items:
@@ -2685,6 +2711,15 @@ spec:
               rule: has(self.global) == has(oldSelf.global)
             - message: global does not apply to a standalone server
               rule: '!has(self.global) || !has(self.standalone) || !self.standalone'
+            - message: 'tlsClientAuth needs tls: true'
+              rule: '!has(self.tlsClientAuth) || (has(self.tls) && self.tls)'
+            - message: tlsClientAuth does not apply to a member of a global Valkey
+              rule: '!has(self.tlsClientAuth) || !has(self.global)'
+            - message: tlsClientAuth mode Required does not work behind the external
+                access proxy, which presents no client certificate; use Optional
+              rule: '!has(self.tlsClientAuth) || self.tlsClientAuth.mode != ''Required''
+                || !has(self.externalAccess) || !has(self.externalAccess.enabled)
+                || !self.externalAccess.enabled || self.externalAccess.type != ''Proxy'''
           status:
             description: ValkeyStatus defines the observed state of Valkey
             properties:

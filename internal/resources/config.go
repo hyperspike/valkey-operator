@@ -43,6 +43,18 @@ func resolveEndpointType(valkey *hyperv1.Valkey) string {
 	return "ip"
 }
 
+// TLSAuthClients is the value of tls-auth-clients: whether a client must
+// present a certificate.
+func TLSAuthClients(valkey *hyperv1.Valkey) string {
+	if a := valkey.Spec.TLSClientAuth; a != nil {
+		if a.Mode == hyperv1.TLSClientAuthOptional {
+			return "optional"
+		}
+		return "yes"
+	}
+	return "no"
+}
+
 // ValkeyConf renders valkey.conf from the embedded template.
 func ValkeyConf(valkey *hyperv1.Valkey, p PersistenceConf) (string, error) {
 	tmpl, err := scripts.ReadFile("scripts/valkey.conf")
@@ -51,6 +63,7 @@ func ValkeyConf(valkey *hyperv1.Valkey, p PersistenceConf) (string, error) {
 	}
 	confTmpl, err := template.New("valkey.conf").Funcs(template.FuncMap{
 		"endpointType":    resolveEndpointType,
+		"tlsAuthClients":  TLSAuthClients,
 		"confSave":        func() string { return p.Save },
 		"confAppendOnly":  func() string { return p.AppendOnly },
 		"confAppendFsync": func() string { return p.AppendFsync },

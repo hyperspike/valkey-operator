@@ -260,7 +260,15 @@ func (r *ValkeyReconciler) securityPhase(ctx context.Context, s *scope) (ctrl.Re
 	if !s.valkey.Spec.TLS {
 		return ctrl.Result{}, nil
 	}
-	return ctrl.Result{}, r.upsertCertificate(ctx, s.valkey)
+	if err := r.upsertCertificate(ctx, s.valkey); err != nil {
+		return ctrl.Result{}, err
+	}
+	if s.valkey.Spec.TLSClientAuth == nil {
+		return ctrl.Result{}, nil
+	}
+	// Before the pods ask for it: the operator dials them with it.
+	_, err := r.applyChild(ctx, s.valkey, resources.OperatorClientCertificate(s.valkey))
+	return ctrl.Result{}, err
 }
 
 // servicesPhase writes the ways in: the Services, what the other members of a

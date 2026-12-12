@@ -616,7 +616,7 @@ func expectClusterNodes(name, pw string, pods int) {
 }
 
 // primaryPod returns a pod of the named CR that is a primary.
-func primaryPod(name, pw string, pods int) string {
+func primaryPod(name, pw string, pods int) string { //nolint:unparam // every cluster the specs use has six pods, for now
 	for i := 0; i < pods; i++ {
 		pod := fmt.Sprintf("%s-%d", name, i)
 		out, err := valkeyCLI(pod, pw, "", "role")
@@ -1404,6 +1404,61 @@ spec:
 			"--cacert", "/etc/valkey/certs/ca.crt", "-a", string(pw), "--no-auth-warning", "cluster", "info")
 		Expect(err).NotTo(HaveOccurred(), out)
 		Expect(out).To(ContainSubstring("cluster_state:ok"))
+
+		By("logging clients in by their certificate's CN")
+		// Optional: the proxy presents no certificate.
+		rolled, err := kubectl("get", "sts", tlsName, "-o", "jsonpath={.status.currentRevision}")
+		Expect(err).NotTo(HaveOccurred())
+		_, err = kubectl("patch", "valkey", tlsName, "--type", "merge",
+			"-p", `{"spec":{"tlsClientAuth":{"mode":"Optional","userFrom":"CN"}}}`)
+		Expect(err).NotTo(HaveOccurred())
+		waitForRollout(tlsName, rolled, 3)
+		waitForReady(tlsName, 3)
+		Expect(apply(fmt.Sprintf(`apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: %[1]s-app
+  namespace: default
+spec:
+  commonName: appuser
+  secretName: %[1]s-app
+  usages: [digital signature, key encipherment, client auth]
+  issuerRef:
+    name: %[2]s
+    kind: Issuer
+`, tlsName, tlsIssuer))).To(Succeed())
+		DeferCleanup(func() { _, _ = kubectl("delete", "certificate,secret", tlsName+"-app", "--ignore-not-found") })
+		_, err = kubectl("wait", "certificate", tlsName+"-app", "--for=condition=Ready", "--timeout=2m")
+		Expect(err).NotTo(HaveOccurred())
+		cli := func(pod string, args ...string) (string, error) {
+			return kubectl(append([]string{"exec", pod, "-c", "valkey", "--", "valkey-cli", "--tls",
+				"--cacert", "/etc/valkey/certs/ca.crt"}, args...)...)
+		}
+		for _, pod := range pods {
+			out, err := cli(pod, "-a", string(pw), "--no-auth-warning", "acl", "setuser", "appuser", "on", "nopass", "~*", "+@all")
+			Expect(err).NotTo(HaveOccurred(), out)
+			for _, f := range []string{"tls.crt", "tls.key"} {
+				data, err := kubectl("get", "secret", tlsName+"-app", "-o", "jsonpath={.data."+strings.ReplaceAll(f, ".", `\.`)+"}")
+				Expect(err).NotTo(HaveOccurred())
+				pem, err := base64.StdEncoding.DecodeString(data)
+				Expect(err).NotTo(HaveOccurred())
+				cp := exec.Command("kubectl", "exec", "-i", pod, "-c", "valkey", "--", "sh", "-c", "cat > /tmp/app-"+f)
+				cp.Stdin = strings.NewReader(string(pem))
+				out, err := cp.CombinedOutput()
+				Expect(err).NotTo(HaveOccurred(), string(out))
+			}
+		}
+		out, err = cli(pods[0], "--cert", "/tmp/app-tls.crt", "--key", "/tmp/app-tls.key", "acl", "whoami")
+		Expect(err).NotTo(HaveOccurred(), out)
+		Expect(strings.TrimSpace(out)).To(Equal("appuser"))
+		out, _ = cli(pods[0], "acl", "whoami")
+		Expect(out).To(ContainSubstring("NOAUTH"), "a client without a certificate or a password got in")
+		// The operator logs in by its own certificate's CN.
+		Eventually(func(g Gomega) {
+			out, err := cli(pods[0], "-a", string(pw), "--no-auth-warning", "client", "list")
+			g.Expect(err).NotTo(HaveOccurred(), out)
+			g.Expect(out).To(ContainSubstring("user=_operator"))
+		}, 2*time.Minute, 5*time.Second).Should(Succeed())
 	})
 
 	It("rotates the password on a running cluster", func() {

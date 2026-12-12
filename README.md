@@ -40,7 +40,7 @@ kubectl wait valkey/my-valkey --for=jsonpath='{.status.ready}'=true --timeout=10
 - [Configuration](docs/configuration.md): `extraConfig`, and which changes apply without a restart
 - [Storage and persistence](docs/storage.md): volumes, `emptyDir`, snapshots and append-only files
 - [Authentication](docs/authentication.md): the password, rotating it, and the operator's own users
-- [TLS](docs/tls.md): certificates from cert-manager
+- [TLS](docs/tls.md): certificates from cert-manager, and client certificates
 - [Network policies](docs/network-policies.md): who can connect, with Kubernetes, Calico or Cilium policies
 - [Scheduling](docs/scheduling.md): spreading pods over nodes and zones
 - [Rollouts](docs/rollouts.md): how pods are replaced without losing writes

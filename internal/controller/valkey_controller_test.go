@@ -487,6 +487,23 @@ var _ = Describe("Valkey Controller", func() {
 			Entry("issuerRef without a name", "vk-val-10", hyperspikeiov1.ValkeySpec{
 				IssuerRef: &hyperspikeiov1.IssuerRef{},
 			}, "spec.issuerRef.name"),
+			Entry("tlsClientAuth", "vk-val-11", hyperspikeiov1.ValkeySpec{
+				TLS: true, TLSClientAuth: &hyperspikeiov1.TLSClientAuthSpec{Mode: "Required", UserFrom: "CN"},
+			}, ""),
+			Entry("tlsClientAuth without tls", "vk-val-12", hyperspikeiov1.ValkeySpec{
+				TLSClientAuth: &hyperspikeiov1.TLSClientAuthSpec{Mode: "Required"},
+			}, "tlsClientAuth needs tls: true"),
+			Entry("tlsClientAuth Required behind the proxy", "vk-val-13", hyperspikeiov1.ValkeySpec{
+				TLS: true, TLSClientAuth: &hyperspikeiov1.TLSClientAuthSpec{Mode: "Required"},
+				ExternalAccess: &hyperspikeiov1.ExternalAccess{Enabled: true, Type: "Proxy"},
+			}, "does not work behind the external access proxy"),
+			Entry("tlsClientAuth Optional behind the proxy", "vk-val-14", hyperspikeiov1.ValkeySpec{
+				TLS: true, TLSClientAuth: &hyperspikeiov1.TLSClientAuthSpec{Mode: "Optional"},
+				ExternalAccess: &hyperspikeiov1.ExternalAccess{Enabled: true, Type: "Proxy"},
+			}, ""),
+			Entry("tlsClientAuth with an unknown field", "vk-val-15", hyperspikeiov1.ValkeySpec{
+				TLS: true, TLSClientAuth: &hyperspikeiov1.TLSClientAuthSpec{Mode: "Required", UserFrom: "SAN"},
+			}, "Unsupported value"),
 		)
 
 		It("refuses to change standalone after creation", func() {

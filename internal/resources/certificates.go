@@ -62,6 +62,32 @@ func Certificate(valkey *hyperv1.Valkey, domains ...string) *certv1.Certificate 
 	return cert
 }
 
+// OperatorClientCertificate is the certificate the operator presents to the
+// pods when they ask clients for one (spec.tlsClientAuth). The server's CA
+// signs it, and its CN is _operator, the operator's ACL user, so with
+// userFrom: CN the certificate alone logs it in.
+func OperatorClientCertificate(valkey *hyperv1.Valkey) *certv1.Certificate {
+	return &certv1.Certificate{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      OperatorClientCertificateName(valkey),
+			Namespace: valkey.Namespace,
+			Labels:    Labels(valkey),
+		},
+		Spec: certv1.CertificateSpec{
+			CommonName: OperatorUser,
+			SecretName: OperatorClientCertificateName(valkey),
+			IssuerRef:  ServerIssuerRef(valkey),
+			Usages:     []certv1.KeyUsage{certv1.UsageDigitalSignature, certv1.UsageKeyEncipherment, certv1.UsageClientAuth},
+		},
+	}
+}
+
+// OperatorClientCertificateName names the operator's client certificate and
+// its Secret.
+func OperatorClientCertificateName(valkey *hyperv1.Valkey) string {
+	return valkey.Name + "-operator-client"
+}
+
 // ProxyCertificate is the certificate the Envoy proxy serves.
 func ProxyCertificate(valkey *hyperv1.Valkey) *certv1.Certificate {
 	cert := &certv1.Certificate{

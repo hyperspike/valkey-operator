@@ -56,3 +56,8 @@ other passwords. Nor does a Valkey with `anonymousAuth`.
 Don't change or delete the internal users by hand. To give them new
 passwords, delete the three `*-password` keys from the `<name>.auth-conf`
 Secret: the operator generates new ones and sets them on every node.
+
+## Client certificates
+
+With TLS, clients can also log in by certificate instead of a password: see
+[Client certificates](tls.md#client-certificates).
