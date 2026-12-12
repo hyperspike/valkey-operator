@@ -452,8 +452,10 @@ const (
 )
 
 // ModuleConfig defines a Valkey module to load at startup.
+// +kubebuilder:validation:XValidation:rule="!has(self.image) || !(self.path in ['.', '..'] || self.path.endsWith('/') || self.path.endsWith('/.') || self.path.endsWith('/..'))",message="with image, path must name a file in the image, not a directory such as / or .."
 type ModuleConfig struct {
-	// Path to the module shared library.
+	// Path to the module shared library. Without image, it is a path in
+	// the Valkey image. With image, it is a path inside that image.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:Pattern=`^[^\s]+$`
 	// +required
@@ -462,6 +464,33 @@ type ModuleConfig struct {
 	// +optional
 	// +listType=atomic
 	Args []string `json:"args,omitempty"`
+	// Image holds the module, so it need not be built into the Valkey
+	// image. It is mounted read-only into the Valkey container as an image
+	// volume: on by default since Kubernetes 1.35 and GA in 1.36. The
+	// nodes' container runtime must support image volumes too (containerd
+	// 2.1 or later, CRI-O 1.31 or later); with one that does not, the pods
+	// fail to start and their events say why. The module must be built for
+	// the Valkey version and CPU architecture the pods run. Modules with an
+	// image load after those without one. Changing it rolls the pods.
+	// +optional
+	Image *ModuleImage `json:"image,omitempty"`
+}
+
+// ModuleImage is an OCI image or artifact that holds a Valkey module.
+type ModuleImage struct {
+	// Reference is the image reference, such as
+	// registry.example.com/valkey-bloom:1.0.0. Pin a tag or digest:
+	// pods pull it when they start, so a moving tag can leave pods on
+	// different builds of the module. imagePullSecrets apply.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:Pattern=`^[^\s]+$`
+	// +required
+	Reference string `json:"reference"` //nolint:kubeapilinter // named as in corev1.ImageVolumeSource, which this mirrors
+	// PullPolicy is Always, Never or IfNotPresent. Defaults to Always for
+	// a :latest tag and IfNotPresent otherwise.
+	// +kubebuilder:validation:Enum=Always;Never;IfNotPresent
+	// +optional
+	PullPolicy corev1.PullPolicy `json:"pullPolicy,omitempty"`
 }
 
 // IssuerRef references a cert-manager issuer. It mirrors the issuerRef of a

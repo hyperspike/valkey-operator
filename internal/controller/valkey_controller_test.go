@@ -29,10 +29,12 @@ import (
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -504,7 +506,84 @@ var _ = Describe("Valkey Controller", func() {
 			Entry("tlsClientAuth with an unknown field", "vk-val-15", hyperspikeiov1.ValkeySpec{
 				TLS: true, TLSClientAuth: &hyperspikeiov1.TLSClientAuthSpec{Mode: "Required", UserFrom: "SAN"},
 			}, "Unsupported value"),
+			Entry("module image", "vk-val-16", hyperspikeiov1.ValkeySpec{
+				Modules: []hyperspikeiov1.ModuleConfig{{
+					Path:  "/lib/bloom.so",
+					Image: &hyperspikeiov1.ModuleImage{Reference: "example.com/bloom:1", PullPolicy: corev1.PullIfNotPresent},
+				}},
+			}, ""),
+			Entry("module image without a reference", "vk-val-17", hyperspikeiov1.ValkeySpec{
+				Modules: []hyperspikeiov1.ModuleConfig{{Path: "bloom.so", Image: &hyperspikeiov1.ModuleImage{}}},
+			}, "spec.modules[0].image.reference"),
+			Entry("unknown module pull policy", "vk-val-18", hyperspikeiov1.ValkeySpec{
+				Modules: []hyperspikeiov1.ModuleConfig{{
+					Path:  "bloom.so",
+					Image: &hyperspikeiov1.ModuleImage{Reference: "example.com/bloom:1", PullPolicy: "Sometimes"},
+				}},
+			}, "Unsupported value"),
+			Entry("module image path naming the image root", "vk-val-14", hyperspikeiov1.ValkeySpec{
+				Modules: []hyperspikeiov1.ModuleConfig{{
+					Path:  "lib/..",
+					Image: &hyperspikeiov1.ModuleImage{Reference: "example.com/bloom:1"},
+				}},
+			}, "path must name a file in the image"),
+			Entry("module image path of /", "vk-val-15", hyperspikeiov1.ValkeySpec{
+				Modules: []hyperspikeiov1.ModuleConfig{{
+					Path:  "/",
+					Image: &hyperspikeiov1.ModuleImage{Reference: "example.com/bloom:1"},
+				}},
+			}, "path must name a file in the image"),
+			Entry("directory-like path without an image", "vk-val-16", hyperspikeiov1.ValkeySpec{
+				Modules: []hyperspikeiov1.ModuleConfig{{Path: "/usr/lib/valkey/.."}},
+			}, ""),
 		)
+
+		It("mounts module images and rolls the pods when one changes", func() {
+			nn := createValkey("vk-module-image", hyperspikeiov1.ValkeySpec{
+				Modules: []hyperspikeiov1.ModuleConfig{
+					{Path: "/usr/lib/valkey/libjson.so"},
+					{Path: "lib/bloom.so", Image: &hyperspikeiov1.ModuleImage{Reference: "example.com/bloom:1"}},
+				},
+			})
+			r := newReconciler()
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			if !serverServesImageVolumes() {
+				// The server would store the StatefulSet without the
+				// volumes: refused, before anything is written.
+				Expect(r.validateValkeySpec(valkey)).To(Succeed())
+				Expect(r.upsertStatefulSet(ctx, valkey)).To(MatchError(resources.ModuleImageUnsupportedMessage))
+				Expect(k8sClient.Get(ctx, nn, &appsv1.StatefulSet{})).To(Satisfy(errors.IsNotFound))
+				cond := meta.FindStatusCondition(valkey.Status.Conditions, ConditionModuleImagesSupported)
+				Expect(cond).NotTo(BeNil())
+				Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+				return
+			}
+			sts := upsert(r, valkey)
+
+			var vol *corev1.Volume
+			for i := range sts.Spec.Template.Spec.Volumes {
+				if sts.Spec.Template.Spec.Volumes[i].Name == "module-1" {
+					vol = &sts.Spec.Template.Spec.Volumes[i]
+				}
+			}
+			Expect(vol).NotTo(BeNil(), "image volume for the module with an image")
+			Expect(vol.Image).NotTo(BeNil())
+			Expect(vol.Image.Reference).To(Equal("example.com/bloom:1"))
+			Expect(sts.Spec.Template.Spec.Containers[0].VolumeMounts).To(ContainElement(corev1.VolumeMount{
+				Name: "module-1", MountPath: "/valkey/modules/1", ReadOnly: true,
+			}))
+			// Loaded from the pod's own command line, not the shared valkey.conf.
+			Expect(sts.Spec.Template.Spec.Containers[0].Command).To(ContainElement("--loadmodule /valkey/modules/1/lib/bloom.so"))
+			generation := sts.Generation
+			Expect(upsert(r, valkey).Generation).To(Equal(generation), "idempotent")
+
+			template := sts.Spec.Template.DeepCopy()
+			edit(valkey, func(s *hyperspikeiov1.ValkeySpec) { s.Modules[1].Image.Reference = "example.com/bloom:2" })
+			sts = upsert(r, valkey)
+			Expect(equality.Semantic.DeepEqual(&sts.Spec.Template, template)).To(BeFalse(), "a new image changes the pod template")
+			Expect(sts.Spec.Template.Spec.Volumes).To(ContainElement(HaveField("VolumeSource.Image.Reference", "example.com/bloom:2")))
+		})
 
 		It("refuses to change standalone after creation", func() {
 			nn := createValkey("vk-standalone-switch", hyperspikeiov1.ValkeySpec{})
@@ -714,3 +793,15 @@ var _ = Describe("Valkey Controller", func() {
 		})
 	})
 })
+
+// serverServesImageVolumes reports whether the test API server serves image
+// volumes: on by default from Kubernetes 1.35.
+func serverServesImageVolumes() bool {
+	dc, err := discovery.NewDiscoveryClientForConfig(cfg)
+	Expect(err).NotTo(HaveOccurred())
+	v, err := dc.ServerVersion()
+	Expect(err).NotTo(HaveOccurred())
+	minor, err := strconv.Atoi(strings.TrimRight(v.Minor, "+"))
+	Expect(err).NotTo(HaveOccurred())
+	return v.Major != "1" || minor >= 35
+}
