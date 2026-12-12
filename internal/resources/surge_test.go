@@ -25,7 +25,7 @@ func TestSurgeStatefulSet(t *testing.T) {
 			},
 		},
 	}}
-	sts := SurgeStatefulSet(vk, main, 3)
+	sts := SurgeStatefulSet(vk, &main.Spec.Template, 3)
 	if sts.Name != "vk-surge" || *sts.Spec.Replicas != 3 || sts.Spec.ServiceName != "vk-surge-headless" {
 		t.Fatalf("name %s, replicas %d, service %s", sts.Name, *sts.Spec.Replicas, sts.Spec.ServiceName)
 	}

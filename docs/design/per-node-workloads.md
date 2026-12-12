@@ -1,7 +1,7 @@
 # Design: per-node StatefulSets
 
 Issue: [#437](https://github.com/hyperspike/valkey-operator/issues/437)
-Status: draft, nothing implemented.
+Status: phase 1 in progress.
 
 ## Decision
 
@@ -154,7 +154,13 @@ notes and `docs/` must say so.
 ## Phases
 
 1. Add the interface over today's StatefulSet code, with no change in
-   behaviour.
+   behaviour. The `workload` interface (`internal/controller/workload.go`)
+   is in: rollout, repair, surge, hibernation, scale-down, restore and the
+   persistence check read the nodes through `load` and release them through
+   `release`. Still on the StatefulSet directly, for phase 2: building and
+   applying it (`statefulset.go`), the upgrade annotations and place
+   counting (`upgrade.go`), the surge StatefulSet itself, and node indexes
+   taken from pod names (`cluster.PodIndex`, which reads `cache-3-0` as 0).
 2. PerNode for new Valkeys: creation, rollout, scaling, hibernation and
    surge. The field is immutable at first.
 3. Migration in both directions; the field becomes mutable.

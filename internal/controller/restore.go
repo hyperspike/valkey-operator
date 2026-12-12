@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -50,12 +49,7 @@ func (r *ValkeyReconciler) prepareRestore(ctx context.Context, valkey *hyperv1.V
 	}
 	// Only before the pods exist: the files must be there when they first
 	// start, and never written for pods that already hold data.
-	sts := &appsv1.StatefulSet{}
-	err := r.Get(ctx, client.ObjectKey{Namespace: valkey.Namespace, Name: valkey.Name}, sts)
-	if err == nil {
-		return "", nil
-	}
-	if !apierrors.IsNotFound(err) {
+	if st, err := r.loadWorkload(ctx, valkey); err != nil || st != nil {
 		return "", err
 	}
 	b := &hyperv1.ValkeyBackup{}
