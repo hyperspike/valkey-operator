@@ -79,7 +79,7 @@ func Restore(ctx context.Context, store *Store, keysJSON, pod, dir string) (stri
 	if err != nil {
 		return "", err
 	}
-	if err := os.Chmod(tmp.Name(), 0o640); err != nil {
+	if err := os.Chmod(tmp.Name(), 0o600); err != nil {
 		return "", err
 	}
 	// The append-only base first: a node that finds dump.rdb but no
@@ -92,7 +92,7 @@ func Restore(ctx context.Context, store *Store, keysJSON, pod, dir string) (stri
 		return "", err
 	}
 	manifest := fmt.Sprintf("file %s seq 1 type b\n", aofBase)
-	if err := os.WriteFile(filepath.Join(aof, aofManifest), []byte(manifest), 0o640); err != nil {
+	if err := os.WriteFile(filepath.Join(aof, aofManifest), []byte(manifest), 0o600); err != nil {
 		return "", err
 	}
 	if err := os.Rename(tmp.Name(), filepath.Join(dir, rdbFile)); err != nil {

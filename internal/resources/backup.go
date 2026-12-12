@@ -84,7 +84,7 @@ type BackupCredentials struct {
 }
 
 // s3SessionToken is the optional one of the s3CredentialKeys.
-const s3SessionToken = "AWS_SESSION_TOKEN"
+const s3SessionToken = "AWS_SESSION_TOKEN" // #nosec G101 -- an environment variable name, not a credential
 
 // s3CredentialKeys are the keys of a backup's credentials Secret.
 var s3CredentialKeys = []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", s3SessionToken}

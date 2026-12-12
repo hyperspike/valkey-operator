@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -60,7 +61,8 @@ func CredentialsFromEnv() (Credentials, error) {
 	if ca == "" {
 		return c, nil
 	}
-	pem, err := os.ReadFile(ca)
+	// The operator sets the path, to the Secret it mounts.
+	pem, err := os.ReadFile(filepath.Clean(ca)) // #nosec G304 G703 -- a path from the Job spec, not user input
 	if err != nil {
 		return c, err
 	}

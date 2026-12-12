@@ -29,7 +29,7 @@ as the Job of a ValkeyBackup.`,
 		defer cancel()
 		err := runBackup(ctx)
 		if err != nil {
-			_ = os.WriteFile(terminationLog, []byte(err.Error()), 0o644)
+			_ = os.WriteFile(terminationLog, []byte(err.Error()), 0o600)
 		}
 		return err
 	},
@@ -97,7 +97,7 @@ func runBackup(ctx context.Context) error {
 		return err
 	}
 	fmt.Println(string(out))
-	return os.WriteFile(terminationLog, out, 0o644)
+	return os.WriteFile(terminationLog, out, 0o600)
 }
 
 func init() {
