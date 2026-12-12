@@ -597,7 +597,7 @@ const UserConfigShapeAnnotation = "hyperspike.io/user-config-shape"
 func podAnnotations(valkey *hyperv1.Valkey) map[string]string {
 	a := annotations(valkey)
 	if pm := valkey.Spec.PodMetadata; pm != nil && (len(pm.Labels) > 0 || len(pm.Annotations) > 0) {
-		a = MergeLabels(a, pm.Annotations)
+		a = MergeLabels(a, userPodAnnotations(pm.Annotations))
 		a[PodMetadataHashAnnotation] = podMetadataHash(pm)
 	}
 	h := userConfigHash(valkey, valkey.Spec.ExtraConfig)
@@ -616,6 +616,23 @@ func podAnnotations(valkey *hyperv1.Valkey) map[string]string {
 // podMetadata's are read when a pod is created (a mesh injects its sidecar,
 // or enrols the pod), so a new hash rolls the pods.
 const PodMetadataHashAnnotation = "hyperspike.io/pod-metadata-hash"
+
+// operatorAnnotationPrefix marks the annotations the operator owns on its
+// pods, such as PasswordRevisionAnnotation and PodMetadataHashAnnotation.
+const operatorAnnotationPrefix = "hyperspike.io/"
+
+// userPodAnnotations are a podMetadata's annotations without the ones the
+// operator owns, which it reads back from its pods: a podMetadata can't set
+// them, as it can't set the selector labels.
+func userPodAnnotations(a map[string]string) map[string]string {
+	out := make(map[string]string, len(a))
+	for k, v := range a {
+		if !strings.HasPrefix(k, operatorAnnotationPrefix) {
+			out[k] = v
+		}
+	}
+	return out
+}
 
 func podMetadataHash(pm *hyperv1.PodMetadata) string {
 	var b strings.Builder

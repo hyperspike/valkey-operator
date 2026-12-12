@@ -121,16 +121,17 @@ candidates=$(echo "$repl" | sed -n 's/^slave[0-9]*://p' | awk -F, '{
 # Nodes announce their pod IP (replica-announce-ip), so this only happens
 # when that is missing: say so, drop just those entries, and add the
 # replicas the cluster knows that INFO replication didn't list at a usable
-# address, at the address and port they announce themselves.
+# address, at the address and port they announce themselves. That only finds
+# a replica whose cluster-announce-ip is set, as under external LoadBalancer
+# access: a node announcing neither is listed at 127.0.0.6 there too.
 if echo "$candidates" | awk -v me="$POD_IP" '$2 ~ /^127\./ || $2 == "::1" || (me != "" && $2 == me) { f = 1 } END { exit !f }'; then
   echo "INFO replication lists a replica at a loopback or this pod's address; is replica-announce-ip set? Adding replicas from CLUSTER REPLICAS"
   good=$(echo "$candidates" | awk -v me="$POD_IP" '!($2 ~ /^127\./ || $2 == "::1" || (me != "" && $2 == me))')
   myid=$(cli localhost "$PORT" CLUSTER MYID | tr -d '\r')
-  # Connected replicas not marked failing, and not already in good. Their
-  # offset is unknown, so it is 0: a replica with a known offset ranks first.
-  # The port is the announced one (the TLS port, under tls-cluster), or a
+  # Connected replicas not marked failing, and not already in good. The
+  # port is the announced one (the TLS port, under tls-cluster), or a
   # tls-port field if one is shown; 0 means this node's own port.
-  extra=$(cli localhost "$PORT" CLUSTER REPLICAS "$myid" | tr -d '\r' | awk -v me="$POD_IP" -v myport="$PORT" -v tls="$VALKEY_TLS_ENABLED" -v known=" $(echo "$good" | awk '{ printf "%s:%s ", $2, $3 }')" '
+  others=$(cli localhost "$PORT" CLUSTER REPLICAS "$myid" | tr -d '\r' | awk -v me="$POD_IP" -v myport="$PORT" -v tls="$VALKEY_TLS_ENABLED" -v known=" $(echo "$good" | awk '{ printf "%s:%s ", $2, $3 }')" '
     $3 ~ /fail/ || $8 != "connected" { next }
     {
       n = split($2, f, ",")
@@ -140,10 +141,22 @@ if echo "$candidates" | awk -v me="$POD_IP" '$2 ~ /^127\./ || $2 == "::1" || (me
       if (port == "" || port == "0") port = myport
       if (addr == "" || addr ~ /^127\./ || addr == "::1" || addr == me) next
       if (index(known, " " addr ":" port " ") > 0) next
-      print 0, addr, port
+      print addr, port
     }')
+  # The cluster bus doesn't say whether a replica is in sync, so ask each
+  # one, as INFO replication's state=online would: a replica still loading
+  # its snapshot can't take a failover. Its own offset ranks it.
+  extra=$(echo "$others" | while read -r addr port; do
+    [ -n "$addr" ] || continue
+    [ "$(date +%s)" -lt "$DEADLINE" ] || break
+    cli "$addr" "$port" INFO replication | tr -d '\r' | awk -v addr="$addr" -v port="$port" -F: '
+      $1 == "master_link_status" { link = $2 }
+      $1 == "master_sync_in_progress" { sync = $2 }
+      $1 == "slave_repl_offset" { offset = $2 }
+      END { if (link == "up" && sync == "0") print (offset == "" ? 0 : offset), addr, port }'
+  done)
   candidates=$(printf '%s\n%s\n' "$good" "$extra" | sed '/^$/d')
-  [ -n "$candidates" ] || echo "no replica announces a usable address; not handing slots over"
+  [ -n "$candidates" ] || echo "no replica in sync announces a usable address; not handing slots over"
 fi
 best=""
 if [ -n "$local_ips" ]; then

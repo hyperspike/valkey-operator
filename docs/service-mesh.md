@@ -119,6 +119,42 @@ by pod IP, without protocol sniffing or a per-pod proxy.
       serviceMesh: IstioAmbient
   ```
 
+  A tunnel on 15008 can reach any port of the pod, so with this the policy
+  only decides who reaches the pods, not which ports: any client it lets in
+  can also reach the cluster bus (16379) and the exporter (9121). Keep
+  those to the Valkey's own pods and Prometheus with an `AuthorizationPolicy`,
+  for example:
+
+  ```yaml
+  apiVersion: security.istio.io/v1
+  kind: AuthorizationPolicy
+  metadata:
+    name: my-valkey
+  spec:
+    selector:
+      matchLabels:
+        app.kubernetes.io/instance: my-valkey
+        app.kubernetes.io/component: valkey
+    action: ALLOW
+    rules:
+    - to:
+      - operation:
+          ports: ["6379"]
+    - from:
+      - source:
+          # The Valkey's pods run as a service account named after it.
+          principals: ["cluster.local/ns/my-ns/sa/my-valkey"]
+      to:
+      - operation:
+          ports: ["16379"]
+    - from:
+      - source:
+          namespaces: ["monitoring"]
+      to:
+      - operation:
+          ports: ["9121"]
+  ```
+
 * **No waypoints.** Waypoints have no Redis features, and they only handle
   traffic sent to a Service. A cluster client's first connection would go
   through one, but the `MOVED` redirects to pod IPs and the cluster bus would

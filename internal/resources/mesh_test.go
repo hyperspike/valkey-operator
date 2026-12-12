@@ -72,7 +72,11 @@ func TestPodMetadata(t *testing.T) {
 			"app.kubernetes.io/instance":  "other",
 			"app.kubernetes.io/component": "other",
 		},
-		Annotations: map[string]string{"proxy.istio.io/config": "{}"},
+		Annotations: map[string]string{
+			"proxy.istio.io/config":    "{}",
+			PasswordRevisionAnnotation: "x",
+			PodMetadataHashAnnotation:  "bogus",
+		},
 	}
 	sts := StatefulSet(vk, StatefulSetOptions{Config: &globalcfg.Config{}})
 	tmpl := sts.Spec.Template
@@ -86,6 +90,9 @@ func TestPodMetadata(t *testing.T) {
 	}
 	if tmpl.Annotations["proxy.istio.io/config"] != "{}" || tmpl.Annotations[PodMetadataHashAnnotation] == "" {
 		t.Errorf("pod annotations %v", tmpl.Annotations)
+	}
+	if tmpl.Annotations[PasswordRevisionAnnotation] == "x" || tmpl.Annotations[PodMetadataHashAnnotation] == "bogus" {
+		t.Errorf("podMetadata set an operator annotation: %v", tmpl.Annotations)
 	}
 	if _, ok := sts.Labels["sidecar.istio.io/inject"]; ok {
 		t.Error("podMetadata labels on the StatefulSet itself")
@@ -113,7 +120,7 @@ func TestProxyPodMetadata(t *testing.T) {
 		Spec: hyperv1.ValkeySpec{ExternalAccess: &hyperv1.ExternalAccess{Enabled: true, Type: "Proxy",
 			Proxy: &hyperv1.ProxySettings{PodMetadata: &hyperv1.PodMetadata{
 				Labels:      map[string]string{"sidecar.istio.io/inject": "false", "app.kubernetes.io/component": "x"},
-				Annotations: map[string]string{"a": "b"},
+				Annotations: map[string]string{"a": "b", PasswordRevisionAnnotation: "x"},
 			}}}}}
 	d := ProxyDeployment(vk)
 	tmpl := d.Spec.Template
@@ -124,6 +131,9 @@ func TestProxyPodMetadata(t *testing.T) {
 		if tmpl.Labels[k] != v {
 			t.Errorf("podMetadata overrode proxy selector label %s: %q", k, tmpl.Labels[k])
 		}
+	}
+	if _, ok := tmpl.Annotations[PasswordRevisionAnnotation]; ok {
+		t.Error("proxy podMetadata set an operator annotation")
 	}
 	if _, ok := d.Labels["sidecar.istio.io/inject"]; ok {
 		t.Error("podMetadata labels on the Deployment itself")

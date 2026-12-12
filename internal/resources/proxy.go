@@ -18,7 +18,6 @@ package resources
 
 import (
 	"fmt"
-	"maps"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -218,7 +217,8 @@ func proxySDSSecrets() map[string]string {
 
 // proxyPodMetadata is the proxy pod template's metadata: the proxy's labels
 // with proxy.podMetadata's, which can't override the ones the Deployment
-// selects its pods by, and proxy.podMetadata's annotations.
+// selects its pods by, and proxy.podMetadata's annotations, but for the
+// operator's own.
 func proxyPodMetadata(valkey *hyperv1.Valkey, proxyLabels map[string]string) metav1.ObjectMeta {
 	var pm *hyperv1.PodMetadata
 	if p := valkey.Spec.ExternalAccess.Proxy; p != nil {
@@ -230,8 +230,8 @@ func proxyPodMetadata(valkey *hyperv1.Valkey, proxyLabels map[string]string) met
 	om := metav1.ObjectMeta{
 		Labels: MergeLabels(MergeLabels(proxyLabels, pm.Labels), ComponentSelector(valkey, ValkeyProxy)),
 	}
-	if len(pm.Annotations) > 0 {
-		om.Annotations = maps.Clone(pm.Annotations)
+	if a := userPodAnnotations(pm.Annotations); len(a) > 0 {
+		om.Annotations = a
 	}
 	return om
 }

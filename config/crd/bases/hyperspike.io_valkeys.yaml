@@ -1755,7 +1755,10 @@ spec:
                       delivers all traffic between pods in the mesh to port 15008 (HBONE),
                       so a policy that doesn't open it cuts the nodes off from each other,
                       the operator and clients. IstioAmbient opens 15008 to every source
-                      the policy lets in.
+                      the policy lets in. A tunnel on 15008 can reach any port of the pod,
+                      so with it the policy no longer keeps clients off the cluster bus
+                      (16379) or the exporter (9121): restrict those ports with an Istio
+                      AuthorizationPolicy.
                     enum:
                     - None
                     - IstioAmbient
@@ -1882,7 +1885,9 @@ spec:
                   the Valkey's other objects, which the Valkey's own labels go to. Use it
                   for settings a service mesh or other admission webhook reads from a
                   pod, such as sidecar.istio.io/inject or istio.io/dataplane-mode. They
-                  can't override the labels the operator selects its pods by. Changing
+                  can't override the labels the operator selects its pods by, and
+                  annotations under hyperspike.io/, which the operator owns, are dropped.
+                  Changing
                   them restarts the pods, one at a time, as the pod's mesh settings are
                   only read when it is created.
                 properties:
