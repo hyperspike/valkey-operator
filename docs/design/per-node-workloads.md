@@ -1,7 +1,7 @@
 # Design: per-node StatefulSets
 
 Issue: [#437](https://github.com/hyperspike/valkey-operator/issues/437)
-Status: phase 1 in progress.
+Status: phases 1 and 2 implemented.
 
 ## Decision
 
@@ -171,7 +171,26 @@ notes and `docs/` must say so.
    counting (`upgrade.go`), the surge StatefulSet itself, and node indexes
    taken from pod names (`cluster.PodIndex`, which reads `cache-3-0` as 0).
 2. PerNode for new Valkeys: creation, rollout, scaling, hibernation and
-   surge. The field is immutable at first.
+   surge. The field is immutable at first. Done (`internal/controller/pernode.go`),
+   with these differences from the plan above:
+   - Nodes are held and released from the top, as in the shared model, so
+     the held nodes are always 0 to partition-1 and `rolloutBlocked`,
+     `repairRollout` and the surge planner read both models alike. Choosing
+     the order (replicas first) is left for later; nothing else assumes it.
+   - Surge pods stay in one `<name>-surge` StatefulSet made from the node
+     template, without the node label, rather than one per surge node. They
+     are temporary and on emptyDir, so nothing is gained by splitting them.
+   - Claims are created but never changed: a `spec.storage` change is
+     reported in `StorageSynced`, as for the shared StatefulSet, until the
+     resize of phase 4.
+   - `status.workloadModel` comes with the migration (phase 3); until then
+     the spec can't change, so it would only repeat it.
+   - Node indexes come from the `hyperspike.io/node` label
+     (`cluster.Pod.Index`), not from the pod name.
+   - A PerNode Valkey `cache` and a StatefulSet-model Valkey `cache-1` in
+     the same namespace would both want StatefulSet `cache-1`. The second
+     to be created fails to apply it (it is owned by the other Valkey);
+     nothing is overwritten.
 3. Migration in both directions; the field becomes mutable.
 4. Claim resize and per-node scheduling (primaries on separate hosts and
    zones).

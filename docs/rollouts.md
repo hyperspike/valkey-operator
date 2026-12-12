@@ -46,6 +46,34 @@ healthy and every replica is in sync:
   (that image is gone, say) while pods with a higher number still run on it:
   make the old template work again.
 
+## Workload model
+
+By default every node of a Valkey runs in one StatefulSet named after it,
+and pod `<name>-<i>` is node `i`. With `spec.workloadModel: PerNode` each
+node runs in a StatefulSet of its own instead:
+
+| Object | Name |
+|---|---|
+| StatefulSet | `<name>-<i>`, one replica |
+| Pod | `<name>-<i>-0` |
+| Data claim | `valkey-data-<name>-<i>`, made by the operator |
+
+```yaml
+spec:
+  workloadModel: PerNode
+```
+
+Rollouts, scaling, hibernation and surge pods work the same way in both
+models, and nodes are replaced in the same order. The operator creates each
+node's claim and deletes it according to
+`spec.persistentVolumeClaimRetentionPolicy`. `kubectl get sts` lists one
+StatefulSet per node. Anything that addresses a pod by name must use the
+`-0` suffix.
+
+The model can only be set when the Valkey is created, and not on a member of
+a global Valkey. Moving an existing Valkey between models is planned
+([#437](https://github.com/hyperspike/valkey-operator/issues/437)).
+
 ## Operator upgrades
 
 > Needs a release newer than v0.4.0. Upgrading *to* the first such release is
