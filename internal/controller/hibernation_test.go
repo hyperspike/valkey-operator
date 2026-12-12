@@ -52,6 +52,10 @@ func TestHibernationBlocked(t *testing.T) {
 	if hibernationBlocked(vk) == "" {
 		t.Fatal("whenScaled: Delete allowed to hibernate")
 	}
+	vk.Spec.WorkloadModel = hyperv1.WorkloadPerNode
+	if got := hibernationBlocked(vk); got != "" {
+		t.Fatalf("PerNode with whenScaled: Delete refused: %s", got)
+	}
 	vk = hibernatingValkey()
 	vk.Status.Persistence = &hyperv1.PersistenceSpec{Mode: hyperv1.PersistenceNone}
 	if hibernationBlocked(vk) == "" {

@@ -331,7 +331,8 @@ func (w *perNodeWorkload) admit(ctx context.Context, st *workloadState, plans []
 // each node (when the rollout is gated), or kept off while an upgrade waits.
 func (w *perNodeWorkload) updateNodes(ctx context.Context, plans []*nodePlan, wait string) error {
 	r, valkey := w.r, w.valkey
-	var changed []string
+	var names []string
+	fields := map[string]bool{}
 	for _, p := range plans {
 		sts := p.desired
 		switch {
@@ -349,21 +350,30 @@ func (w *perNodeWorkload) updateNodes(ctx context.Context, plans []*nodePlan, wa
 			// The template stays as it is, and with it what it was made from.
 			setUserConfigShape(sts, p.existing.Annotations[resources.UserConfigShapeAnnotation])
 		}
-		fields, err := changedFields(&p.existing.Spec, &sts.Spec)
+		diff, err := changedFields(&p.existing.Spec, &sts.Spec)
 		if err != nil {
 			return err
 		}
-		if len(fields) > 0 {
+		if len(diff) > 0 {
 			sessionFrom(ctx).changed()
-			changed = append(changed, fmt.Sprintf("%s (%s)", sts.Name, strings.Join(fields, ", ")))
+			names = append(names, sts.Name)
+			for _, f := range diff {
+				fields[f] = true
+			}
 		}
 		if _, err := r.applyChild(ctx, valkey, sts); err != nil {
 			return err
 		}
 	}
-	if len(changed) > 0 {
-		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Update", "%s",
-			"StatefulSets updated: "+strings.Join(changed, "; "))
+	if len(names) > 0 {
+		// One event for every node: an event's message holds 1024
+		// characters at most.
+		msg := fmt.Sprintf("%d StatefulSets of %s/%s are updated (%s)", len(names), valkey.Namespace, valkey.Name,
+			strings.Join(slices.Sorted(maps.Keys(fields)), ", "))
+		if len(msg) > 1000 {
+			msg = msg[:1000] + "...)"
+		}
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Update", "%s", msg)
 	}
 	return nil
 }

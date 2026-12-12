@@ -34,7 +34,11 @@ func hibernationBlocked(valkey *hyperv1.Valkey) string {
 	if valkey.Spec.EmptyDir != nil {
 		return "the data is on emptyDir volumes, which are deleted with the pods"
 	}
-	if p := resources.RetentionPolicy(valkey); p != nil && p.WhenScaled == appsv1.DeletePersistentVolumeClaimRetentionPolicyType {
+	// With one StatefulSet per node the operator deletes a node's claim
+	// only when the node is removed, not when its StatefulSet is scaled
+	// to 0.
+	if p := resources.RetentionPolicy(valkey); p != nil && p.WhenScaled == appsv1.DeletePersistentVolumeClaimRetentionPolicyType &&
+		!resources.PerNode(valkey) {
 		return "persistentVolumeClaimRetentionPolicy.whenScaled is Delete, so the volumes would be deleted with the pods"
 	}
 	// status.persistence is what the nodes run; a switch away from none

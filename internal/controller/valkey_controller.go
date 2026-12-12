@@ -141,7 +141,7 @@ type zoneEntry struct {
 	expires time.Time
 }
 
-// +kubebuilder:rbac:groups=hyperspike.io,resources=valkeys,verbs=get;list;watch
+// +kubebuilder:rbac:groups=hyperspike.io,resources=valkeys,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=hyperspike.io,resources=valkeys/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=hyperspike.io,resources=valkeys/finalizers,verbs=update
 // +kubebuilder:rbac:groups=cert-manager.io,resources=clusterissuers;issuers,verbs=get;list;watch

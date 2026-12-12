@@ -66,7 +66,8 @@ spec:
 Rollouts, scaling, hibernation and surge pods work the same way in both
 models, and nodes are replaced in the same order. The operator creates each
 node's claim and deletes it according to
-`spec.persistentVolumeClaimRetentionPolicy`. `kubectl get sts` lists one
+`spec.persistentVolumeClaimRetentionPolicy`. `whenScaled: Delete` deletes a
+claim only when its node is removed, so such a Valkey can still hibernate. `kubectl get sts` lists one
 StatefulSet per node. Anything that addresses a pod by name must use the
 `-0` suffix.
 

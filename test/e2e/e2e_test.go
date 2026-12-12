@@ -302,7 +302,12 @@ func stopWriter(cluster, pw string) (total, failed int, lost []int) {
 			acked = append(acked, i)
 		}
 	}
-	out, err := valkeyCLI(cluster+"-0", pw, b.String())
+	// Through any of its pods: <cluster>-0, or <cluster>-0-0 with one
+	// StatefulSet per node.
+	pod, err := kubectl("get", "pods", "-l", "app.kubernetes.io/instance="+cluster+",app.kubernetes.io/component=valkey",
+		"-o", "jsonpath={.items[0].metadata.name}")
+	Expect(err).NotTo(HaveOccurred(), pod)
+	out, err := valkeyCLI(strings.TrimSpace(pod), pw, b.String())
 	Expect(err).NotTo(HaveOccurred(), out)
 	got := replies(out)
 	Expect(got).To(HaveLen(len(acked)), "one reply per read")
