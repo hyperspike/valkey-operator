@@ -11,18 +11,20 @@
 # replica and syncs the newer data.
 #
 # It holds only when that can help: nodes.conf says this node was a primary
-# that owned slots, one of its replicas can win an election with data newer
-# than this node's, and enough other primaries answer to elect it (a majority
-# of the slot owners). A replica can when it was in sync with this node until
-# it went down (it has run since before its link dropped, so it didn't restart
-# from a snapshot of its own), and neither cluster-replica-no-failover nor
-# cluster-replica-validity-factor keeps it from an election. A clean exit
-# through the preStop hook or Valkey 9's shutdown-on-sigterm failover leaves
-# the node a replica, so it starts at once. The hold ends when a replica
-# reports itself primary, or after three node timeouts; the node then starts
-# as before. From the first check on, HOLD exists, which the liveness probe
-# takes for alive, and SIGTERM ends the script, as there is no server yet to
-# shut down.
+# that owned slots, it has no append-only file to restore its writes from
+# (with appendonly yes, it comes back with them at once), one of its replicas
+# can win an election with data newer than this node's, and enough other
+# primaries answer to elect it (a majority of the slot owners). A replica can
+# when it was in sync with this node until it went down (it has run since
+# before its link dropped, so it didn't restart from a snapshot of its own),
+# and neither cluster-replica-no-failover nor cluster-replica-validity-factor
+# keeps it from an election. A clean exit through the preStop hook or Valkey
+# 9's shutdown-on-sigterm failover leaves the node a replica, so it starts at
+# once. The hold ends when any replica of this node reports itself primary,
+# or after three node timeouts (the longest of the replicas' and the other
+# primaries'); the node then starts as before. From the first check on, HOLD
+# exists, which the liveness probe takes for alive, and SIGTERM ends the
+# script, as there is no server yet to shut down.
 
 # shellcheck disable=SC2086 # ${hp} is "host port", split on purpose.
 
@@ -75,6 +77,11 @@ echo "$me" | awk '{ exit !($3 ~ /master/ && NF > 8) }' || start "$@"
 replicas=$(awk -v id="$myid" '$4 == id' "$NODES")
 [ -n "$replicas" ] || start "$@"
 
+# An append-only file holds the writes since the last snapshot.
+if awk '$1 == "appendonly" { v = $2 } END { exit v != "yes" }' "$CONF" && [ -d /data/appendonlydir ]; then
+  start "$@"
+fi
+
 # From here on, there is no server for the liveness probe to ask, and sh as
 # PID 1 would ignore SIGTERM, so a deleted pod would sit out its grace period.
 touch "$HOLD"
@@ -92,6 +99,12 @@ conf() {
 
 timeout_ms=$(awk '$1 == "cluster-node-timeout" { v = $2 } END { print v + 0 }' "$CONF")
 [ "$timeout_ms" -gt 0 ] || timeout_ms=15000
+conf_timeout=$timeout_ms
+
+# longest MS raises timeout_ms to MS.
+longest() {
+  if [ "${1:-0}" -gt "$timeout_ms" ] 2>/dev/null; then timeout_ms=$1; fi
+}
 
 # The replicas that can take the shard over with newer data than this node's.
 eligible=""
@@ -109,13 +122,19 @@ while IFS= read -r line; do
     [ "${down:--1}" -ge 0 ] 2>/dev/null || continue
     [ "${uptime:-0}" -gt "$down" ] 2>/dev/null || continue
     cfg=$(cli ${hp} CONFIG GET cluster-node-timeout cluster-replica-no-failover cluster-replica-validity-factor repl-ping-replica-period)
-    t=$(echo "$cfg" | conf cluster-node-timeout "$timeout_ms")
+    t=$(echo "$cfg" | conf cluster-node-timeout "$conf_timeout")
     [ "$(echo "$cfg" | conf cluster-replica-no-failover no)" = "no" ] || continue
     factor=$(echo "$cfg" | conf cluster-replica-validity-factor 10)
     ping=$(echo "$cfg" | conf repl-ping-replica-period 10)
-    # By the election its data is about a node timeout older still.
-    if [ "$factor" -gt 0 ] && [ $(( down * 1000 + t )) -gt $(( t * factor + ping * 1000 )) ]; then continue; fi
-    timeout_ms=$t
+    # Valkey's own check at the election: the data's age, less the node
+    # timeout it took to call the primary failed, within factor node
+    # timeouts and a ping period. The election comes a node timeout after
+    # the link dropped at the earliest, and a second or two after that.
+    age=$(( down * 1000 ))
+    [ "$age" -ge "$t" ] || age=$t
+    age=$(( age - t + 2000 ))
+    if [ "$factor" -gt 0 ] && [ "$age" -gt $(( t * factor + ping * 1000 )) ]; then continue; fi
+    longest "$t"
   fi
   eligible="$eligible$hp
 "
@@ -138,7 +157,11 @@ while IFS= read -r line; do
   [ "$up" -lt "$need" ] || break
   [ -n "$line" ] || continue
   hp=$(node "$line")
-  if cli ${hp} PING | grep -q PONG; then up=$((up + 1)); fi
+  if cli ${hp} PING | grep -q PONG; then
+    up=$((up + 1))
+    # The other primaries call this node failed after their node timeout.
+    longest "$(cli ${hp} CONFIG GET cluster-node-timeout | conf cluster-node-timeout 0)"
+  fi
 done <<EOF
 $others
 EOF
@@ -151,14 +174,16 @@ limit=$(( timeout_ms * 3 / 1000 ))
 echo "start.sh: this node was a primary and its replicas hold newer writes; waiting up to ${limit}s for one to take over"
 deadline=$(( $(date +%s) + limit ))
 while [ "$(date +%s)" -lt "$deadline" ]; do
-  while IFS= read -r hp; do
-    [ -n "$hp" ] || continue
+  # Any of the replicas, as one ruled out above may still win.
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    hp=$(node "$line")
     if cli ${hp} ROLE | head -n1 | grep -q '^master'; then
       echo "start.sh: $hp took the shard over; starting as its replica"
       start "$@"
     fi
   done <<EOF
-$eligible
+$replicas
 EOF
   # In the background, so that a SIGTERM is handled at once.
   sleep 1 &

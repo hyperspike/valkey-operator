@@ -69,10 +69,12 @@ slots, when one of its replicas can win an election with newer data (it was
 in sync until the primary went down, and neither
 `cluster-replica-no-failover` nor `cluster-replica-validity-factor` rules it
 out) and enough other primaries answer to elect it; otherwise, and after
-three node timeouts at most, it starts at once. A shard without replicas has nothing newer to wait for: use `aof` or
-`rdb+aof` there for data that has to survive a crash. Rollouts, drains and
-deleted pods aren't affected either way, as the primary hands over to a
-replica before it stops.
+three node timeouts at most, it starts at once. With `aof` and `rdb+aof` it
+doesn't hold: the node restores its writes from the append-only file and
+comes back within seconds. A shard without replicas has nothing newer to
+wait for: use `aof` or `rdb+aof` there for data that has to survive a crash.
+Rollouts, drains and deleted pods aren't affected either way, as the primary
+hands over to a replica before it stops.
 
 Pods from before this behaviour get it with their next rollout.
 

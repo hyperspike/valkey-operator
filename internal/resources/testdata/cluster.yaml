@@ -4,7 +4,7 @@ data:
   ping_liveness_local.sh: (714 bytes)
   ping_readiness_local.sh: (3393 bytes)
   prestop.sh: (3542 bytes)
-  start.sh: (6310 bytes)
+  start.sh: (7387 bytes)
   valkey.conf: |
     bind * -::*
     protected-mode yes
@@ -217,7 +217,10 @@ spec:
       containers:
       - command:
         - sh
-        - /scripts/start.sh
+        - -c
+        - if [ -r /scripts/start.sh ]; then exec sh /scripts/start.sh "$@"; fi; exec
+          "$@"
+        - start.sh
         - valkey-server
         - /valkey/etc/valkey.conf
         - --include
@@ -456,7 +459,10 @@ spec:
       containers:
       - command:
         - sh
-        - /scripts/start.sh
+        - -c
+        - if [ -r /scripts/start.sh ]; then exec sh /scripts/start.sh "$@"; fi; exec
+          "$@"
+        - start.sh
         - valkey-server
         - /valkey/etc/valkey.conf
         - --include

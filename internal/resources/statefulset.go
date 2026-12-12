@@ -422,12 +422,14 @@ func Command(valkey *hyperv1.Valkey, global *Global) []string {
 		return cmd
 	}
 	// start.sh holds a primary coming back from a crash until a replica
-	// has taken over.
+	// has taken over. The scripts ConfigMap is mounted as a directory, so a
+	// running pod sees it change: should an older operator rewrite it
+	// without start.sh, the container starts valkey-server directly.
 	if cmd[0] == "sh" {
-		cmd[len(cmd)-1] = strings.Replace(cmd[len(cmd)-1], `exec valkey-server "$@"`, `exec sh `+StartScriptPath+` valkey-server "$@"`, 1)
+		cmd[len(cmd)-1] = strings.Replace(cmd[len(cmd)-1], execServer, execStartServer, 1)
 		return cmd
 	}
-	return append([]string{"sh", StartScriptPath}, cmd...)
+	return append([]string{"sh", "-c", startWrapper, StartScript}, cmd...)
 }
 
 // StartScript is the scripts ConfigMap's key for start.sh, which the nodes of
@@ -437,14 +439,23 @@ const (
 	StartScriptPath = "/scripts/" + StartScript
 )
 
+const (
+	// startWrapper runs its arguments through start.sh when there is one.
+	startWrapper = `if [ -r ` + StartScriptPath + ` ]; then exec sh ` + StartScriptPath + ` "$@"; fi; exec "$@"`
+	// execServer ends the LoadBalancer member's shell before start.sh, and
+	// execStartServer with it.
+	execServer      = `exec valkey-server "$@"`
+	execStartServer = `if [ -r ` + StartScriptPath + ` ]; then exec sh ` + StartScriptPath + ` valkey-server "$@"; fi; ` + execServer
+)
+
 // WithoutStartScript is a Command as operators before start.sh wrote it.
 func WithoutStartScript(cmd []string) []string {
-	if len(cmd) > 2 && cmd[0] == "sh" && cmd[1] == StartScriptPath {
-		return slices.Clone(cmd[2:])
+	if len(cmd) > 4 && cmd[0] == "sh" && cmd[1] == "-c" && cmd[2] == startWrapper {
+		return slices.Clone(cmd[4:])
 	}
 	out := slices.Clone(cmd)
 	if len(out) > 0 {
-		out[len(out)-1] = strings.Replace(out[len(out)-1], `exec sh `+StartScriptPath+` valkey-server "$@"`, `exec valkey-server "$@"`, 1)
+		out[len(out)-1] = strings.Replace(out[len(out)-1], execStartServer, execServer, 1)
 	}
 	return out
 }

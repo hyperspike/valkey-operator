@@ -4,7 +4,7 @@ data:
   ping_liveness_local.sh: (714 bytes)
   ping_readiness_local.sh: (3393 bytes)
   prestop.sh: (3542 bytes)
-  start.sh: (6310 bytes)
+  start.sh: (7387 bytes)
   valkey.conf: |
     bind * -::*
     protected-mode yes
@@ -222,7 +222,8 @@ spec:
           < "$f" || true; fi; set -- /valkey/etc/valkey.conf --include /valkey/auth/auth.conf
           --cluster-announce-hostname "$POD_NAME.east.vk-headless.ns.svc.clusterset.local";
           if [ -n "$ip" ]; then set -- "$@" --cluster-announce-ip "$ip" --replica-announce-ip
-          "$ip"; fi; exec sh /scripts/start.sh valkey-server "$@"
+          "$ip"; fi; if [ -r /scripts/start.sh ]; then exec sh /scripts/start.sh valkey-server
+          "$@"; fi; exec valkey-server "$@"
         env:
         - name: POD_NAME
           valueFrom:
