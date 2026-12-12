@@ -3,17 +3,21 @@
 # online replica with a graceful CLUSTER FAILOVER before the pod stops, so a
 # drain, eviction or delete costs its shard a sub-second pause rather than a
 # cluster-node-timeout of failed writes. Replicas, standalone servers and
-# primaries without a replica just exit. It never fails: a hook that errors
+# primaries without any replica just exit. It never fails: a hook that errors
 # would only delay the shutdown.
 #
-# A primary that is still one when the handover can't finish (no replica in
-# sync, or it timed out) pauses writes, saves a snapshot and then leaves
-# SAVED, so that start.sh knows the snapshot holds every write and starts it
-# at once. Only with save rules (rdb) and without the append-only file: with
-# none, a snapshot would bring back data the mode promises to drop, and with
-# the append-only file start.sh starts at once anyway.
+# A primary with replicas that is still one when the handover can't finish
+# (no replica in sync, or it timed out) pauses writes, saves a snapshot and
+# then leaves SAVED, so that start.sh knows the snapshot holds every write and
+# starts it at once rather than holding it back for a replica. Only with save
+# rules (rdb) and without the append-only file: with none, a snapshot would
+# bring back data the mode promises to drop, and with the append-only file
+# start.sh starts at once anyway. Only when the container runs start.sh
+# (STARTED): elsewhere nothing would remove SAVED, and a later crash of a
+# pod that does run it would take an old SAVED for a clean stop.
 
 SAVED=/data/.saved
+STARTED=/tmp/valkey-start-sh
 rm -f "$SAVED" 2>/dev/null
 
 if [ -n "$VALKEY_PASSWORD" ]; then export REDISCLI_AUTH="$VALKEY_PASSWORD"; fi
@@ -53,6 +57,10 @@ slots=$(cli localhost "$PORT" CLUSTER NODES | tr -d '\r' | awk '/myself/ { print
 # leaves SAVED: nothing written after the snapshot, it holds every write.
 # The pause outlasts the hook and the shutdown; the server's exit ends it.
 save_all() {
+  [ -e "$STARTED" ] || exit 0
+  # Without any replica, start.sh starts at once: there is nothing to save
+  # for, and the shutdown saves anyway.
+  [ -n "$(cli localhost "$PORT" CLUSTER REPLICAS "$(cli localhost "$PORT" CLUSTER MYID | tr -d '\r')" | tr -d '\r')" ] || exit 0
   persist=$(cli localhost "$PORT" CONFIG GET save appendonly | tr -d '\r' |
     awk 'p == "save" { s = $0 } p == "appendonly" { a = $0 } { p = $0 } END { print (s != "" && a == "no") ? "yes" : "no" }')
   [ "$persist" = yes ] || exit 0

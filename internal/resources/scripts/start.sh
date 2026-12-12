@@ -22,9 +22,10 @@
 # 9's shutdown-on-sigterm failover leaves the node a replica, so it starts at
 # once; one whose handover didn't finish starts at once too, when the preStop
 # hook's marker shows it saved a snapshot with writes paused. The
-# hold ends when a replica of this node reports itself primary of this
-# node's slots, or after three node timeouts (the longest of the replicas' and the other
-# primaries'); the node then starts as before. From the first check on, HOLD
+# hold ends when a replica of this node reports itself primary of any of
+# this node's slots, or about three node timeouts (the longest of the
+# replicas' and the other primaries') after the script started; the node then
+# starts as before. From the first check on, HOLD
 # exists, which the liveness probe takes for alive, and SIGTERM ends the
 # script, as there is no server yet to shut down.
 
@@ -36,8 +37,13 @@ CONF=/valkey/etc/valkey.conf
 # prestop.sh leaves SAVED once a primary that couldn't hand over has saved a
 # snapshot with writes paused until it exited: that snapshot holds every write.
 SAVED=/data/.saved
+# STARTED tells prestop.sh that this pod's container runs start.sh, so a
+# SAVED it leaves is read and removed by the next start. /tmp is the pod's
+# emptyDir: it outlives a container restart, not the pod.
+STARTED=/tmp/valkey-start-sh
 
 rm -f "$HOLD"
+touch "$STARTED"
 
 clean=no
 if [ -e "$SAVED" ]; then
@@ -106,10 +112,25 @@ fi
 # The slot ranges this node owned, without the ones it was migrating.
 myslots=$(echo "$me" | awk '{ for (i = 9; i <= NF; i++) if ($i !~ /^\[/) printf "%s ", $i }')
 
-# took HOST PORT succeeds when that node is a primary of this node's slots.
+# took HOST PORT succeeds when that node is a primary of any of this node's
+# slots. Ranges are compared slot by slot, as a migration since may have
+# split or merged them.
 took() {
-  cli "$1" "$2" CLUSTER NODES | tr -d '\r' | awk -v mine=" $myslots" '
-    $3 ~ /myself/ && $3 ~ /master/ { for (i = 9; i <= NF; i++) if (index(mine, " " $i " ") > 0) f = 1 }
+  cli "$1" "$2" CLUSTER NODES | tr -d '\r' | awk -v mine="$myslots" '
+    function span(r, lohi) {
+      if (split(r, lohi, "-") == 2) { lo = lohi[1] + 0; hi = lohi[2] + 0 } else { lo = r + 0; hi = lo }
+    }
+    BEGIN {
+      n = split(mine, rs, " ")
+      for (j = 1; j <= n; j++) { span(rs[j]); for (s = lo; s <= hi; s++) own[s] = 1 }
+    }
+    $3 ~ /myself/ && $3 ~ /master/ {
+      for (i = 9; i <= NF; i++) {
+        if ($i ~ /^\[/) continue
+        span($i)
+        for (s = lo; s <= hi; s++) if (s in own) { f = 1; break }
+      }
+    }
     END { exit !f }'
 }
 
@@ -124,6 +145,7 @@ fi
 # From here on, there is no server for the liveness probe to ask, and sh as
 # PID 1 would ignore SIGTERM, so a deleted pod would sit out its grace period.
 touch "$HOLD"
+began=$(date +%s)
 trap 'rm -f "$HOLD"; exit 0' TERM INT
 
 # field NAME prints NAME's value from INFO output on stdin.
@@ -213,8 +235,8 @@ if [ "$up" -lt "$need" ]; then
 fi
 
 limit=$(( timeout_ms * 3 / 1000 ))
-echo "start.sh: this node was a primary and its replicas hold newer writes; waiting up to ${limit}s for one to take over"
-deadline=$(( $(date +%s) + limit ))
+deadline=$(( began + limit ))
+echo "start.sh: this node was a primary and its replicas hold newer writes; waiting up to $(( deadline - $(date +%s) ))s more for one to take over"
 while [ "$(date +%s)" -lt "$deadline" ]; do
   # Any of the replicas, as one ruled out above may still win.
   while IFS= read -r line; do
