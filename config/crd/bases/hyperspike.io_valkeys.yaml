@@ -1395,9 +1395,12 @@ spec:
                       description: |-
                         Image holds the module, so it need not be built into the Valkey
                         image. It is mounted read-only into the Valkey container as an image
-                        volume, which needs Kubernetes 1.35 or later (1.33 with the
-                        ImageVolume feature gate). The module must be built for the Valkey
-                        version and CPU architecture the pods run. Changing it rolls the pods.
+                        volume: on by default since Kubernetes 1.35 and GA in 1.36. The
+                        nodes' container runtime must support image volumes too (containerd
+                        2.1 or later, CRI-O 1.31 or later); with one that does not, the pods
+                        fail to start and their events say why. The module must be built for
+                        the Valkey version and CPU architecture the pods run. Changing it
+                        rolls the pods.
                       properties:
                         pullPolicy:
                           description: |-

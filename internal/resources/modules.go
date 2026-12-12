@@ -115,13 +115,15 @@ func hasModuleImage(valkey *hyperv1.Valkey) bool {
 
 // ModuleImageUnsupportedMessage says why a cluster rejected module images.
 const ModuleImageUnsupportedMessage = "spec.modules[].image needs image volumes, which this cluster does not serve " +
-	"(Kubernetes 1.35 or later, or 1.33 with the ImageVolume feature gate)"
+	"(on by default since Kubernetes 1.35, GA in 1.36)"
 
 // ModuleImageVolumeError explains a StatefulSet the API server rejected for
 // a volume with no source. A server that does not serve image volumes
-// (before Kubernetes 1.35, or 1.33 and 1.34 without the ImageVolume feature
-// gate) drops the image field and then finds no volume type. Without this,
-// the cause hides in a validation message that never names spec.modules.
+// (one older than 1.35 without the ImageVolume feature gate) drops the image
+// field and then finds no volume type. Every Kubernetes release still
+// supported upstream serves them, so this only catches older clusters; then
+// the cause would otherwise hide in a validation message that never names
+// spec.modules.
 func ModuleImageVolumeError(valkey *hyperv1.Valkey, err error) error {
 	if err == nil || !hasModuleImage(valkey) || !apierrors.IsInvalid(err) {
 		return nil
