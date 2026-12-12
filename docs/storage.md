@@ -74,8 +74,10 @@ doesn't hold: the node restores its writes from the append-only file and
 comes back within seconds. A shard without replicas has nothing newer to
 wait for: use `aof` or `rdb+aof` there for data that has to survive a crash.
 Rollouts, drains and deleted pods aren't held either way: the primary hands
-over to a replica before it stops, and when that can't finish (no replica in
-sync), it saves a snapshot as it stops and starts at once on that.
+over to a replica before it stops. When that can't finish (no replica in
+sync), with `rdb` it pauses writes and saves a snapshot that holds them all,
+and starts at once on that; with `none` it saves nothing, and comes back as
+after a crash.
 
 Pods from before this behaviour get it with their next rollout.
 

@@ -5,11 +5,16 @@
 # cluster-node-timeout of failed writes. Replicas, standalone servers and
 # primaries without a replica just exit. It never fails: a hook that errors
 # would only delay the shutdown.
+#
+# A primary that is still one when the handover can't finish (no replica in
+# sync, or it timed out) pauses writes, saves a snapshot and then leaves
+# SAVED, so that start.sh knows the snapshot holds every write and starts it
+# at once. Only with save rules (rdb) and without the append-only file: with
+# none, a snapshot would bring back data the mode promises to drop, and with
+# the append-only file start.sh starts at once anyway.
 
-# start.sh takes a snapshot newer than this marker for a stop on purpose
-# that saved every write, and starts such a primary at once even when the
-# handover below doesn't finish.
-touch /data/.stopping 2>/dev/null
+SAVED=/data/.saved
+rm -f "$SAVED" 2>/dev/null
 
 if [ -n "$VALKEY_PASSWORD" ]; then export REDISCLI_AUTH="$VALKEY_PASSWORD"; fi
 WAIT=${VALKEY_PRESTOP_FAILOVER_WAIT:-20}
@@ -44,6 +49,27 @@ echo "$repl" | grep -q '^role:master' || exit 0
 slots=$(cli localhost "$PORT" CLUSTER NODES | tr -d '\r' | awk '/myself/ { print NF - 8 }')
 [ "${slots:-0}" -gt 0 ] || exit 0
 
+# save_all pauses writes until the server exits and saves a snapshot, then
+# leaves SAVED: nothing written after the snapshot, it holds every write.
+# The pause outlasts the hook and the shutdown; the server's exit ends it.
+save_all() {
+  persist=$(cli localhost "$PORT" CONFIG GET save appendonly | tr -d '\r' |
+    awk 'p == "save" { s = $0 } p == "appendonly" { a = $0 } { p = $0 } END { print (s != "" && a == "no") ? "yes" : "no" }')
+  [ "$persist" = yes ] || exit 0
+  cli localhost "$PORT" CLIENT PAUSE 3600000 WRITE | grep -q OK || exit 0
+  # SAVE may take longer than cli's 5 seconds; the grace period bounds it.
+  if [ "$VALKEY_TLS_ENABLED" = "yes" ]; then
+    out=$(valkey-cli -h localhost -p "$PORT" --tls --cacert "$VALKEY_TLS_CA_FILE" --cert "$VALKEY_TLS_CERT_FILE" --key "$VALKEY_TLS_KEY_FILE" SAVE)
+  else
+    out=$(valkey-cli -h localhost -p "$PORT" SAVE)
+  fi
+  if echo "$out" | grep -q OK; then
+    touch "$SAVED"
+    echo "saved a snapshot with writes paused"
+  fi
+  exit 0
+}
+
 # In a global Valkey, prefer a replica in this member: the ones whose
 # announced hostname ends in VALKEY_LOCAL_HOST_SUFFIX. Handing the shard to a
 # replica in another region works too (the home fails it back), so that is
@@ -77,12 +103,12 @@ if [ -n "$local_ips" ]; then
   best=$(echo "$candidates" | awk -v ips=" $local_ips " 'index(ips, " " $2 " ") > 0' | sort -rn | head -n 1)
 fi
 [ -n "$best" ] || best=$(echo "$candidates" | sort -rn | head -n 1)
-[ -n "$best" ] || exit 0
+[ -n "$best" ] || save_all
 
 ip=$(echo "$best" | cut -d' ' -f2)
 port=$(echo "$best" | cut -d' ' -f3)
 echo "handing slots over to $ip:$port"
-cli "$ip" "$port" CLUSTER FAILOVER || exit 0
+cli "$ip" "$port" CLUSTER FAILOVER || save_all
 
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
   role=$(cli localhost "$PORT" ROLE | head -n 1 | tr -d '\r')
@@ -93,4 +119,4 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
   sleep 1
 done
 echo "failover to $ip:$port did not complete within ${WAIT}s"
-exit 0
+save_all

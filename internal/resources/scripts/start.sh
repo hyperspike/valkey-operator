@@ -21,7 +21,7 @@
 # keeps it from an election. A clean exit through the preStop hook or Valkey
 # 9's shutdown-on-sigterm failover leaves the node a replica, so it starts at
 # once; one whose handover didn't finish starts at once too, when the preStop
-# hook's marker shows its server saved a snapshot after the hook began. The
+# hook's marker shows it saved a snapshot with writes paused. The
 # hold ends when a replica of this node reports itself primary of this
 # node's slots, or after three node timeouts (the longest of the replicas' and the other
 # primaries'); the node then starts as before. From the first check on, HOLD
@@ -33,19 +33,25 @@
 HOLD=/tmp/valkey-holding
 NODES=/data/nodes.conf
 CONF=/valkey/etc/valkey.conf
-# prestop.sh leaves STOPPING when the pod is being stopped on purpose.
-STOPPING=/data/.stopping
-DUMP=/data/dump.rdb
+# prestop.sh leaves SAVED once a primary that couldn't hand over has saved a
+# snapshot with writes paused until it exited: that snapshot holds every write.
+SAVED=/data/.saved
 
 rm -f "$HOLD"
 
-# A planned stop whose server saved after the preStop hook began: the
-# snapshot holds every write, whether or not the hook handed over.
 clean=no
-if [ -e "$STOPPING" ]; then
-  if [ "$DUMP" -nt "$STOPPING" ]; then clean=yes; fi
-  rm -f "$STOPPING"
+if [ -e "$SAVED" ]; then
+  clean=yes
+  rm -f "$SAVED"
 fi
+
+# A global member on network LoadBalancer announces its load balancer IP,
+# which the other members reach, while its clusterset hostname may not
+# resolve in every member: there, reach the nodes by their IP.
+by_ip=no
+for a in "$@"; do
+  if [ "$a" = "--cluster-announce-ip" ]; then by_ip=yes; fi
+done
 
 start() {
   rm -f "$HOLD"
@@ -69,17 +75,18 @@ cli() {
 }
 
 # node LINE prints "host port" of a nodes.conf line: the announced hostname
-# when there is one, else the IP. nodes.conf keeps the plaintext port in the
+# when there is one (it survives a pod's new IP), else the IP, and the IP
+# when by_ip is yes. nodes.conf keeps the plaintext port in the
 # address, 0 with TLS (port 0), and the TLS port in a tls-port= field.
 node() {
-  echo "$1" | awk -v tls="$VALKEY_TLS_ENABLED" -v dflt="${VALKEY_TLS_PORT_NUMBER:-$VALKEY_PORT_NUMBER}" '{
+  echo "$1" | awk -v tls="$VALKEY_TLS_ENABLED" -v dflt="${VALKEY_TLS_PORT_NUMBER:-$VALKEY_PORT_NUMBER}" -v byip="$by_ip" '{
     n = split($2, a, ",")
     addr = a[1]
     sub(/@.*/, "", addr)
     port = addr; sub(/.*:/, "", port)
     host = addr; sub(/:[0-9]+$/, "", host)
     for (i = 2; i <= n; i++) {
-      if (i == 2 && a[i] !~ /=/ && a[i] != "") host = a[i]
+      if (i == 2 && a[i] !~ /=/ && a[i] != "" && byip != "yes") host = a[i]
       if (tls == "yes" && a[i] ~ /^tls-port=/) { p = a[i]; sub(/^tls-port=/, "", p); if (p + 0 > 0) port = p }
     }
     if (port + 0 == 0 && dflt != "") port = dflt

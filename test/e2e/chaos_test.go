@@ -73,6 +73,12 @@ func heal() {
 // Deleting the pod wouldn't do, not even by force: the kubelet still runs the
 // preStop hook, which hands the shard over first.
 func crash(pod string) {
+	// A PodChaos injects once: drop the last test's, so that this one kills.
+	_, err := kubectl("delete", "podchaos", killName, "--ignore-not-found", "--wait")
+	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(func() {
+		_, _ = kubectl("delete", "podchaos", killName, "--ignore-not-found")
+	})
 	Expect(apply(fmt.Sprintf(`apiVersion: chaos-mesh.org/v1alpha1
 kind: PodChaos
 metadata:
@@ -86,7 +92,7 @@ spec:
     pods:
       default: [%s]
 `, killName, pod))).To(Succeed())
-	_, err := kubectl("wait", "podchaos/"+killName, "--for=condition=AllInjected", "--timeout=2m")
+	_, err = kubectl("wait", "podchaos/"+killName, "--for=condition=AllInjected", "--timeout=2m")
 	Expect(err).NotTo(HaveOccurred())
 }
 
