@@ -3,8 +3,8 @@
 data:
   ping_liveness_local.sh: (819 bytes)
   ping_readiness_local.sh: (3769 bytes)
-  prestop.sh: (5568 bytes)
-  start.sh: (10044 bytes)
+  prestop.sh: (6155 bytes)
+  start.sh: (10758 bytes)
   valkey.conf: |
     loadmodule /mod.so a b
     bind * -::*

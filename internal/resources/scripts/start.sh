@@ -111,6 +111,9 @@ fi
 
 # The slot ranges this node owned, without the ones it was migrating.
 myslots=$(echo "$me" | awk '{ for (i = 9; i <= NF; i++) if ($i !~ /^\[/) printf "%s ", $i }')
+# Only migrating or importing entries: no slot a replica could be seen to
+# take, so nothing to wait for.
+[ -n "$myslots" ] || start "$@"
 
 # took HOST PORT succeeds when that node is a primary of any of this node's
 # slots. Ranges are compared slot by slot, as a migration since may have
@@ -137,8 +140,14 @@ took() {
 replicas=$(awk -v id="$myid" '$4 == id' "$NODES")
 [ -n "$replicas" ] || start "$@"
 
+# confval NAME DEFAULT prints NAME's last value in valkey.conf (extraConfig
+# comes after the defaults), unquoted.
+confval() {
+  awk -v k="$1" -v d="$2" '$1 == k { v = $2 } END { gsub(/^"|"$/, "", v); print (v == "" ? d : v) }' "$CONF"
+}
+
 # An append-only file holds the writes since the last snapshot.
-if awk '$1 == "appendonly" { v = $2 } END { exit v != "yes" }' "$CONF" && [ -d /data/appendonlydir ]; then
+if [ "$(confval appendonly no)" = yes ] && [ -d "$(confval dir /data)/$(confval appenddirname appendonlydir)" ]; then
   start "$@"
 fi
 
@@ -179,6 +188,10 @@ while IFS= read -r line; do
     # A primary of other slots by now, as nodes.conf is behind: no help.
     took ${hp} || continue
   else
+    # Still a replica of this node: nodes.conf may be behind a replica
+    # migration or a manual move, and a replica of another primary that is
+    # down too would look just like one of this node's.
+    cli ${hp} CLUSTER NODES | tr -d '\r' | awk -v id="$myid" '$3 ~ /myself/ { f = ($4 == id) } END { exit !f }' || continue
     # Linked to no one since this node went down, and running since before.
     [ "$(echo "$info" | field master_link_status)" = "down" ] || continue
     down=$(echo "$info" | field master_link_down_since_seconds)

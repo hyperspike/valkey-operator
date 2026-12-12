@@ -583,8 +583,8 @@ func terminationGracePeriod(valkey *hyperv1.Valkey) int64 {
 }
 
 // preStopFailoverWait is how long the preStop hook waits for a primary's
-// failover: half the grace period, so the shutdown save keeps the rest, and
-// at most 30s.
+// failover: half the grace period, so a save (the hook's or the shutdown's)
+// keeps the rest, and at most 30s.
 func preStopFailoverWait(valkey *hyperv1.Valkey) int64 {
 	return max(1, min(30, terminationGracePeriod(valkey)/2))
 }
