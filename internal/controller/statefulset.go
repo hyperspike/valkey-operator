@@ -62,6 +62,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	if err := r.Get(ctx, client.ObjectKeyFromObject(sts), existing); apierrors.IsNotFound(err) {
 		sessionFrom(ctx).changed()
 		sts.Annotations = r.appliedAnnotations(valkey)
+		setUserConfigShape(sts, resources.UserConfigShape(valkey))
 		if _, err := r.applyChild(ctx, valkey, sts); err != nil {
 			return err
 		}
@@ -80,6 +81,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		return err
 	}
 	keepImmutable(existing, sts)
+	keepLiveConfigHash(valkey, existing, sts)
 	if holdReplicas && existing.Spec.Replicas != nil && *existing.Spec.Replicas > *sts.Spec.Replicas {
 		// Keep the pods until their slots have moved; apply everything else.
 		sts.Spec.Replicas = ptr.To(*existing.Spec.Replicas)
@@ -119,6 +121,12 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		case gatedRollout(valkey):
 			sts.Spec.UpdateStrategy = holdAll(existing)
 		}
+	}
+	if wait != "" {
+		// The template stays as it is, and with it what it was made from.
+		setUserConfigShape(sts, existing.Annotations[resources.UserConfigShapeAnnotation])
+	} else {
+		setUserConfigShape(sts, resources.UserConfigShape(valkey))
 	}
 	r.setRetentionPolicyCondition(valkey, equality.Semantic.DeepEqual(
 		resources.NormalizeRetentionPolicy(stored.Spec.PersistentVolumeClaimRetentionPolicy),
@@ -197,6 +205,33 @@ func keepImmutable(existing, sts *appsv1.StatefulSet) {
 	if existing.Spec.Selector != nil {
 		sts.Spec.Template.Labels = resources.MergeLabels(sts.Spec.Template.Labels, existing.Spec.Selector.MatchLabels)
 	}
+}
+
+// keepLiveConfigHash keeps the pod template's config hash when modules and
+// extraConfig differ from what the pods were made from only in the values of
+// live directives, which the liveConfig phase applies without a restart.
+func keepLiveConfigHash(valkey *hyperv1.Valkey, existing, sts *appsv1.StatefulSet) {
+	shape := existing.Annotations[resources.UserConfigShapeAnnotation]
+	was, ok := existing.Spec.Template.Annotations[resources.UserConfigHashAnnotation]
+	if shape == "" || !ok || shape != resources.UserConfigShape(valkey) {
+		return
+	}
+	if sts.Spec.Template.Annotations == nil {
+		sts.Spec.Template.Annotations = map[string]string{}
+	}
+	sts.Spec.Template.Annotations[resources.UserConfigHashAnnotation] = was
+}
+
+// setUserConfigShape records what the pod template's config hash stands for,
+// less the live values.
+func setUserConfigShape(sts *appsv1.StatefulSet, shape string) {
+	if shape == "" {
+		return
+	}
+	if sts.Annotations == nil {
+		sts.Annotations = map[string]string{}
+	}
+	sts.Annotations[resources.UserConfigShapeAnnotation] = shape
 }
 
 // rollingAnnotations are the pod template annotations whose change is a
