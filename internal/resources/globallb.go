@@ -23,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 )
@@ -51,8 +52,8 @@ func GlobalLBService(valkey *hyperv1.Valkey, i int, annotations map[string]strin
 			PublishNotReadyAddresses: true,
 			Selector:                 map[string]string{"statefulset.kubernetes.io/pod-name": fmt.Sprintf("%s-%d", valkey.Name, i)},
 			Ports: []corev1.ServicePort{
-				{Name: PortName, Port: ValkeyPort, TargetPort: intstr.FromString(PortName), Protocol: corev1.ProtocolTCP},
-				{Name: BusPortName, Port: ValkeyPort + 10000, TargetPort: intstr.FromString(BusPortName), Protocol: corev1.ProtocolTCP},
+				{Name: PortName, Port: ValkeyPort, TargetPort: intstr.FromString(PortName), Protocol: corev1.ProtocolTCP, AppProtocol: ptr.To(appProtocolTCP)},
+				{Name: BusPortName, Port: ValkeyPort + 10000, TargetPort: intstr.FromString(BusPortName), Protocol: corev1.ProtocolTCP, AppProtocol: ptr.To(appProtocolTCP)},
 			},
 		},
 	}

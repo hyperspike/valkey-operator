@@ -115,6 +115,25 @@ candidates=$(echo "$repl" | sed -n 's/^slave[0-9]*://p' | awk -F, '{
   }
   if (state == "online" && ip != "" && port != "") print offset, ip, port
 }')
+# A replica listed at a loopback address, or at this pod's own, was seen
+# through a service mesh sidecar, which connects from 127.0.0.6: its real
+# address is unknown, and a failover sent there would come back to this node.
+# Nodes announce their pod IP (replica-announce-ip), so this only happens
+# when that is missing: say so, and take the replicas' addresses from the
+# cluster instead, which they announce themselves.
+if echo "$candidates" | awk -v me="$POD_IP" '$2 ~ /^127\./ || $2 == "::1" || (me != "" && $2 == me) { f = 1 } END { exit !f }'; then
+  echo "INFO replication lists a replica at a loopback or this pod's address; is replica-announce-ip set? Using CLUSTER REPLICAS instead"
+  myid=$(cli localhost "$PORT" CLUSTER MYID | tr -d '\r')
+  # Connected replicas not marked failing; nodes share the port. The offset
+  # is unknown here, so it is 0 for all, and the first one is taken.
+  candidates=$(cli localhost "$PORT" CLUSTER REPLICAS "$myid" | tr -d '\r' | awk -v me="$POD_IP" -v port="$PORT" '
+    $3 ~ /fail/ || $8 != "connected" { next }
+    {
+      addr = $2; sub(/,.*/, "", addr); sub(/@.*/, "", addr); sub(/:[0-9]+$/, "", addr)
+      if (addr != "" && addr !~ /^127\./ && addr != "::1" && addr != me) print 0, addr, port
+    }')
+  [ -n "$candidates" ] || echo "no replica announces a usable address; not handing slots over"
+fi
 best=""
 if [ -n "$local_ips" ]; then
   best=$(echo "$candidates" | awk -v ips=" $local_ips " 'index(ips, " " $2 " ") > 0' | sort -rn | head -n 1)

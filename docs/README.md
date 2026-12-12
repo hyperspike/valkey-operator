@@ -16,6 +16,7 @@ cluster or a single server.
 - [Authentication](authentication.md): the password, rotating it, and the operator's own users
 - [TLS](tls.md): certificates from cert-manager, and client certificates
 - [Network policies](network-policies.md): who can connect, with Kubernetes, Calico or Cilium policies
+- [Service meshes](service-mesh.md): running in Istio, in sidecar or ambient mode
 - [Scheduling](scheduling.md): spreading pods over nodes and zones
 
 ## Running a cluster

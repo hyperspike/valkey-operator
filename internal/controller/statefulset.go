@@ -253,7 +253,7 @@ func setUserConfigShape(sts *appsv1.StatefulSet, shape string) {
 // rollingAnnotations are the pod template annotations whose change is a
 // reason to restart the pods: they stand for a change in what the pods read
 // at startup.
-var rollingAnnotations = []string{resources.UserConfigHashAnnotation, resources.PasswordRevisionAnnotation}
+var rollingAnnotations = []string{resources.UserConfigHashAnnotation, resources.PasswordRevisionAnnotation, resources.PodMetadataHashAnnotation}
 
 // quietTemplate is the desired pod template without the changes that are no
 // reason to restart the pods, which wait for the next rollout that has one:
@@ -263,6 +263,7 @@ var rollingAnnotations = []string{resources.UserConfigHashAnnotation, resources.
 //   - the move to auth.conf of a template from before it (legacyAuthTemplate);
 //   - the exporter's move to the _exporter user (legacyExporterTemplate);
 //   - the move to start.sh (legacyStartTemplate);
+//   - announcing the pod IP (legacyAnnounceTemplate);
 //   - an empty affinity (which turns the default one off) where there is none:
 //     the API server stores one or the other depending on what was there
 //     before.
@@ -270,6 +271,9 @@ func quietTemplate(valkey *hyperv1.Valkey, live, desired *corev1.PodTemplateSpec
 	t := desired.DeepCopy()
 	if usesStartScript(t) && !usesStartScript(live) {
 		t = legacyStartTemplate(t)
+	}
+	if announcesIP(t) && !announcesIP(live) {
+		t = legacyAnnounceTemplate(t)
 	}
 	if usesExporterUser(t) && !usesExporterUser(live) {
 		t = legacyExporterTemplate(valkey, t)

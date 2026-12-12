@@ -34,6 +34,10 @@ issuerRef:
 The operator emits an `IssuerKind` warning event when an `issuerRef` without a
 kind names a ClusterIssuer but no Issuer exists in the namespace.
 
+In a service mesh, which encrypts traffic between pods already, `spec.tls`
+encrypts it a second time. See [Service meshes](service-mesh.md#tls) for
+when to keep it.
+
 ## Client certificates
 
 `spec.tlsClientAuth` asks clients for a certificate signed by the same CA as

@@ -181,6 +181,16 @@ type ValkeySpec struct {
 	// +optional
 	NetworkPolicy *NetworkPolicySpec `json:"networkPolicy,omitempty"`
 
+	// PodMetadata are labels and annotations for the Valkey pods only, not
+	// the Valkey's other objects, which the Valkey's own labels go to. Use it
+	// for settings a service mesh or other admission webhook reads from a
+	// pod, such as sidecar.istio.io/inject or istio.io/dataplane-mode. They
+	// can't override the labels the operator selects its pods by. Changing
+	// them restarts the pods, one at a time, as the pod's mesh settings are
+	// only read when it is created.
+	// +optional
+	PodMetadata *PodMetadata `json:"podMetadata,omitempty"`
+
 	// Anonymous Auth.
 	//
 	// If true, clients can login without providing a password. If
@@ -609,6 +619,39 @@ type NetworkPolicySpec struct {
 	// +optional
 	// +listType=atomic
 	Metrics []networkingv1.NetworkPolicyPeer `json:"metrics,omitempty"`
+
+	// ServiceMesh is the mesh the Valkey's pods are in, which the policy
+	// lets through: None (the default) or IstioAmbient. Istio's ambient mode
+	// delivers all traffic between pods in the mesh to port 15008 (HBONE),
+	// so a policy that doesn't open it cuts the nodes off from each other,
+	// the operator and clients. IstioAmbient opens 15008 to every source
+	// the policy lets in.
+	// +kubebuilder:default:=None
+	// +optional
+	ServiceMesh ServiceMeshType `json:"serviceMesh,omitempty"`
+}
+
+// ServiceMeshType is the service mesh a NetworkPolicy makes room for.
+// +kubebuilder:validation:Enum=None;IstioAmbient
+type ServiceMeshType string
+
+const (
+	// ServiceMeshNone is no mesh, or one that keeps the ports, as Istio's
+	// sidecar mode does.
+	ServiceMeshNone ServiceMeshType = "None"
+	// ServiceMeshIstioAmbient is Istio's ambient mode.
+	ServiceMeshIstioAmbient ServiceMeshType = "IstioAmbient"
+)
+
+// PodMetadata are labels and annotations to put on pods.
+type PodMetadata struct {
+	// Labels to add to the pods.
+	// +optional
+	Labels map[string]string `json:"labels,omitempty"`
+
+	// Annotations to add to the pods.
+	// +optional
+	Annotations map[string]string `json:"annotations,omitempty"`
 }
 
 // ProxySettings defines the proxy settings
@@ -637,6 +680,12 @@ type ProxySettings struct {
 	// External Hostname for the proxy
 	// +optional
 	Hostname string `json:"hostname,omitempty"`
+
+	// PodMetadata are labels and annotations for the proxy pods, for
+	// example to keep them out of a service mesh, as their traffic comes
+	// from outside it.
+	// +optional
+	PodMetadata *PodMetadata `json:"podMetadata,omitempty"`
 }
 
 // LoadBalancerSettings defines the load balancer settings

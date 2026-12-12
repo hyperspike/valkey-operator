@@ -18,6 +18,7 @@ package resources
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -215,6 +216,26 @@ func proxySDSSecrets() map[string]string {
 	}
 }
 
+// proxyPodMetadata is the proxy pod template's metadata: the proxy's labels
+// with proxy.podMetadata's, which can't override the ones the Deployment
+// selects its pods by, and proxy.podMetadata's annotations.
+func proxyPodMetadata(valkey *hyperv1.Valkey, proxyLabels map[string]string) metav1.ObjectMeta {
+	var pm *hyperv1.PodMetadata
+	if p := valkey.Spec.ExternalAccess.Proxy; p != nil {
+		pm = p.PodMetadata
+	}
+	if pm == nil {
+		return metav1.ObjectMeta{Labels: proxyLabels}
+	}
+	om := metav1.ObjectMeta{
+		Labels: MergeLabels(MergeLabels(proxyLabels, pm.Labels), ComponentSelector(valkey, ValkeyProxy)),
+	}
+	if len(pm.Annotations) > 0 {
+		om.Annotations = maps.Clone(pm.Annotations)
+	}
+	return om
+}
+
 // ProxyDeployment runs the Envoy proxy.
 func ProxyDeployment(valkey *hyperv1.Valkey) *appsv1.Deployment {
 	valkey = valkey.DeepCopy() // the object must share nothing with the CR
@@ -243,9 +264,7 @@ func ProxyDeployment(valkey *hyperv1.Valkey) *appsv1.Deployment {
 				MatchLabels: ComponentSelector(valkey, ValkeyProxy),
 			},
 			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: proxyLabels,
-				},
+				ObjectMeta: proxyPodMetadata(valkey, proxyLabels),
 				Spec: corev1.PodSpec{
 					ImagePullSecrets: imagePullSecrets(valkey),
 					Containers: []corev1.Container{

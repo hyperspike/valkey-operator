@@ -44,6 +44,11 @@ clusters. With `type: Cilium` a ClusterMesh member instead lets in the
 Valkey's pods and the operator of every cluster in the mesh, by label. Egress
 is not restricted.
 
+In an Istio ambient mesh, set `serviceMesh: IstioAmbient`: ambient delivers
+all traffic between mesh pods to port 15008, which the policy then opens to
+every source it lets in. Without it, the policy cuts the nodes off from each
+other. See [Service meshes](service-mesh.md).
+
 | type | object | needs |
 |------|--------|-------|
 | `Kubernetes` | `networking.k8s.io/v1` `NetworkPolicy` | any CNI that enforces policies |
