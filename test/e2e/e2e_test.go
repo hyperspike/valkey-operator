@@ -1119,6 +1119,29 @@ spec:
 
 		checkWrites(rolloutName, pw)
 
+		By("stopping a primary's server with SIGTERM alone, which hands its slots over without preStop")
+		Eventually(func(g Gomega) {
+			for i := 0; i < 6; i++ {
+				out, err := valkeyCLI(fmt.Sprintf("%s-%d", rolloutName, i), pw, "", "config", "get", "shutdown-on-sigterm")
+				g.Expect(err).NotTo(HaveOccurred(), out)
+				g.Expect(out).To(ContainSubstring("failover"))
+			}
+		}, 2*time.Minute, 2*time.Second).Should(Succeed())
+		startWriter(rolloutName, pw)
+		time.Sleep(10 * time.Second) // checkWrites wants more than 100 writes
+		primary = primaryPod(rolloutName, pw, 6)
+		// The server is PID 1: signalling it directly skips the preStop hook,
+		// as when a mesh or a failed hook leaves only the signal.
+		out, err := kubectl("exec", primary, "-c", "valkey", "--", "sh", "-c", "kill -TERM 1")
+		Expect(err).NotTo(HaveOccurred(), out)
+		Eventually(func(g Gomega) {
+			out, err := valkeyCLI(primary, pw, "", "role")
+			g.Expect(err).NotTo(HaveOccurred(), out)
+			g.Expect(out).To(HavePrefix("slave"), "%s came back as a replica", primary)
+		}, 2*time.Minute, 2*time.Second).Should(Succeed())
+		waitForReady(rolloutName, 6)
+		checkWrites(rolloutName, pw)
+
 		Expect(eventReasons(rolloutName)).NotTo(ContainSubstring("FailoverTimeout"))
 	})
 
