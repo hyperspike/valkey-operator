@@ -7,7 +7,6 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -28,19 +27,16 @@ import (
 // it first. That takes every pod above it to be on the new template or
 // broken too, so no pod that works is replaced here.
 func (r *ValkeyReconciler) repairRollout(ctx context.Context, valkey *hyperv1.Valkey) error {
-	sts := &appsv1.StatefulSet{}
-	if err := r.Get(ctx, client.ObjectKeyFromObject(valkey), sts); err != nil {
-		return client.IgnoreNotFound(err)
+	w := r.workload(valkey)
+	st, err := w.load(ctx)
+	if err != nil || st == nil {
+		return err
 	}
-	if !gatedRollout(valkey) || sts.Status.ObservedGeneration < sts.Generation || sts.Status.UpdateRevision == "" ||
-		!rolloutHeld(sts) && !statefulSetRolling(sts) {
+	if !gatedRollout(valkey) || st.settling || st.revision == "" || !st.held() && !st.rolling {
 		return nil
 	}
-	partition := 0
-	if ru := sts.Spec.UpdateStrategy.RollingUpdate; ru != nil {
-		partition = int(min(ptr.Deref(ru.Partition, 0), ptr.Deref(sts.Spec.Replicas, 1)))
-	}
-	pods, broken, err := r.brokenPods(ctx, valkey, sts, partition)
+	partition := st.partition
+	broken, err := r.brokenPods(ctx, valkey, st)
 	if err != nil {
 		return err
 	}
@@ -49,17 +45,18 @@ func (r *ValkeyReconciler) repairRollout(ctx context.Context, valkey *hyperv1.Va
 	}
 
 	next := partition
-	for next > 0 && letsPass(sts, pods[next-1], broken[next-1]) {
+	for next > 0 && letsPass(st.nodes[next-1], broken[next-1]) {
 		next--
 	}
 	if next < partition {
 		// The pods are deleted once the StatefulSet controller has seen it,
 		// or they would come back as they were.
 		log.FromContext(ctx).Info("letting broken pods take the new pod template", "partition", next)
-		return r.setPartition(ctx, sts, int32(next)) // #nosec G115 -- at most the replica count
+		return w.release(ctx, st, next)
 	}
-	for idx, pod := range pods {
-		if !broken[idx] || idx < partition && podRevision(pod) == sts.Status.CurrentRevision {
+	for idx, node := range st.nodes {
+		pod := node.pod
+		if !broken[idx] || !node.released && node.current {
 			// The latter would come back the same.
 			continue
 		}
@@ -73,66 +70,54 @@ func (r *ValkeyReconciler) repairRollout(ctx context.Context, valkey *hyperv1.Va
 	return nil
 }
 
-// brokenPods returns the pods of the StatefulSet by ordinal (nil for one that
-// doesn't exist), and which of them can't start on a template that isn't the
-// latest and can be deleted. One whose server runs only counts if the
-// partition lets repairRollout replace it: asking for that hands its shard
-// over.
-func (r *ValkeyReconciler) brokenPods(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet, partition int) (pods []*corev1.Pod, broken []bool, err error) {
-	list := &corev1.PodList{}
-	if err := r.List(ctx, list, client.InNamespace(valkey.Namespace), client.MatchingLabels(resources.SelectorLabels(valkey))); err != nil {
-		return nil, nil, err
-	}
-	replicas := int(ptr.Deref(sts.Spec.Replicas, 1))
-	pods, broken = make([]*corev1.Pod, replicas), make([]bool, replicas)
+// brokenPods reports which of the workload's nodes, by index, have a pod
+// that can't start on a template that isn't the latest and can be deleted.
+// One whose server runs only counts if repairRollout may replace it: asking
+// for that hands its shard over.
+func (r *ValkeyReconciler) brokenPods(ctx context.Context, valkey *hyperv1.Valkey, st *workloadState) (broken []bool, err error) {
+	broken = make([]bool, len(st.nodes))
 	whole := true
-	for i := range list.Items {
-		pod := &list.Items[i]
-		idx, err := cluster.PodIndex(pod.Name)
-		if err != nil || idx >= replicas {
-			continue
-		}
-		pods[idx] = pod
-		whole = whole && pod.DeletionTimestamp == nil
+	for _, node := range st.nodes {
+		whole = whole && node.pod != nil && node.pod.DeletionTimestamp == nil
 	}
-	whole = whole && !slices.Contains(pods, nil)
 	// From the top, as a rollout goes. Only one pod whose server runs is
 	// replaced at a time, and only while no other is missing.
-	for idx := replicas - 1; idx >= 0; idx-- {
-		pod := pods[idx]
-		if pod == nil || podRevision(pod) == sts.Status.UpdateRevision || pod.DeletionTimestamp != nil || podReady(pod) || !podStuck(pod) {
+	for idx := len(st.nodes) - 1; idx >= 0; idx-- {
+		node := st.nodes[idx]
+		pod := node.pod
+		if pod == nil || node.updated || pod.DeletionTimestamp != nil || podReady(pod) || !podStuck(pod) {
 			continue
 		}
 		running, ran := serverState(pod)
 		var err error
 		if !running || valkey.Spec.Standalone {
 			broken[idx], err = r.losesNothing(ctx, valkey, ran)
-		} else if whole && replaceable(sts, pods, broken, idx, partition) {
+		} else if whole && replaceable(st, broken, idx) {
 			whole = false
-			broken[idx], err = r.mayStop(ctx, valkey, sts, idx)
+			broken[idx], err = r.mayStop(ctx, valkey, st, idx)
 		}
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
-	return pods, broken, nil
+	return broken, nil
 }
 
-// letsPass reports whether the partition may be lowered past a pod: no pod
-// that works is replaced by it.
-func letsPass(sts *appsv1.StatefulSet, pod *corev1.Pod, broken bool) bool {
-	return pod != nil && (broken || podRevision(pod) == sts.Status.UpdateRevision)
+// letsPass reports whether the node may be released for a node below it to
+// be: no pod that works is replaced by it.
+func letsPass(node workloadNode, broken bool) bool {
+	return node.pod != nil && (broken || node.updated)
 }
 
 // replaceable reports whether repairRollout would replace the pod at idx if it
 // is broken, given which of those above it are: it would come back on another
-// template, or the partition can be lowered past it.
-func replaceable(sts *appsv1.StatefulSet, pods []*corev1.Pod, broken []bool, idx, partition int) bool {
-	if idx >= partition || podRevision(pods[idx]) != sts.Status.CurrentRevision {
+// template, or the node can be released.
+func replaceable(st *workloadState, broken []bool, idx int) bool {
+	if st.nodes[idx].released || !st.nodes[idx].current {
 		return true
 	}
-	for above := idx + 1; above < partition; above++ {
-		if !letsPass(sts, pods[above], broken[above]) {
+	for above := idx + 1; above < st.partition; above++ {
+		if !letsPass(st.nodes[above], broken[above]) {
 			return false
 		}
 	}
@@ -192,7 +177,7 @@ func (r *ValkeyReconciler) losesNothing(ctx context.Context, valkey *hyperv1.Val
 // another container that can't start. That takes what a rollout asks for (see
 // rolloutBlocked), other than that every pod is Ready; a primary is handed
 // over first, or, without replicas, taken over by a surge pod.
-func (r *ValkeyReconciler) mayStop(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet, idx int) (bool, error) {
+func (r *ValkeyReconciler) mayStop(ctx context.Context, valkey *hyperv1.Valkey, st *workloadState, idx int) (bool, error) {
 	snap, err := r.observe(ctx, valkey)
 	if err != nil {
 		return false, err
@@ -222,6 +207,6 @@ func (r *ValkeyReconciler) mayStop(ctx context.Context, valkey *hyperv1.Valkey, 
 		log.FromContext(ctx).V(1).Info("not replacing a broken pod yet", "ordinal", idx, "reason", reason)
 		return false, nil
 	}
-	reason, err := r.handOffPrimary(ctx, valkey, sts, idx)
+	reason, err := r.handOffPrimary(ctx, valkey, st, idx)
 	return err == nil && reason == "", err
 }

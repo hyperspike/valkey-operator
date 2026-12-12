@@ -196,12 +196,11 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 // isShrinking reports whether the desired pod count is below the current one.
 func (r *ValkeyReconciler) isShrinking(ctx context.Context, valkey *hyperv1.Valkey) (bool, error) {
-	sts := &appsv1.StatefulSet{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: valkey.Name}, sts); err != nil {
-		return false, client.IgnoreNotFound(err)
+	st, err := r.loadWorkload(ctx, valkey)
+	if err != nil || st == nil {
+		return false, err
 	}
-	desired := resources.PodCount(valkey)
-	return sts.Spec.Replicas != nil && *sts.Spec.Replicas > desired, nil
+	return st.size > resources.PodCount(valkey), nil
 }
 
 func (r *ValkeyReconciler) validateValkeySpec(valkey *hyperv1.Valkey) error {

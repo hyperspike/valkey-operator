@@ -8,8 +8,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
@@ -90,49 +88,32 @@ func (r *ValkeyReconciler) reconcileHibernation(ctx context.Context, valkey *hyp
 		}
 	}
 
-	sts := &appsv1.StatefulSet{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: valkey.Name}, sts); err != nil {
-		if client.IgnoreNotFound(err) != nil {
-			return true, err
-		}
+	w := r.workload(valkey)
+	st, err := w.load(ctx)
+	if err != nil {
+		return true, err
+	}
+	if st == nil {
 		// Never created: there is nothing to stop, and nothing is created
 		// until the Valkey wakes.
 		r.setHibernated(valkey, metav1.ConditionTrue, "Hibernated", "no pods are running")
 		return true, nil
 	}
-	if sts.Spec.Replicas == nil || *sts.Spec.Replicas != 0 {
-		running := int32(0)
-		if sts.Spec.Replicas != nil {
-			running = *sts.Spec.Replicas
-		}
-		log.FromContext(ctx).Info("hibernating", "pods", running)
-		// Valkey saves its dataset on SIGTERM; the pods get their whole
-		// grace period to do it. All of them stop at once: there is no
-		// redundancy to keep.
-		patch := client.MergeFrom(sts.DeepCopy())
-		zero := int32(0)
-		sts.Spec.Replicas = &zero
-		// Its place in an operator upgrade goes too: with no pods it is
-		// done, and on waking its pods start on the template it has.
-		// Holding on to it, it would come back to a place that another
-		// may have taken meanwhile.
-		delete(sts.Annotations, upgradingAnnotation)
-		if err := r.Patch(ctx, sts, patch); err != nil {
-			return true, err
-		}
-		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Hibernating", "Hibernate", "%s",
-			fmt.Sprintf("Stopping %d pods; their volumes are kept", running))
-	} else if _, ok := sts.Annotations[upgradingAnnotation]; ok {
-		// Hibernated by an operator that kept it.
-		patch := client.MergeFrom(sts.DeepCopy())
-		delete(sts.Annotations, upgradingAnnotation)
-		if err := r.Patch(ctx, sts, patch); err != nil {
-			return true, err
-		}
+	if st.size != 0 {
+		log.FromContext(ctx).Info("hibernating", "pods", st.size)
 	}
-	if sts.Status.Replicas > 0 {
+	// Also when it is stopped already: an operator that hibernated it may
+	// have kept its place in an upgrade.
+	if err := w.hibernate(ctx, st); err != nil {
+		return true, err
+	}
+	if st.size != 0 {
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Hibernating", "Hibernate", "%s",
+			fmt.Sprintf("Stopping %d pods; their volumes are kept", st.size))
+	}
+	if st.running > 0 {
 		r.setHibernated(valkey, metav1.ConditionFalse, "Hibernating",
-			fmt.Sprintf("waiting for %d pods to stop", sts.Status.Replicas))
+			fmt.Sprintf("waiting for %d pods to stop", st.running))
 		return true, nil
 	}
 	r.setHibernated(valkey, metav1.ConditionTrue, "Hibernated",

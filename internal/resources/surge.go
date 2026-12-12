@@ -62,8 +62,8 @@ func SurgeService(valkey *hyperv1.Valkey) *corev1.Service {
 // hostname under the surge Service. It is never updated: OnDelete keeps its
 // pods (which may hold every primary) from being rolled by a later template
 // change.
-func SurgeStatefulSet(valkey *hyperv1.Valkey, main *appsv1.StatefulSet, replicas int32) *appsv1.StatefulSet {
-	tmpl := main.Spec.Template.DeepCopy()
+func SurgeStatefulSet(valkey *hyperv1.Valkey, main *corev1.PodTemplateSpec, replicas int32) *appsv1.StatefulSet {
+	tmpl := main.DeepCopy()
 	sel := ComponentSelector(valkey, ValkeySurge)
 	tmpl.Labels = MergeLabels(tmpl.Labels, sel)
 	delete(tmpl.Labels, appsv1.ControllerRevisionHashLabelKey)

@@ -103,76 +103,68 @@ func podsToReplace(sts *appsv1.StatefulSet) int32 {
 // pods to replace. The partition reaching 0 doesn't end it: that is what has
 // the last pod replaced.
 func (r *ValkeyReconciler) rolloutUnfinished(ctx context.Context, valkey *hyperv1.Valkey) (bool, error) {
-	sts := &appsv1.StatefulSet{}
-	if err := r.Get(ctx, client.ObjectKeyFromObject(valkey), sts); err != nil {
-		return false, client.IgnoreNotFound(err)
+	st, err := r.loadWorkload(ctx, valkey)
+	if err != nil || st == nil {
+		return false, err
 	}
-	return gatedRollout(valkey) && (rolloutHeld(sts) || statefulSetRolling(sts)), nil
+	return gatedRollout(valkey) && (st.held() || st.rolling), nil
 }
 
-// advanceRollout lowers the partition of a held rollout by one pod once
+// advanceRollout releases the next node of a held rollout once
 // every pod already rolled is updated and Ready, the cluster has the expected
 // primaries, every replica is in sync, and the next pod is not a primary
 // (handOffPrimary fails it over first). It reports whether a rollout is still
 // in progress, including one the StatefulSet controller paces itself.
 func (r *ValkeyReconciler) advanceRollout(ctx context.Context, valkey *hyperv1.Valkey) (bool, error) {
 	logger := log.FromContext(ctx)
-	sts := &appsv1.StatefulSet{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: valkey.Name}, sts); err != nil {
-		return false, client.IgnoreNotFound(err)
+	w := r.workload(valkey)
+	st, err := w.load(ctx)
+	if err != nil || st == nil {
+		return false, err
 	}
-	ru := sts.Spec.UpdateStrategy.RollingUpdate
-	if !gatedRollout(valkey) || ru == nil || ru.Partition == nil || *ru.Partition == 0 {
-		return statefulSetRolling(sts), nil
+	if !gatedRollout(valkey) || !st.held() {
+		return st.rolling, nil
 	}
-	if sts.Status.ObservedGeneration < sts.Generation {
+	if st.settling {
 		return true, nil
 	}
-	if sts.Status.UpdateRevision != "" && sts.Status.UpdateRevision == sts.Status.CurrentRevision {
+	if st.upToDate {
 		// Every pod already runs the latest template.
 		r.failovers.clear(valkey)
-		return false, r.setPartition(ctx, sts, 0)
+		return false, w.release(ctx, st, 0)
 	}
-	replicas := int32(0)
-	if sts.Spec.Replicas != nil {
-		replicas = *sts.Spec.Replicas
-	}
-	partition := min(*ru.Partition, replicas)
 
-	if reason, err := r.rolloutBlocked(ctx, valkey, sts, partition); err != nil || reason != "" {
+	if reason, err := r.rolloutBlocked(ctx, valkey, st); err != nil || reason != "" {
 		if reason != "" {
-			logger.V(1).Info("holding rollout", "partition", partition, "reason", reason)
+			logger.V(1).Info("holding rollout", "partition", st.partition, "reason", reason)
 		}
 		return true, err
 	}
 	if surgeEligible(valkey) {
 		// Start temporary copies first. Reconcile hands the rollout to
 		// reconcileSurge from here on.
-		return true, r.startSurge(ctx, valkey, sts)
+		return true, r.startSurge(ctx, valkey, st)
 	}
-	if reason, err := r.stepRollout(ctx, valkey, sts, partition); err != nil || reason != "" {
+	if reason, err := r.stepRollout(ctx, valkey, w, st); err != nil || reason != "" {
 		if reason != "" {
-			logger.V(1).Info("holding rollout", "partition", partition, "reason", reason)
+			logger.V(1).Info("holding rollout", "partition", st.partition, "reason", reason)
 		}
 		return true, err
 	}
 	return true, nil
 }
 
-// stepRollout replaces the next pod of a held rollout, whose gate
-// (rolloutBlocked) is open: a primary is handed over first, then the
-// partition is lowered by one. It returns why it may not do so yet, or "".
-func (r *ValkeyReconciler) stepRollout(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet, partition int32) (string, error) {
-	next := partition - 1
-	if next < 0 {
-		next = 0
-	}
+// stepRollout replaces the next node of a held rollout, whose gate
+// (rolloutBlocked) is open: a primary is handed over first, then the node is
+// released. It returns why it may not do so yet, or "".
+func (r *ValkeyReconciler) stepRollout(ctx context.Context, valkey *hyperv1.Valkey, w workload, st *workloadState) (string, error) {
+	next := max(st.partition-1, 0)
 	if !valkey.Spec.Standalone {
-		if reason, err := r.handOffPrimary(ctx, valkey, sts, int(next)); err != nil || reason != "" {
+		if reason, err := r.handOffPrimary(ctx, valkey, st, next); err != nil || reason != "" {
 			return reason, err
 		}
 	}
-	if err := r.setPartition(ctx, sts, next); err != nil {
+	if err := w.release(ctx, st, next); err != nil {
 		return "", err
 	}
 	pod := fmt.Sprintf("%s-%d", valkey.Name, next)
@@ -207,7 +199,7 @@ const failoverTimeout = 30 * time.Second
 // lost) to its best synced replica. It returns why the pod may not be
 // replaced yet, or "": the failover is never escalated to a TAKEOVER or a
 // plain delete.
-func (r *ValkeyReconciler) handOffPrimary(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet, idx int) (string, error) {
+func (r *ValkeyReconciler) handOffPrimary(ctx context.Context, valkey *hyperv1.Valkey, st *workloadState, idx int) (string, error) {
 	snap, err := r.observe(ctx, valkey)
 	if err != nil {
 		return "", err
@@ -225,11 +217,7 @@ func (r *ValkeyReconciler) handOffPrimary(ctx context.Context, valkey *hyperv1.V
 		r.failovers.clear(valkey)
 		return "", nil
 	}
-	updated, err := r.updatedPods(ctx, valkey, sts)
-	if err != nil {
-		return "", err
-	}
-	to := failoverCandidate(target, snap.Nodes, updated)
+	to := failoverCandidate(target, snap.Nodes, st.updatedPods())
 	if to == nil {
 		if resources.ReplicaCount(valkey) == 0 {
 			// Nothing to hand over to; advanceRollout warns about the outage.
@@ -281,22 +269,6 @@ func betterCandidate(a, b *cluster.Node, updated map[string]bool) bool {
 	return a.Index < b.Index
 }
 
-// updatedPods returns the names of the pods already on the StatefulSet's
-// update revision.
-func (r *ValkeyReconciler) updatedPods(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet) (map[string]bool, error) {
-	pods := &corev1.PodList{}
-	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(resources.SelectorLabels(valkey))); err != nil {
-		return nil, err
-	}
-	out := map[string]bool{}
-	for i := range pods.Items {
-		if sts.Status.UpdateRevision != "" && pods.Items[i].Labels[appsv1.ControllerRevisionHashLabelKey] == sts.Status.UpdateRevision {
-			out[pods.Items[i].Name] = true
-		}
-	}
-	return out, nil
-}
-
 // failoverTracker remembers when a planned failover was sent, per Valkey, so
 // a slow one is waited for rather than sent on every reconcile. It is only a
 // timer: after an operator restart the failover is simply sent again, which
@@ -336,33 +308,22 @@ func (t *failoverTracker) clear(valkey *hyperv1.Valkey) {
 	delete(t.pending, client.ObjectKeyFromObject(valkey))
 }
 
-// rolloutBlocked returns why the next pod may not be replaced yet, or "".
-func (r *ValkeyReconciler) rolloutBlocked(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet, partition int32) (string, error) {
-	pods := &corev1.PodList{}
-	if err := r.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(resources.SelectorLabels(valkey))); err != nil {
-		return "", err
-	}
-	replicas := 0
-	if sts.Spec.Replicas != nil {
-		replicas = int(*sts.Spec.Replicas)
-	}
-	seen := 0
-	for i := range pods.Items {
-		pod := &pods.Items[i]
-		idx, err := cluster.PodIndex(pod.Name)
-		if err != nil || idx >= replicas {
+// rolloutBlocked returns why the next node may not be replaced yet, or "".
+func (r *ValkeyReconciler) rolloutBlocked(ctx context.Context, valkey *hyperv1.Valkey, st *workloadState) (string, error) {
+	for _, node := range st.nodes {
+		pod := node.pod
+		if pod == nil {
 			continue
 		}
-		seen++
-		if pod.DeletionTimestamp != nil || !podReady(pod) && !surgeTakesOver(valkey, sts, pod) {
+		if pod.DeletionTimestamp != nil || !podReady(pod) && !surgeTakesOver(valkey, node) {
 			return pod.Name + " is not Ready", nil
 		}
-		if idx >= int(partition) && pod.Labels[appsv1.ControllerRevisionHashLabelKey] != sts.Status.UpdateRevision {
+		if node.released && !node.updated {
 			return pod.Name + " has not been updated yet", nil
 		}
 	}
-	if seen != replicas {
-		return fmt.Sprintf("%d of %d pods exist", seen, replicas), nil
+	if seen := st.pods(); seen != int(st.size) {
+		return fmt.Sprintf("%d of %d pods exist", seen, st.size), nil
 	}
 
 	// Only if the cluster has one primary per shard, and every replica has a
@@ -387,12 +348,12 @@ func (r *ValkeyReconciler) rolloutBlocked(ctx context.Context, valkey *hyperv1.V
 // handed to a surge pod before it is replaced, as for any other pod.
 // Waiting until it is Ready would be for good, and replacing it without the
 // surge pod would take its shard down (see mayStop).
-func surgeTakesOver(valkey *hyperv1.Valkey, sts *appsv1.StatefulSet, pod *corev1.Pod) bool {
+func surgeTakesOver(valkey *hyperv1.Valkey, node workloadNode) bool {
 	if !surgeEligible(valkey) || resources.ReplicaCount(valkey) > 0 ||
-		podRevision(pod) == sts.Status.UpdateRevision || !podStuck(pod) {
+		node.updated || !podStuck(node.pod) {
 		return false
 	}
-	running, _ := serverState(pod)
+	running, _ := serverState(node.pod)
 	return running
 }
 
