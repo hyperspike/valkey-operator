@@ -23,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 )
@@ -48,8 +49,8 @@ func SurgeService(valkey *hyperv1.Valkey) *corev1.Service {
 			ClusterIP:                corev1.ClusterIPNone,
 			PublishNotReadyAddresses: true,
 			Ports: []corev1.ServicePort{
-				{Name: PortName, Port: ValkeyPort, TargetPort: intstr.FromString(PortName)},
-				{Name: BusPortName, Port: 16379, TargetPort: intstr.FromString(BusPortName)},
+				{Name: PortName, Port: ValkeyPort, TargetPort: intstr.FromString(PortName), AppProtocol: ptr.To(appProtocolTCP)},
+				{Name: BusPortName, Port: 16379, TargetPort: intstr.FromString(BusPortName), AppProtocol: ptr.To(appProtocolTCP)},
 			},
 			Selector: ComponentSelector(valkey, ValkeySurge),
 		},

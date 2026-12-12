@@ -53,10 +53,15 @@ fi
 
 # A global member on network LoadBalancer announces its load balancer IP,
 # which the other members reach, while its clusterset hostname may not
-# resolve in every member: there, reach the nodes by their IP.
+# resolve in every member: there, reach the nodes by their IP. Every other
+# node announces its own pod IP (POD_IP), which says nothing about how to
+# reach the others.
 by_ip=no
+next=""
 for a in "$@"; do
-  if [ "$a" = "--cluster-announce-ip" ]; then by_ip=yes; fi
+  if [ "$next" = ip ] && [ "$a" != "$POD_IP" ]; then by_ip=yes; fi
+  next=""
+  if [ "$a" = "--cluster-announce-ip" ]; then next=ip; fi
 done
 
 start() {

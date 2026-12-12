@@ -23,8 +23,20 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+)
+
+// appProtocolTCP marks the Valkey ports as plain TCP, and appProtocolHTTP
+// the exporter's as HTTP, for service meshes, which otherwise guess a port's
+// protocol from its name or by sniffing the first bytes. The Valkey ports'
+// names already start with tcp-; the exporter's doesn't name one. "redis" is
+// not used: Istio would put a command-aware proxy in front of the port,
+// which refuses the cluster admin commands.
+const (
+	appProtocolTCP  = "tcp"
+	appProtocolHTTP = "http"
 )
 
 // ClientService is the Service clients connect to.
@@ -39,11 +51,12 @@ func ClientService(valkey *hyperv1.Valkey) *corev1.Service {
 			Type: corev1.ServiceTypeClusterIP,
 			Ports: []corev1.ServicePort{
 				{
-					Name:       PortName,
-					Port:       ValkeyPort,
-					TargetPort: intstr.FromString(PortName),
-					Protocol:   corev1.ProtocolTCP,
-					NodePort:   0,
+					Name:        PortName,
+					Port:        ValkeyPort,
+					TargetPort:  intstr.FromString(PortName),
+					Protocol:    corev1.ProtocolTCP,
+					AppProtocol: ptr.To(appProtocolTCP),
+					NodePort:    0,
 				},
 			},
 			Selector: SelectorLabels(valkey),
@@ -65,16 +78,18 @@ func HeadlessService(valkey *hyperv1.Valkey) *corev1.Service {
 			PublishNotReadyAddresses: true,
 			Ports: []corev1.ServicePort{
 				{
-					Name:       PortName,
-					Port:       ValkeyPort,
-					TargetPort: intstr.FromString(PortName),
-					Protocol:   corev1.ProtocolTCP,
+					Name:        PortName,
+					Port:        ValkeyPort,
+					TargetPort:  intstr.FromString(PortName),
+					Protocol:    corev1.ProtocolTCP,
+					AppProtocol: ptr.To(appProtocolTCP),
 				},
 				{
-					Name:       BusPortName,
-					Port:       16379,
-					TargetPort: intstr.FromString(BusPortName),
-					Protocol:   corev1.ProtocolTCP,
+					Name:        BusPortName,
+					Port:        16379,
+					TargetPort:  intstr.FromString(BusPortName),
+					Protocol:    corev1.ProtocolTCP,
+					AppProtocol: ptr.To(appProtocolTCP),
 				},
 			},
 			Selector: SelectorLabels(valkey),
@@ -99,10 +114,11 @@ func MetricsService(valkey *hyperv1.Valkey) *corev1.Service {
 			// Omit the publishNotReadyAddresses field as this is metrics!
 			Ports: []corev1.ServicePort{
 				{
-					Name:       metricsPortName,
-					Port:       9121,
-					TargetPort: intstr.FromString(metricsPortName),
-					Protocol:   corev1.ProtocolTCP,
+					Name:        metricsPortName,
+					Port:        9121,
+					TargetPort:  intstr.FromString(metricsPortName),
+					Protocol:    corev1.ProtocolTCP,
+					AppProtocol: ptr.To(appProtocolHTTP),
 				},
 			},
 			Selector: SelectorLabels(valkey),
@@ -127,16 +143,18 @@ func ExternalService(valkey *hyperv1.Valkey, i int) *corev1.Service {
 			Type: corev1.ServiceType(valkey.Spec.ExternalAccess.Type),
 			Ports: []corev1.ServicePort{
 				{
-					Name:       PortName,
-					Port:       ValkeyPort,
-					TargetPort: intstr.FromString(PortName),
-					Protocol:   corev1.ProtocolTCP,
+					Name:        PortName,
+					Port:        ValkeyPort,
+					TargetPort:  intstr.FromString(PortName),
+					Protocol:    corev1.ProtocolTCP,
+					AppProtocol: ptr.To(appProtocolTCP),
 				},
 				{
-					Name:       BusPortName,
-					Port:       16379,
-					TargetPort: intstr.FromString(BusPortName),
-					Protocol:   corev1.ProtocolTCP,
+					Name:        BusPortName,
+					Port:        16379,
+					TargetPort:  intstr.FromString(BusPortName),
+					Protocol:    corev1.ProtocolTCP,
+					AppProtocol: ptr.To(appProtocolTCP),
 				},
 			},
 			Selector: podSelector,
@@ -162,10 +180,11 @@ func ProxyService(valkey *hyperv1.Valkey) *corev1.Service {
 			Type: corev1.ServiceTypeLoadBalancer,
 			Ports: []corev1.ServicePort{
 				{
-					Name:       PortName,
-					Port:       ValkeyPort,
-					TargetPort: intstr.FromString(PortName),
-					Protocol:   corev1.ProtocolTCP,
+					Name:        PortName,
+					Port:        ValkeyPort,
+					TargetPort:  intstr.FromString(PortName),
+					Protocol:    corev1.ProtocolTCP,
+					AppProtocol: ptr.To(appProtocolTCP),
 				},
 			},
 			Selector: ComponentSelector(valkey, ValkeyProxy),

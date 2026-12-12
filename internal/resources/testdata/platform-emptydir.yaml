@@ -3,8 +3,8 @@
 data:
   ping_liveness_local.sh: (714 bytes)
   ping_readiness_local.sh: (3393 bytes)
-  prestop.sh: (6155 bytes)
-  start.sh: (10758 bytes)
+  prestop.sh: (9098 bytes)
+  start.sh: (10947 bytes)
   valkey.conf: |
     bind * -::*
     protected-mode yes
@@ -111,7 +111,8 @@ metadata:
   namespace: ns
 spec:
   ports:
-  - name: tcp-valkey
+  - appProtocol: tcp
+    name: tcp-valkey
     port: 6379
     protocol: TCP
     targetPort: tcp-valkey
@@ -135,11 +136,13 @@ metadata:
 spec:
   clusterIP: None
   ports:
-  - name: tcp-valkey
+  - appProtocol: tcp
+    name: tcp-valkey
     port: 6379
     protocol: TCP
     targetPort: tcp-valkey
-  - name: tcp-valkey-bus
+  - appProtocol: tcp
+    name: tcp-valkey-bus
     port: 16379
     protocol: TCP
     targetPort: tcp-valkey-bus
@@ -227,12 +230,21 @@ spec:
         - /valkey/auth/auth.conf
         - --cluster-announce-hostname
         - $(POD_NAME).vk-headless.ns.svc.cluster.local
+        - --cluster-announce-ip
+        - $(POD_IP)
+        - --replica-announce-ip
+        - $(POD_IP)
         env:
         - name: POD_NAME
           valueFrom:
             fieldRef:
               apiVersion: v1
               fieldPath: metadata.name
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              apiVersion: v1
+              fieldPath: status.podIP
         - name: VALKEY_NODES
           value: vk-0.vk-headless
         - name: VALKEY_CLUSTER_PREFERRED_ENDPOINT_TYPE

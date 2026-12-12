@@ -148,3 +148,32 @@ func legacyStartTemplate(desired *corev1.PodTemplateSpec) *corev1.PodTemplateSpe
 	}
 	return t
 }
+
+// announcesIP reports whether the valkey container announces its pod IP.
+func announcesIP(t *corev1.PodTemplateSpec) bool {
+	for _, c := range t.Spec.Containers {
+		if c.Name == resources.Valkey {
+			return slices.ContainsFunc(c.Env, func(e corev1.EnvVar) bool { return e.Name == resources.PodIPEnvName })
+		}
+	}
+	return false
+}
+
+// legacyAnnounceTemplate is the desired pod template with the valkey
+// container not announcing its pod IP, as operators before it did. A live
+// template from such an operator is compared against this form, so the
+// change alone restarts no pod; it comes with the next rollout that has
+// another reason. Until then a node's address is the source of its
+// connections, which is its pod IP outside a service mesh.
+func legacyAnnounceTemplate(desired *corev1.PodTemplateSpec) *corev1.PodTemplateSpec {
+	t := desired.DeepCopy()
+	for i := range t.Spec.Containers {
+		c := &t.Spec.Containers[i]
+		if c.Name != resources.Valkey {
+			continue
+		}
+		c.Command = resources.WithoutAnnounceIP(c.Command)
+		c.Env = slices.DeleteFunc(c.Env, func(e corev1.EnvVar) bool { return e.Name == resources.PodIPEnvName })
+	}
+	return t
+}

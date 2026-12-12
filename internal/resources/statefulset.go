@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -73,7 +74,7 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 			PersistentVolumeClaimRetentionPolicy: RetentionPolicy(valkey),
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels:      Labels(valkey),
+					Labels:      podLabels(valkey),
 					Annotations: podAnnotations(valkey),
 				},
 				Spec: corev1.PodSpec{
@@ -128,6 +129,7 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 										},
 									},
 								},
+								PodIPEnv(),
 								{
 									Name:  "VALKEY_NODES",
 									Value: getNodeNames(valkey),
@@ -484,11 +486,62 @@ func LegacyCommand(valkey *hyperv1.Valkey, global *Global) []string {
 	}
 	if global != nil {
 		cmd = append(cmd, "--cluster-announce-hostname", "$(POD_NAME)."+global.LocalDomain)
-	} else if !valkey.Spec.Standalone && resolveEndpointType(valkey) == "hostname" {
-		cmd = append(cmd, "--cluster-announce-hostname",
-			fmt.Sprintf("$(POD_NAME).%s-headless.%s.svc.%s", valkey.Name, valkey.Namespace, ClusterDomain(valkey)))
+	} else {
+		if !valkey.Spec.Standalone && resolveEndpointType(valkey) == "hostname" {
+			cmd = append(cmd, "--cluster-announce-hostname",
+				fmt.Sprintf("$(POD_NAME).%s-headless.%s.svc.%s", valkey.Name, valkey.Namespace, ClusterDomain(valkey)))
+		}
+		cmd = append(cmd, announceIPOptions(valkey)...)
 	}
 	return append(cmd, moduleOptions(valkey)...)
+}
+
+// PodIPEnvName is the valkey container's variable with its pod's IP.
+const PodIPEnvName = "POD_IP"
+
+// PodIPEnv sets PodIPEnvName from the downward API.
+func PodIPEnv() corev1.EnvVar {
+	return corev1.EnvVar{
+		Name: PodIPEnvName,
+		ValueFrom: &corev1.EnvVarSource{
+			FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "status.podIP"},
+		},
+	}
+}
+
+// announceIPOptions make a node announce its pod IP, as a node peer and as
+// a replica. Without them, Valkey takes a peer's or replica's address from
+// the source of its connection, which a service mesh sidecar rewrites to
+// 127.0.0.6: replicas then show up there in INFO replication, and the preStop
+// hook's failover goes nowhere. A global member announces its clusterset
+// hostname, or its LoadBalancer IP, instead. The external LoadBalancer
+// access sets cluster-announce-ip again at runtime.
+func announceIPOptions(valkey *hyperv1.Valkey) []string {
+	if valkey.Spec.Standalone {
+		return []string{replicaAnnounceIPFlag, podIPRef}
+	}
+	return []string{clusterAnnounceIPFlag, podIPRef, replicaAnnounceIPFlag, podIPRef}
+}
+
+const (
+	clusterAnnounceIPFlag = "--cluster-announce-ip"
+	replicaAnnounceIPFlag = "--replica-announce-ip"
+	// podIPRef is PodIPEnvName as the kubelet expands it in a command.
+	podIPRef = "$(" + PodIPEnvName + ")"
+)
+
+// WithoutAnnounceIP is a command line without announceIPOptions, as
+// operators before them wrote it.
+func WithoutAnnounceIP(cmd []string) []string {
+	out := make([]string, 0, len(cmd))
+	for i := 0; i < len(cmd); i++ {
+		if (cmd[i] == clusterAnnounceIPFlag || cmd[i] == replicaAnnounceIPFlag) && i+1 < len(cmd) && cmd[i+1] == podIPRef {
+			i++
+			continue
+		}
+		out = append(out, cmd[i])
+	}
+	return out
 }
 
 // globalLBCommand is the command of a member on network LoadBalancer: a
@@ -543,6 +596,10 @@ const UserConfigShapeAnnotation = "hyperspike.io/user-config-shape"
 // upgrades.
 func podAnnotations(valkey *hyperv1.Valkey) map[string]string {
 	a := annotations(valkey)
+	if pm := valkey.Spec.PodMetadata; pm != nil && (len(pm.Labels) > 0 || len(pm.Annotations) > 0) {
+		a = MergeLabels(a, userPodAnnotations(pm.Annotations))
+		a[PodMetadataHashAnnotation] = podMetadataHash(pm)
+	}
 	h := userConfigHash(valkey, valkey.Spec.ExtraConfig)
 	if h == "" {
 		return a
@@ -552,6 +609,51 @@ func podAnnotations(valkey *hyperv1.Valkey) map[string]string {
 	}
 	a[UserConfigHashAnnotation] = h
 	return a
+}
+
+// PodMetadataHashAnnotation records a hash of spec.podMetadata on the pod
+// template. Labels and annotations copied from the Valkey restart no pod, but
+// podMetadata's are read when a pod is created (a mesh injects its sidecar,
+// or enrols the pod), so a new hash rolls the pods.
+const PodMetadataHashAnnotation = "hyperspike.io/pod-metadata-hash"
+
+// operatorAnnotationPrefix marks the annotations the operator owns on its
+// pods, such as PasswordRevisionAnnotation and PodMetadataHashAnnotation.
+const operatorAnnotationPrefix = "hyperspike.io/"
+
+// userPodAnnotations are a podMetadata's annotations without the ones the
+// operator owns, which it reads back from its pods: a podMetadata can't set
+// them, as it can't set the selector labels.
+func userPodAnnotations(a map[string]string) map[string]string {
+	out := make(map[string]string, len(a))
+	for k, v := range a {
+		if !strings.HasPrefix(k, operatorAnnotationPrefix) {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func podMetadataHash(pm *hyperv1.PodMetadata) string {
+	var b strings.Builder
+	for _, m := range []map[string]string{pm.Labels, pm.Annotations} {
+		for _, k := range slices.Sorted(maps.Keys(m)) {
+			b.WriteString(k + "\x00" + m[k] + "\x00")
+		}
+		b.WriteString("\x01")
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:8])
+}
+
+// podLabels are the pod template's labels: the Valkey's, with podMetadata's
+// laid over them, and the operator's own over both.
+func podLabels(valkey *hyperv1.Valkey) map[string]string {
+	pm := valkey.Spec.PodMetadata
+	if pm == nil || len(pm.Labels) == 0 {
+		return Labels(valkey)
+	}
+	return MergeLabels(MergeLabels(Labels(valkey), pm.Labels), SelectorLabels(valkey))
 }
 
 // UserConfigShape is the value of UserConfigShapeAnnotation, or "" when

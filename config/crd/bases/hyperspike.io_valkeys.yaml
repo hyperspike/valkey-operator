@@ -1210,6 +1210,23 @@ spec:
                         default: envoyproxy/envoy:v1.40.2
                         description: Image to use for the proxy
                         type: string
+                      podMetadata:
+                        description: |-
+                          PodMetadata are labels and annotations for the proxy pods, for
+                          example to keep them out of a service mesh, as their traffic comes
+                          from outside it.
+                        properties:
+                          annotations:
+                            additionalProperties:
+                              type: string
+                            description: Annotations to add to the pods.
+                            type: object
+                          labels:
+                            additionalProperties:
+                              type: string
+                            description: Labels to add to the pods.
+                            type: object
+                        type: object
                       replicas:
                         default: 1
                         description: Replicas for the proxy
@@ -1730,6 +1747,22 @@ spec:
                       type: object
                     type: array
                     x-kubernetes-list-type: atomic
+                  serviceMesh:
+                    default: None
+                    description: |-
+                      ServiceMesh is the mesh the Valkey's pods are in, which the policy
+                      lets through: None (the default) or IstioAmbient. Istio's ambient mode
+                      delivers all traffic between pods in the mesh to port 15008 (HBONE),
+                      so a policy that doesn't open it cuts the nodes off from each other,
+                      the operator and clients. IstioAmbient opens 15008 to every source
+                      the policy lets in. A tunnel on 15008 can reach any port of the pod,
+                      so with it the policy no longer keeps clients off the cluster bus
+                      (16379) or the exporter (9121): restrict those ports with an Istio
+                      AuthorizationPolicy.
+                    enum:
+                    - None
+                    - IstioAmbient
+                    type: string
                   type:
                     default: Kubernetes
                     description: Type is Kubernetes (the default), Calico or Cilium.
@@ -1846,6 +1879,29 @@ spec:
                   - SELinuxOptions
                   When false (default), these fields are set to explicit values (e.g., 1001 for user/group IDs).
                 type: boolean
+              podMetadata:
+                description: |-
+                  PodMetadata are labels and annotations for the Valkey pods only, not
+                  the Valkey's other objects, which the Valkey's own labels go to. Use it
+                  for settings a service mesh or other admission webhook reads from a
+                  pod, such as sidecar.istio.io/inject or istio.io/dataplane-mode. They
+                  can't override the labels the operator selects its pods by, and
+                  annotations under hyperspike.io/, which the operator owns, are dropped.
+                  Changing
+                  them restarts the pods, one at a time, as the pod's mesh settings are
+                  only read when it is created.
+                properties:
+                  annotations:
+                    additionalProperties:
+                      type: string
+                    description: Annotations to add to the pods.
+                    type: object
+                  labels:
+                    additionalProperties:
+                      type: string
+                    description: Labels to add to the pods.
+                    type: object
+                type: object
               prometheus:
                 default: false
                 description: Enable prometheus
