@@ -26,9 +26,14 @@ Service and pod fields.
   to a replica would go nowhere. Clusters created by an operator from before
   this change start announcing their pod IP at their next rollout. That
   rollout has to have another reason, as this change alone restarts no pod.
-* **Probes and the preStop hook run in the container.** They connect to
-  `localhost`, so a mesh doesn't rewrite or block them, and nothing at
-  startup needs the network before the sidecar is up.
+* **Probes run in the container.** They connect to `localhost`, so a mesh
+  doesn't rewrite or block them.
+* **Startup and shutdown reach other nodes.** When a node starts, it asks
+  its peers whether a replica took over its slots before it decides to
+  start or hold back. The preStop hook connects to a replica to hand the
+  slots over. In sidecar mode both go through the sidecar, so it has to be
+  up before Valkey starts and still be up while the hook runs. See
+  [Sidecar mode](#sidecar-mode).
 
 ## Putting the pods in the mesh
 
@@ -82,11 +87,17 @@ mesh](#exposing-valkey-outside-the-mesh).
   `portLevelMtls` takes the container port, not the Service port.
 * **Prometheus outside the mesh.** The same `PeerAuthentication`, with
   `9121: {mode: PERMISSIVE}`, lets it scrape the exporter.
-* **Shutdown order.** Native sidecars, the default since Istio 1.27, stop
-  after the Valkey container, so the preStop hook can still reach a replica.
-  On an older Istio, or with native sidecars turned off, set
-  `holdApplicationUntilProxyStarts` as above. Then give the proxy time to
-  drain, for example with `terminationDrainDuration`.
+* **Startup and shutdown order.** Native sidecars, the default since Istio
+  1.27, start before the Valkey container and stop after it. So a starting
+  node can reach its peers, and the preStop hook can still reach a replica.
+  On an older Istio, or with native sidecars turned off, you need both of
+  these settings:
+  * `holdApplicationUntilProxyStarts`, as above. Without it, a node that
+    restarts after a crash can't reach its peers. It then can't tell
+    whether a replica took over its slots, and may start or hold back when
+    it shouldn't.
+  * A drain period for the proxy, for example `terminationDrainDuration`, so
+    the proxy outlasts the preStop hook.
 * **Keep `PILOT_ENABLE_REDIS_FILTER` off** (the default). With it on, Istio
   would put a Redis proxy in front of ports that declare `redis`. The
   operator declares `tcp`, but a Service of your own might declare `redis`.

@@ -119,19 +119,30 @@ candidates=$(echo "$repl" | sed -n 's/^slave[0-9]*://p' | awk -F, '{
 # through a service mesh sidecar, which connects from 127.0.0.6: its real
 # address is unknown, and a failover sent there would come back to this node.
 # Nodes announce their pod IP (replica-announce-ip), so this only happens
-# when that is missing: say so, and take the replicas' addresses from the
-# cluster instead, which they announce themselves.
+# when that is missing: say so, drop just those entries, and add the
+# replicas the cluster knows that INFO replication didn't list at a usable
+# address, at the address and port they announce themselves.
 if echo "$candidates" | awk -v me="$POD_IP" '$2 ~ /^127\./ || $2 == "::1" || (me != "" && $2 == me) { f = 1 } END { exit !f }'; then
-  echo "INFO replication lists a replica at a loopback or this pod's address; is replica-announce-ip set? Using CLUSTER REPLICAS instead"
+  echo "INFO replication lists a replica at a loopback or this pod's address; is replica-announce-ip set? Adding replicas from CLUSTER REPLICAS"
+  good=$(echo "$candidates" | awk -v me="$POD_IP" '!($2 ~ /^127\./ || $2 == "::1" || (me != "" && $2 == me))')
   myid=$(cli localhost "$PORT" CLUSTER MYID | tr -d '\r')
-  # Connected replicas not marked failing; nodes share the port. The offset
-  # is unknown here, so it is 0 for all, and the first one is taken.
-  candidates=$(cli localhost "$PORT" CLUSTER REPLICAS "$myid" | tr -d '\r' | awk -v me="$POD_IP" -v port="$PORT" '
+  # Connected replicas not marked failing, and not already in good. Their
+  # offset is unknown, so it is 0: a replica with a known offset ranks first.
+  # The port is the announced one (the TLS port, under tls-cluster), or a
+  # tls-port field if one is shown; 0 means this node's own port.
+  extra=$(cli localhost "$PORT" CLUSTER REPLICAS "$myid" | tr -d '\r' | awk -v me="$POD_IP" -v myport="$PORT" -v tls="$VALKEY_TLS_ENABLED" -v known=" $(echo "$good" | awk '{ printf "%s:%s ", $2, $3 }')" '
     $3 ~ /fail/ || $8 != "connected" { next }
     {
-      addr = $2; sub(/,.*/, "", addr); sub(/@.*/, "", addr); sub(/:[0-9]+$/, "", addr)
-      if (addr != "" && addr !~ /^127\./ && addr != "::1" && addr != me) print 0, addr, port
+      n = split($2, f, ",")
+      addr = f[1]; sub(/@.*/, "", addr)
+      port = addr; sub(/.*:/, "", port); sub(/:[0-9]+$/, "", addr)
+      if (tls == "yes") for (i = 2; i <= n; i++) if (f[i] ~ /^tls-port=/) { p = f[i]; sub(/^tls-port=/, "", p); if (p != "" && p != "0") port = p }
+      if (port == "" || port == "0") port = myport
+      if (addr == "" || addr ~ /^127\./ || addr == "::1" || addr == me) next
+      if (index(known, " " addr ":" port " ") > 0) next
+      print 0, addr, port
     }')
+  candidates=$(printf '%s\n%s\n' "$good" "$extra" | sed '/^$/d')
   [ -n "$candidates" ] || echo "no replica announces a usable address; not handing slots over"
 fi
 best=""
