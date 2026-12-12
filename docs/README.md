@@ -13,6 +13,7 @@ cluster or a single server.
 
 - [Configuration](configuration.md): `extraConfig`, and which changes apply without a restart
 - [Storage and persistence](storage.md): volumes, `emptyDir`, snapshots and append-only files
+- [Authentication](authentication.md): the password, rotating it, and the operator's own users
 - [TLS](tls.md): certificates from cert-manager
 - [Network policies](network-policies.md): who can connect, with Kubernetes, Calico or Cilium policies
 - [Scheduling](scheduling.md): spreading pods over nodes and zones

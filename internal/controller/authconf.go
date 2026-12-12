@@ -30,7 +30,7 @@ func (r *ValkeyReconciler) upsertAuthConf(ctx context.Context, valkey *hyperv1.V
 	if err == nil && !metav1.IsControlledBy(existing, valkey) {
 		return fmt.Errorf("secret %s exists and is not controlled by Valkey %s", existing.Name, valkey.Name)
 	}
-	_, err = r.applyChild(ctx, valkey, resources.AuthConfSecret(valkey, st.password, st.previous, st.revision))
+	_, err = r.applyChild(ctx, valkey, resources.AuthConfSecret(valkey, st.password, st.previous, st.revision, st.internal))
 	return err
 }
 
@@ -80,6 +80,45 @@ func legacyAuthTemplate(valkey *hyperv1.Valkey, desired *corev1.PodTemplateSpec)
 	}
 	if len(t.Spec.Containers) > 0 {
 		t.Spec.Containers[0].Command = legacyAuthCommand(t.Spec.Containers[0].Command)
+	}
+	return t
+}
+
+// usesExporterUser reports whether a pod template's exporter reads as the
+// _exporter user.
+func usesExporterUser(t *corev1.PodTemplateSpec) bool {
+	for _, c := range t.Spec.Containers {
+		if c.Name == resources.Metrics && slices.ContainsFunc(c.Env, func(e corev1.EnvVar) bool { return e.Name == "REDIS_USER" }) {
+			return true
+		}
+	}
+	return false
+}
+
+// legacyExporterTemplate is the desired pod template with the exporter as
+// operators before the internal users wrote it: reading with the Valkey's
+// password. A live template from such an operator is compared against this
+// form, so moving the exporter to _exporter alone restarts no pod; it moves
+// with the next rollout that has another reason. Until then the exporter
+// keeps reading as the default user, which works as before.
+func legacyExporterTemplate(valkey *hyperv1.Valkey, desired *corev1.PodTemplateSpec) *corev1.PodTemplateSpec {
+	t := desired.DeepCopy()
+	for i := range t.Spec.Containers {
+		c := &t.Spec.Containers[i]
+		if c.Name != resources.Metrics {
+			continue
+		}
+		var env []corev1.EnvVar
+		for _, e := range c.Env {
+			switch e.Name {
+			case "REDIS_USER":
+			case "REDIS_PASSWORD":
+				env = append(env, resources.AuthPasswordEnv(valkey, "VALKEY_PASSWORD"), resources.AuthPasswordEnv(valkey, "REDIS_PASSWORD"))
+			default:
+				env = append(env, e)
+			}
+		}
+		c.Env = env
 	}
 	return t
 }

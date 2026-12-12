@@ -344,7 +344,7 @@ func (r *ValkeyReconciler) clientOption(ctx context.Context, valkey *hyperv1.Val
 	}
 	if !valkey.Spec.AnonymousAuth {
 		var err error
-		opt.Password, err = r.clusterPassword(ctx, valkey)
+		opt.Username, opt.Password, err = r.operatorCredentials(ctx, valkey)
 		if err != nil {
 			return opt, fmt.Errorf("getting the password: %w", err)
 		}

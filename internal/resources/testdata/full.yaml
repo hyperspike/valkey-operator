@@ -365,15 +365,12 @@ spec:
           value: vk
         - name: BITNAMI_DEBUG
           value: "false"
-        - name: VALKEY_PASSWORD
-          valueFrom:
-            secretKeyRef:
-              key: password
-              name: vk.auth-conf
+        - name: REDIS_USER
+          value: _exporter
         - name: REDIS_PASSWORD
           valueFrom:
             secretKeyRef:
-              key: password
+              key: exporter-password
               name: vk.auth-conf
         - name: REDIS_ADDR
           value: rediss://localhost:6379

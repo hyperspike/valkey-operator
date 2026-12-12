@@ -17,6 +17,8 @@ limitations under the License.
 package resources
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 
@@ -77,6 +79,70 @@ const (
 	AuthConfPreviousKey = "previous-password"
 )
 
+// The internal users, which leave the default user, and the password in the
+// Valkey's password Secret, to the clients. auth.conf defines them by the
+// SHA-256 of their passwords, which the auth.conf Secret holds under the
+// keys below.
+const (
+	OperatorUser    = "_operator"
+	ReplicationUser = "_replication"
+	ExporterUser    = "_exporter"
+
+	AuthConfOperatorKey    = "operator-password"    // #nosec G101 -- a Secret key name, not a credential
+	AuthConfReplicationKey = "replication-password" // #nosec G101 -- a Secret key name, not a credential
+	AuthConfExporterKey    = "exporter-password"    // #nosec G101 -- a Secret key name, not a credential
+)
+
+// InternalPasswords are the passwords of the internal users, all "" before
+// they exist.
+type InternalPasswords struct {
+	Operator    string
+	Replication string
+	Exporter    string
+}
+
+// Set reports whether every internal user has a password.
+func (p InternalPasswords) Set() bool {
+	return p.Operator != "" && p.Replication != "" && p.Exporter != ""
+}
+
+// InternalUser is one internal user: its name, password and ACL rules.
+type InternalUser struct {
+	Name     string
+	Password string
+	// Rules grant the user its commands, keys and channels. They neither
+	// turn it on nor set its password.
+	Rules []string
+}
+
+// Users lists the internal users with their rules.
+func (p InternalPasswords) Users() []InternalUser {
+	return []InternalUser{
+		// The operator runs the cluster: CLUSTER, CONFIG, MIGRATE and more.
+		{OperatorUser, p.Operator, []string{"~*", "&*", "+@all"}},
+		// What a replica sends its primary.
+		{ReplicationUser, p.Replication, []string{"-@all", "+psync", "+sync", "+replconf", "+ping"}},
+		// What redis_exporter reads, as its documentation lists it.
+		{ExporterUser, p.Exporter, []string{"-@all", "+@connection", "+memory", "-readonly", "+strlen", "+config|get",
+			"+xinfo", "+pfcount", "-quit", "+zcard", "+type", "+xlen", "-readwrite", "-command", "+client", "-wait",
+			"+scard", "+llen", "+hlen", "+get", "+eval", "+slowlog", "+cluster|info", "-hello", "-echo", "+info",
+			"+latency", "+scan", "-reset", "-auth", "-asking"}},
+	}
+}
+
+// InternalUsers reports whether the Valkey runs the internal users. The
+// members of a global Valkey don't: their replicas replicate across members,
+// whose auth.conf Secrets would each have other passwords.
+func InternalUsers(valkey *hyperv1.Valkey) bool {
+	return !valkey.Spec.AnonymousAuth && valkey.Spec.Global == nil
+}
+
+// PasswordHash is how an ACL rule names a password: #<sha256>.
+func PasswordHash(password string) string {
+	sum := sha256.Sum256([]byte(password))
+	return "#" + hex.EncodeToString(sum[:])
+}
+
 // AuthConfSecretName is the Secret holding auth.conf. The dot keeps it
 // apart from every other Valkey's objects: a Valkey's own name is a DNS-1123
 // label (the controller validates it), which has none. With a dash, the auth.conf of
@@ -85,9 +151,10 @@ func AuthConfSecretName(valkey *hyperv1.Valkey) string {
 	return valkey.Name + ".auth-conf"
 }
 
-// AuthConfSecret holds auth.conf: the password, the one a rotation replaced
-// and the rotation's revision, each "" when there is none.
-func AuthConfSecret(valkey *hyperv1.Valkey, password, previous, revision string) *corev1.Secret {
+// AuthConfSecret holds auth.conf: the password, the one a rotation replaced,
+// the rotation's revision, each "" when there is none, and the internal
+// users' passwords, if they are set.
+func AuthConfSecret(valkey *hyperv1.Valkey, password, previous, revision string, internal InternalPasswords) *corev1.Secret {
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      AuthConfSecretName(valkey),
@@ -96,9 +163,14 @@ func AuthConfSecret(valkey *hyperv1.Valkey, password, previous, revision string)
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: map[string][]byte{
-			AuthConfFile:        []byte(renderAuthConf(password)),
+			AuthConfFile:        []byte(renderAuthConf(password, internal)),
 			AuthConfPasswordKey: []byte(password),
 		},
+	}
+	if internal.Set() {
+		secret.Data[AuthConfOperatorKey] = []byte(internal.Operator)
+		secret.Data[AuthConfReplicationKey] = []byte(internal.Replication)
+		secret.Data[AuthConfExporterKey] = []byte(internal.Exporter)
 	}
 	if previous != "" {
 		secret.Data[AuthConfPreviousKey] = []byte(previous)
@@ -109,10 +181,22 @@ func AuthConfSecret(valkey *hyperv1.Valkey, password, previous, revision string)
 	return secret
 }
 
-// renderAuthConf is the config valkey-server includes for its password.
-func renderAuthConf(password string) string {
+// renderAuthConf is the config valkey-server includes for its password. With
+// the internal users, it defines them, and replicas authenticate to their
+// primary as _replication.
+func renderAuthConf(password string, internal InternalPasswords) string {
 	q := quoteConfValue(password)
-	return "requirepass " + q + "\nprimaryauth " + q + "\n"
+	if !internal.Set() {
+		return "requirepass " + q + "\nprimaryauth " + q + "\n"
+	}
+	var b strings.Builder
+	b.WriteString("requirepass " + q + "\n")
+	for _, u := range internal.Users() {
+		b.WriteString("user " + u.Name + " on " + PasswordHash(u.Password) + " " + strings.Join(u.Rules, " ") + "\n")
+	}
+	b.WriteString("primaryuser " + ReplicationUser + "\n")
+	b.WriteString("primaryauth " + quoteConfValue(internal.Replication) + "\n")
+	return b.String()
 }
 
 // quoteConfValue quotes s for a valkey config file. Valkey splits config
@@ -148,13 +232,24 @@ func authConfVolume(valkey *hyperv1.Valkey) corev1.Volume {
 	}
 }
 
+// AuthPasswordEnv is authPasswordEnv, for the controller's legacy templates.
+func AuthPasswordEnv(valkey *hyperv1.Valkey, name string) corev1.EnvVar {
+	return authPasswordEnv(valkey, name)
+}
+
 // authPasswordEnv is an environment variable holding the password, read from
 // the auth.conf Secret so it always matches what valkey-server loaded.
 func authPasswordEnv(valkey *hyperv1.Valkey, name string) corev1.EnvVar {
+	return authSecretEnv(valkey, name, AuthConfPasswordKey)
+}
+
+// authSecretEnv is an environment variable holding a key of the auth.conf
+// Secret.
+func authSecretEnv(valkey *hyperv1.Valkey, name, key string) corev1.EnvVar {
 	return corev1.EnvVar{
 		Name: name,
 		ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-			Key:                  AuthConfPasswordKey,
+			Key:                  key,
 			LocalObjectReference: corev1.LocalObjectReference{Name: AuthConfSecretName(valkey)},
 		}},
 	}

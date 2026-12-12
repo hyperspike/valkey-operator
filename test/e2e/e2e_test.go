@@ -1042,6 +1042,7 @@ spec:
   nodes: 3
   replicas: 1
   volumePermissions: true
+  prometheus: true
 `, rolloutName)
 		apply := exec.Command("kubectl", "apply", "-f", "-")
 		apply.Stdin = strings.NewReader(manifest)
@@ -1055,6 +1056,18 @@ spec:
 		pwBytes, err := base64.StdEncoding.DecodeString(enc)
 		Expect(err).NotTo(HaveOccurred())
 		pw := string(pwBytes)
+
+		By("running the operator, the replicas and the exporter as their own users")
+		primary0 := primaryPod(rolloutName, pw, 6)
+		Eventually(func(g Gomega) {
+			out, err := valkeyCLI(primary0, pw, "", "client", "list", "type", "replica")
+			g.Expect(err).NotTo(HaveOccurred(), out)
+			g.Expect(out).To(ContainSubstring("user=_replication"))
+			metrics, err := kubectl("get", "--raw", "/api/v1/namespaces/default/pods/"+primary0+":9121/proxy/metrics")
+			g.Expect(err).NotTo(HaveOccurred(), metrics)
+			g.Expect(metrics).To(MatchRegexp(`(?m)^redis_up 1$`))
+			g.Expect(metrics).To(MatchRegexp(`(?m)^redis_exporter_last_scrape_error 0$`))
+		}, 2*time.Minute, 2*time.Second).Should(Succeed())
 
 		startWriter(rolloutName, pw)
 

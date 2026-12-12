@@ -84,7 +84,13 @@ func Exporter(valkey *hyperv1.Valkey, cfg *globalcfg.Config) corev1.Container {
 			},
 		},
 	}
-	if !valkey.Spec.AnonymousAuth {
+	switch {
+	case InternalUsers(valkey):
+		// The exporter reads as _exporter, which may only read.
+		container.Env = append(container.Env,
+			corev1.EnvVar{Name: "REDIS_USER", Value: ExporterUser},
+			authSecretEnv(valkey, "REDIS_PASSWORD", AuthConfExporterKey))
+	case !valkey.Spec.AnonymousAuth:
 		container.Env = append(container.Env,
 			authPasswordEnv(valkey, "VALKEY_PASSWORD"),
 			authPasswordEnv(valkey, "REDIS_PASSWORD"))
