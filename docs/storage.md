@@ -73,8 +73,9 @@ three node timeouts at most, it starts at once. With `aof` and `rdb+aof` it
 doesn't hold: the node restores its writes from the append-only file and
 comes back within seconds. A shard without replicas has nothing newer to
 wait for: use `aof` or `rdb+aof` there for data that has to survive a crash.
-Rollouts, drains and deleted pods aren't affected either way, as the primary
-hands over to a replica before it stops.
+Rollouts, drains and deleted pods aren't held either way: the primary hands
+over to a replica before it stops, and when that can't finish (no replica in
+sync), it saves a snapshot as it stops and starts at once on that.
 
 Pods from before this behaviour get it with their next rollout.
 

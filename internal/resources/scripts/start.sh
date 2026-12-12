@@ -20,8 +20,10 @@
 # and neither cluster-replica-no-failover nor cluster-replica-validity-factor
 # keeps it from an election. A clean exit through the preStop hook or Valkey
 # 9's shutdown-on-sigterm failover leaves the node a replica, so it starts at
-# once. The hold ends when any replica of this node reports itself primary,
-# or after three node timeouts (the longest of the replicas' and the other
+# once; one whose handover didn't finish starts at once too, when the preStop
+# hook's marker shows its server saved a snapshot after the hook began. The
+# hold ends when a replica of this node reports itself primary of this
+# node's slots, or after three node timeouts (the longest of the replicas' and the other
 # primaries'); the node then starts as before. From the first check on, HOLD
 # exists, which the liveness probe takes for alive, and SIGTERM ends the
 # script, as there is no server yet to shut down.
@@ -31,8 +33,19 @@
 HOLD=/tmp/valkey-holding
 NODES=/data/nodes.conf
 CONF=/valkey/etc/valkey.conf
+# prestop.sh leaves STOPPING when the pod is being stopped on purpose.
+STOPPING=/data/.stopping
+DUMP=/data/dump.rdb
 
 rm -f "$HOLD"
+
+# A planned stop whose server saved after the preStop hook began: the
+# snapshot holds every write, whether or not the hook handed over.
+clean=no
+if [ -e "$STOPPING" ]; then
+  if [ "$DUMP" -nt "$STOPPING" ]; then clean=yes; fi
+  rm -f "$STOPPING"
+fi
 
 start() {
   rm -f "$HOLD"
@@ -56,15 +69,20 @@ cli() {
 }
 
 # node LINE prints "host port" of a nodes.conf line: the announced hostname
-# when there is one, else the IP.
+# when there is one, else the IP. nodes.conf keeps the plaintext port in the
+# address, 0 with TLS (port 0), and the TLS port in a tls-port= field.
 node() {
-  echo "$1" | awk '{
+  echo "$1" | awk -v tls="$VALKEY_TLS_ENABLED" -v dflt="${VALKEY_TLS_PORT_NUMBER:-$VALKEY_PORT_NUMBER}" '{
     n = split($2, a, ",")
     addr = a[1]
     sub(/@.*/, "", addr)
     port = addr; sub(/.*:/, "", port)
     host = addr; sub(/:[0-9]+$/, "", host)
-    if (n > 1 && a[2] != "") host = a[2]
+    for (i = 2; i <= n; i++) {
+      if (i == 2 && a[i] !~ /=/ && a[i] != "") host = a[i]
+      if (tls == "yes" && a[i] ~ /^tls-port=/) { p = a[i]; sub(/^tls-port=/, "", p); if (p + 0 > 0) port = p }
+    }
+    if (port + 0 == 0 && dflt != "") port = dflt
     print host, port
   }'
 }
@@ -73,6 +91,20 @@ me=$(awk '$3 ~ /myself/ { print; exit }' "$NODES")
 [ -n "$me" ] || start "$@"
 myid=$(echo "$me" | awk '{ print $1 }')
 echo "$me" | awk '{ exit !($3 ~ /master/ && NF > 8) }' || start "$@"
+if [ "$clean" = yes ]; then
+  echo "start.sh: this node was stopped on purpose and saved its data first; starting at once"
+  start "$@"
+fi
+
+# The slot ranges this node owned, without the ones it was migrating.
+myslots=$(echo "$me" | awk '{ for (i = 9; i <= NF; i++) if ($i !~ /^\[/) printf "%s ", $i }')
+
+# took HOST PORT succeeds when that node is a primary of this node's slots.
+took() {
+  cli "$1" "$2" CLUSTER NODES | tr -d '\r' | awk -v mine=" $myslots" '
+    $3 ~ /myself/ && $3 ~ /master/ { for (i = 9; i <= NF; i++) if (index(mine, " " $i " ") > 0) f = 1 }
+    END { exit !f }'
+}
 
 replicas=$(awk -v id="$myid" '$4 == id' "$NODES")
 [ -n "$replicas" ] || start "$@"
@@ -114,7 +146,10 @@ while IFS= read -r line; do
   info=$(cli ${hp} INFO)
   [ -n "$info" ] || continue
   role=$(echo "$info" | field role)
-  if [ "$role" != "master" ]; then
+  if [ "$role" = "master" ]; then
+    # A primary of other slots by now, as nodes.conf is behind: no help.
+    took ${hp} || continue
+  else
     # Linked to no one since this node went down, and running since before.
     [ "$(echo "$info" | field master_link_status)" = "down" ] || continue
     down=$(echo "$info" | field master_link_down_since_seconds)
@@ -178,7 +213,7 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     hp=$(node "$line")
-    if cli ${hp} ROLE | head -n1 | grep -q '^master'; then
+    if took ${hp}; then
       echo "start.sh: $hp took the shard over; starting as its replica"
       start "$@"
     fi

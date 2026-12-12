@@ -234,6 +234,49 @@ spec:
 		expectNoOperatorPanics()
 	})
 
+	It("restarts a primary that crashes with an append-only file at once", func() {
+		By("switching to the append-only file")
+		_, err := kubectl("patch", "valkey", chaosName, "--type=merge", "-p", `{"spec":{"persistence":{"mode":"aof"}}}`)
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func() (string, error) {
+			return kubectl("get", "valkey", chaosName, "-o", "jsonpath={.status.persistence.mode}/{.status.persistenceSwitch}")
+		}, 5*time.Minute, 2*time.Second).Should(Equal("aof/"))
+		DeferCleanup(func() {
+			By("switching back to snapshots")
+			_, err := kubectl("patch", "valkey", chaosName, "--type=merge", "-p", `{"spec":{"persistence":{"mode":"rdb"}}}`)
+			Expect(err).NotTo(HaveOccurred())
+			Eventually(func() (string, error) {
+				return kubectl("get", "valkey", chaosName, "-o", "jsonpath={.status.persistence.mode}/{.status.persistenceSwitch}")
+			}, 5*time.Minute, 2*time.Second).Should(Equal("rdb/"))
+		})
+		writeKeys(chaosName, pw)
+
+		pod, _, _, _ := victim()
+		restarts := func() (string, error) {
+			return kubectl("get", "pod", pod, "-o", `jsonpath={.metadata.uid} {.status.containerStatuses[?(@.name=="valkey")].restartCount}`)
+		}
+		before, err := restarts()
+		Expect(err).NotTo(HaveOccurred())
+		startWriter(chaosName, pw)
+		By("killing the server of " + pod)
+		crash(pod)
+		Eventually(restarts, time.Minute, time.Second).ShouldNot(Equal(before))
+		// Its writes are in the append-only file: start.sh has nothing to
+		// wait for, and the server starts straight away.
+		Eventually(func() (string, error) { return valkeyCLI(pod, pw, "", "ping") }, time.Minute, time.Second).
+			Should(Equal("PONG"))
+		logs, err := kubectl("logs", pod, "-c", "valkey")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(logs).NotTo(ContainSubstring("waiting up to"), "start.sh held back a primary with an append-only file")
+		waitForReady(chaosName, chaosPods)
+		expectNodeStatus(chaosName, 3, 3, false)
+		expectOneView(pw)
+		_, _, lost := stopWriter(chaosName, pw)
+		Expect(len(lost)).To(BeNumerically("<=", maxLostToAKill))
+		expectKeys(chaosName, pw)
+		expectNoOperatorPanics()
+	})
+
 	It("survives a primary that is lost with its volume", func() {
 		pod, id, other, shard := victim()
 		pvc, err := kubectl("get", "pod", pod, "-o", "jsonpath={.spec.volumes[*].persistentVolumeClaim.claimName}")

@@ -6,6 +6,11 @@
 # primaries without a replica just exit. It never fails: a hook that errors
 # would only delay the shutdown.
 
+# start.sh takes a snapshot newer than this marker for a stop on purpose
+# that saved every write, and starts such a primary at once even when the
+# handover below doesn't finish.
+touch /data/.stopping 2>/dev/null
+
 if [ -n "$VALKEY_PASSWORD" ]; then export REDISCLI_AUTH="$VALKEY_PASSWORD"; fi
 WAIT=${VALKEY_PRESTOP_FAILOVER_WAIT:-20}
 # WAIT bounds the whole hook, not just the polling below: each valkey-cli call
