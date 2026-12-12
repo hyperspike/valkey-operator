@@ -261,7 +261,10 @@ type ValkeySpec struct {
 	// appendonly. Single-value directives override the defaults. Multi-value
 	// directives such as save are added to the default rules instead of
 	// replacing them: start with `save ""` to clear the defaults first.
-	// Changing this field rolls the pods.
+	// Changing this field rolls the pods, except for a new value of a
+	// directive that can be set at runtime (maxmemory, maxmemory-policy,
+	// timeout and others listed in docs/configuration.md), which the
+	// operator applies with CONFIG SET.
 	//
 	// The operator relies on dir, port, cluster-enabled and the tls-* settings.
 	// Overriding them can break the cluster.

@@ -37,6 +37,7 @@ kubectl wait valkey/my-valkey --for=jsonpath='{.status.ready}'=true --timeout=10
 - [Getting started](docs/getting-started.md): a running cluster, and how to connect to it
 - [Installation](docs/installation.md): Helm, plain manifests and OLM, and how CRDs are upgraded
 - [Verifying releases](docs/signing.md): checking the signatures on images, charts and manifests
+- [Configuration](docs/configuration.md): `extraConfig`, and which changes apply without a restart
 - [Storage and persistence](docs/storage.md): volumes, `emptyDir`, snapshots and append-only files
 - [TLS](docs/tls.md): certificates from cert-manager
 - [Network policies](docs/network-policies.md): who can connect, with Kubernetes, Calico or Cilium policies

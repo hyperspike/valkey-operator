@@ -467,7 +467,8 @@ const (
 // UserConfigHashAnnotation records a hash of the user-supplied parts of
 // valkey.conf (modules and extraConfig) on the pod template. valkey.conf is
 // mounted with subPath, so running pods never see a ConfigMap change; a new
-// hash rolls the pods instead.
+// hash rolls the pods instead. The values of the live directives are left
+// out: the operator applies those with CONFIG SET (see LiveDirectives).
 const UserConfigHashAnnotation = "hyperspike.io/user-config-hash"
 
 // podAnnotations returns the StatefulSet pod template annotations. The config
@@ -482,7 +483,7 @@ func podAnnotations(valkey *hyperv1.Valkey) map[string]string {
 	for _, m := range valkey.Spec.Modules {
 		b.WriteString("module\x00" + m.Path + "\x00" + strings.Join(m.Args, "\x00") + "\x00")
 	}
-	b.WriteString("extra\x00" + valkey.Spec.ExtraConfig)
+	b.WriteString("extra\x00" + withoutLiveValues(valkey.Spec.ExtraConfig))
 	sum := sha256.Sum256([]byte(b.String()))
 	if a == nil {
 		a = map[string]string{}

@@ -1062,10 +1062,31 @@ spec:
 		before, err := kubectl("get", "sts", rolloutName, "-o", "jsonpath={.status.currentRevision}")
 		Expect(err).NotTo(HaveOccurred())
 		_, err = kubectl("patch", "valkey", rolloutName, "--type", "merge",
-			"-p", `{"spec":{"extraConfig":"# e2e rollout\n"}}`)
+			"-p", `{"spec":{"extraConfig":"# e2e rollout\nmaxmemory-policy noeviction\n"}}`)
 		Expect(err).NotTo(HaveOccurred())
 		waitForRollout(rolloutName, before, 6)
 		waitForReady(rolloutName, 6)
+
+		By("changing a live setting, which rolls nothing")
+		rolled, err := kubectl("get", "sts", rolloutName, "-o", "jsonpath={.status.updateRevision}")
+		Expect(err).NotTo(HaveOccurred())
+		_, err = kubectl("patch", "valkey", rolloutName, "--type", "merge",
+			"-p", `{"spec":{"extraConfig":"# e2e rollout\nmaxmemory-policy allkeys-lru\n"}}`)
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func(g Gomega) {
+			for i := 0; i < 6; i++ {
+				out, err := valkeyCLI(fmt.Sprintf("%s-%d", rolloutName, i), pw, "", "config", "get", "maxmemory-policy")
+				g.Expect(err).NotTo(HaveOccurred(), out)
+				g.Expect(out).To(ContainSubstring("allkeys-lru"))
+			}
+			cond, err := kubectl("get", "valkey", rolloutName, "-o",
+				`jsonpath={.status.conditions[?(@.type=="ConfigApplied")].status}`)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(cond).To(Equal("True"))
+		}, 2*time.Minute, 2*time.Second).Should(Succeed())
+		rev, err := kubectl("get", "sts", rolloutName, "-o", "jsonpath={.status.updateRevision}")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(rev).To(Equal(rolled), "a live setting rolled the pods")
 
 		By("deleting a primary's pod, which hands its slots over in preStop")
 		var primary string

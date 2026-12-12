@@ -209,7 +209,7 @@ spec:
     metadata:
       annotations:
         hyperspike.io/password-revision: rev1
-        hyperspike.io/user-config-hash: 3beaa5858e87b7f4
+        hyperspike.io/user-config-hash: 0f8f31715e70cf45
         note: b
       labels:
         app.kubernetes.io/component: valkey

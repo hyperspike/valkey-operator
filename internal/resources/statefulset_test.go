@@ -48,10 +48,22 @@ func TestPodAnnotationsUserConfigHash(t *testing.T) {
 		t.Error("podAnnotations modified the CR's annotations")
 	}
 
-	changed := withExtra.DeepCopy()
-	changed.Spec.ExtraConfig = "maxmemory 2gb"
-	if podAnnotations(changed)[UserConfigHashAnnotation] == h1 {
-		t.Error("config hash did not change with extraConfig")
+	live := withExtra.DeepCopy()
+	live.Spec.ExtraConfig = "maxmemory 2gb"
+	if podAnnotations(live)[UserConfigHashAnnotation] != h1 {
+		t.Error("config hash changed with the value of a live directive")
+	}
+
+	for _, extra := range []string{
+		"maxmemory 1gb\nio-threads 4", // a directive that needs a restart
+		"maxmemory 1gb\ntimeout 30",   // a new live directive
+		"",                            // a live directive removed
+	} {
+		changed := withExtra.DeepCopy()
+		changed.Spec.ExtraConfig = extra
+		if podAnnotations(changed)[UserConfigHashAnnotation] == h1 {
+			t.Errorf("config hash did not change with extraConfig %q", extra)
+		}
 	}
 
 	withModule := base.DeepCopy()

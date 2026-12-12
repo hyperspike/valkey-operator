@@ -11,6 +11,7 @@ cluster or a single server.
 
 ## Configuring a cluster
 
+- [Configuration](configuration.md): `extraConfig`, and which changes apply without a restart
 - [Storage and persistence](storage.md): volumes, `emptyDir`, snapshots and append-only files
 - [TLS](tls.md): certificates from cert-manager
 - [Network policies](network-policies.md): who can connect, with Kubernetes, Calico or Cilium policies

@@ -79,6 +79,7 @@ func (r *ValkeyReconciler) phases() []phase {
 		{"topology", r.topologyPhase},
 		{"rollout", r.rolloutPhase},
 		{"persistence", r.persistencePhase},
+		{"liveConfig", r.liveConfigPhase},
 	}
 }
 
