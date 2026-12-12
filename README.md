@@ -44,6 +44,7 @@ kubectl wait valkey/my-valkey --for=jsonpath='{.status.ready}'=true --timeout=10
 - [Network policies](docs/network-policies.md): who can connect, with Kubernetes, Calico or Cilium policies
 - [Scheduling](docs/scheduling.md): spreading pods over nodes and zones
 - [Rollouts](docs/rollouts.md): how pods are replaced without losing writes
+- [Backups and restores](docs/backups.md): to S3-compatible storage, on a schedule, and into a new Valkey
 - [Hibernation](docs/hibernation.md): stopping an idle cluster and keeping its data
 - [Monitoring and status](docs/monitoring.md): metrics, conditions and what each node reports
 - [Stream consumer groups](docs/stream-consumer-groups.md): cleaning up dead consumers

@@ -336,6 +336,11 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 			},
 		}
 	}
+	if valkey.Spec.Restore != nil {
+		// After volume-permissions, which makes /data writable.
+		sts.Spec.Template.Spec.InitContainers = append(sts.Spec.Template.Spec.InitContainers,
+			restoreInitContainer(valkey, o.Config))
+	}
 	if valkey.Spec.TLS {
 		tlsEnv := []corev1.EnvVar{
 			{

@@ -1,0 +1,11 @@
+apiVersion: hyperspike.io/v1
+kind: ValkeyBackup
+metadata:
+  name: valkeybackup-sample
+spec:
+  valkeyName: valkey-sample
+  destination:
+    s3:
+      bucket: valkey-backups
+      credentialsSecret:
+        name: s3-credentials

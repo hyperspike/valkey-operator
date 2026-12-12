@@ -60,8 +60,10 @@ rules:
 - apiGroups:
   - apiextensions.k8s.io
   resourceNames:
+  - valkeybackups.hyperspike.io
   - valkeyglobals.hyperspike.io
   - valkeys.hyperspike.io
+  - valkeyscheduledbackups.hyperspike.io
   - valkeystreamgroups.hyperspike.io
   resources:
   - customresourcedefinitions
@@ -80,6 +82,16 @@ rules:
   - list
   - patch
   - update
+  - watch
+- apiGroups:
+  - batch
+  resources:
+  - jobs
+  verbs:
+  - create
+  - delete
+  - get
+  - list
   - watch
 - apiGroups:
   - cert-manager.io
@@ -117,6 +129,30 @@ rules:
 - apiGroups:
   - hyperspike.io
   resources:
+  - valkeybackups
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - hyperspike.io
+  resources:
+  - valkeybackups/status
+  - valkeyglobals/status
+  - valkeys/status
+  - valkeyscheduledbackups/status
+  - valkeystreamgroups/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - hyperspike.io
+  resources:
   - valkeyglobals
   - valkeys
   verbs:
@@ -126,22 +162,13 @@ rules:
 - apiGroups:
   - hyperspike.io
   resources:
-  - valkeyglobals/status
-  - valkeys/status
-  - valkeystreamgroups/status
-  verbs:
-  - get
-  - patch
-  - update
-- apiGroups:
-  - hyperspike.io
-  resources:
   - valkeys/finalizers
   verbs:
   - update
 - apiGroups:
   - hyperspike.io
   resources:
+  - valkeyscheduledbackups
   - valkeystreamgroups
   verbs:
   - get

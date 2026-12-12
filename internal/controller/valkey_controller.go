@@ -39,6 +39,7 @@ import (
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	valkeyClient "github.com/valkey-io/valkey-go"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -650,6 +651,8 @@ func CacheByObject() map[client.Object]cache.ByObject {
 	for _, obj := range ownedKinds() {
 		by[obj] = cache.ByObject{Label: managedByLabel}
 	}
+	// The backup Jobs, which carry the label too.
+	by[&batchv1.Job{}] = cache.ByObject{Label: managedByLabel}
 	return by
 }
 

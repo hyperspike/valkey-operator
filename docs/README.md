@@ -21,6 +21,7 @@ cluster or a single server.
 ## Running a cluster
 
 - [Rollouts](rollouts.md): how pods are replaced without losing writes
+- [Backups and restores](backups.md): to S3-compatible storage, on a schedule, and into a new Valkey
 - [Hibernation](hibernation.md): stopping an idle cluster and keeping its data
 - [Pausing](pausing.md): keeping the operator away during maintenance by hand
 - [Monitoring and status](monitoring.md): metrics, alerts, conditions and what each node reports

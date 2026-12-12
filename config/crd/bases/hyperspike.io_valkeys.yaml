@@ -1885,6 +1885,24 @@ spec:
                       More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                     type: object
                 type: object
+              restore:
+                description: |-
+                  Restore loads a ValkeyBackup into the new Valkey: each shard's RDB file
+                  is downloaded into its first pod's empty data directory before the
+                  server starts, and that pod becomes the shard's primary. The Valkey
+                  must have as many shards as the backup (one, for a standalone
+                  server). It can only be set at creation, and never changed: once the
+                  restored cluster is ready it does nothing more.
+                properties:
+                  backupName:
+                    description: |-
+                      BackupName is a Completed ValkeyBackup in the Valkey's namespace. The
+                      Valkey must have as many shards as the backup.
+                    minLength: 1
+                    type: string
+                required:
+                - backupName
+                type: object
               rollout:
                 description: Rollout configures how pod template changes are rolled
                   out.
@@ -2713,6 +2731,13 @@ spec:
               rule: '!has(self.global) || !has(self.standalone) || !self.standalone'
             - message: 'tlsClientAuth needs tls: true'
               rule: '!has(self.tlsClientAuth) || (has(self.tls) && self.tls)'
+            - message: restore can only be set when the Valkey is created, and not
+                changed or removed
+              rule: has(self.restore) == has(oldSelf.restore) && (!has(self.restore)
+                || self.restore == oldSelf.restore)
+            - message: restore does not apply to a member of a global Valkey, which
+                syncs from the others
+              rule: '!has(self.restore) || !has(self.global)'
             - message: tlsClientAuth does not apply to a member of a global Valkey
               rule: '!has(self.tlsClientAuth) || !has(self.global)'
             - message: tlsClientAuth mode Required does not work behind the external

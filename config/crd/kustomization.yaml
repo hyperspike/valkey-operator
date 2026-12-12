@@ -5,6 +5,8 @@ resources:
 - bases/hyperspike.io_valkeys.yaml
 - bases/hyperspike.io_valkeystreamgroups.yaml
 - bases/hyperspike.io_valkeyglobals.yaml
+- bases/hyperspike.io_valkeybackups.yaml
+- bases/hyperspike.io_valkeyscheduledbackups.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

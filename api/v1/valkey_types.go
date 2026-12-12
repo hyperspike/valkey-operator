@@ -37,6 +37,8 @@ import (
 // +kubebuilder:validation:XValidation:rule="has(self.global) == has(oldSelf.global)",message="global cannot be added or removed after creation"
 // +kubebuilder:validation:XValidation:rule="!has(self.global) || !has(self.standalone) || !self.standalone",message="global does not apply to a standalone server"
 // +kubebuilder:validation:XValidation:rule="!has(self.tlsClientAuth) || (has(self.tls) && self.tls)",message="tlsClientAuth needs tls: true"
+// +kubebuilder:validation:XValidation:rule="has(self.restore) == has(oldSelf.restore) && (!has(self.restore) || self.restore == oldSelf.restore)",message="restore can only be set when the Valkey is created, and not changed or removed"
+// +kubebuilder:validation:XValidation:rule="!has(self.restore) || !has(self.global)",message="restore does not apply to a member of a global Valkey, which syncs from the others"
 // +kubebuilder:validation:XValidation:rule="!has(self.tlsClientAuth) || !has(self.global)",message="tlsClientAuth does not apply to a member of a global Valkey"
 // +kubebuilder:validation:XValidation:rule="!has(self.tlsClientAuth) || self.tlsClientAuth.mode != 'Required' || !has(self.externalAccess) || !has(self.externalAccess.enabled) || !self.externalAccess.enabled || self.externalAccess.type != 'Proxy'",message="tlsClientAuth mode Required does not work behind the external access proxy, which presents no client certificate; use Optional"
 type ValkeySpec struct {
@@ -277,6 +279,15 @@ type ValkeySpec struct {
 	// Overriding them can break the cluster.
 	// +optional
 	ExtraConfig string `json:"extraConfig,omitempty"`
+
+	// Restore loads a ValkeyBackup into the new Valkey: each shard's RDB file
+	// is downloaded into its first pod's empty data directory before the
+	// server starts, and that pod becomes the shard's primary. The Valkey
+	// must have as many shards as the backup (one, for a standalone
+	// server). It can only be set at creation, and never changed: once the
+	// restored cluster is ready it does nothing more.
+	// +optional
+	Restore *RestoreSpec `json:"restore,omitempty"`
 
 	// Which endpoint is shown as the preferred endpoint valid values are 'ip', 'hostname', or 'unknown-endpoint'.
 	// +kubebuilder:default:="ip"

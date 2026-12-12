@@ -328,6 +328,12 @@ func (r *ValkeyReconciler) workloadPhase(ctx context.Context, s *scope) (ctrl.Re
 			return r.waitUnready(ctx, s.valkey, err)
 		}
 	}
+	if wait, err := r.prepareRestore(ctx, s.valkey); err != nil {
+		return ctrl.Result{}, err
+	} else if wait != "" {
+		log.FromContext(ctx).Info("waiting to restore", "reason", wait)
+		return ctrl.Result{RequeueAfter: restoreWait}, nil
+	}
 	if err := r.upsertStatefulSet(ctx, s.valkey); err != nil {
 		return ctrl.Result{}, err
 	}
