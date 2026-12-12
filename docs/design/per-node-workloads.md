@@ -77,7 +77,7 @@ For a Valkey `cache` with node index `i` (0 to `nodes × (1 + replicas) − 1`):
 | Feature | Shared StatefulSet (today) | PerNode |
 |---|---|---|
 | Template rollout | partition held at the top, stepped down; primaries handed off before their turn | the operator updates one node's StatefulSet at a time, in the order it chooses: replicas first, then each primary after `handOffPrimary`. The partition code is not used. |
-| Upgrade gating (`admitTemplate`) | one template annotation | the same annotations, compared per StatefulSet; a node counts as done when its pod runs its StatefulSet's update revision |
+| Upgrade gating (`admitTemplate`) | annotations on the StatefulSet | the same annotations, on the Valkey (see below); a node counts as done when its pod runs its StatefulSet's update revision |
 | Surge rollout | a second StatefulSet `cache-surge` | surge nodes are extra per-node StatefulSets (`cache-surge-j`); planning (`planSurge`) is unchanged |
 | Repair of pods that can't start (`repairRollout`) | delete pods below the partition | delete the pod of a node whose StatefulSet is on the new revision |
 | Scale up | raise `replicas` | create StatefulSets `cache-N…` and their claims |
@@ -89,6 +89,15 @@ For a Valkey `cache` with node index `i` (0 to `nodes × (1 + replicas) − 1`):
 | Operator down | kubelet and StatefulSet controller recreate pods | the same, per StatefulSet |
 | Pod stuck Terminating on a dead node | blocks that ordinal | blocks that node only, as today |
 | `takeover-and-forget.md` rules | "stale" = a node ID no current pod reports | unchanged: node IDs live in `nodes.conf` on the claim |
+
+**Upgrade annotations go on the Valkey.** `admitTemplate` keeps its state
+in annotations (`hyperspike.io/operator`, `pending-upgrade`, `upgrading`,
+`applied-generation`), today on the one StatefulSet. With a StatefulSet per
+node there is no single object for them, so in the PerNode model they move
+to the Valkey's own metadata: one place per Valkey, as the count of places
+is. `upgrading()` then lists the Valkeys, not the StatefulSets. Annotations
+bump no generation, so writing them is not taken for a user's edit. The
+shared model keeps them on its StatefulSet.
 
 Code that reads "the StatefulSet" (`statefulset.go`, `rollout.go`,
 `repair.go`, `upgrade.go`, `hibernation.go`, `status.go`, `surge.go`) goes
