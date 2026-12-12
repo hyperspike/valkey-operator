@@ -1459,11 +1459,15 @@ spec:
 		Expect(strings.TrimSpace(out)).To(Equal("appuser"))
 		out, _ = anonymous(pods[0], "acl", "whoami")
 		Expect(out).To(ContainSubstring("NOAUTH"), "a client without a certificate or a password got in")
-		// The operator logs in by its own certificate's CN.
+		// The operator reaches every node, presenting its own client
+		// certificate: the nodes refuse a handshake with one they don't
+		// trust, even in Optional mode.
 		Eventually(func(g Gomega) {
-			out, err := cli(pods[0], "-a", string(pw), "--no-auth-warning", "client", "list")
+			out, err := kubectl("get", "valkey", tlsName, "-o",
+				`jsonpath={range .status.nodes[*]}{.name}={.reachable} {end}`)
 			g.Expect(err).NotTo(HaveOccurred(), out)
-			g.Expect(out).To(ContainSubstring("user=_operator"))
+			g.Expect(strings.Fields(out)).To(HaveLen(len(pods)), out)
+			g.Expect(out).NotTo(ContainSubstring("=false"), out)
 		}, 2*time.Minute, 5*time.Second).Should(Succeed())
 	})
 
