@@ -336,11 +336,16 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 			},
 		}
 	}
+	if valkey.Spec.Restore != nil {
+		// After volume-permissions, which makes /data writable.
+		sts.Spec.Template.Spec.InitContainers = append(sts.Spec.Template.Spec.InitContainers,
+			restoreInitContainer(valkey, o.Config))
+	}
 	if valkey.Spec.TLS {
 		tlsEnv := []corev1.EnvVar{
 			{
 				Name:  "VALKEY_TLS_AUTH_CLIENTS",
-				Value: "no",
+				Value: TLSAuthClients(valkey),
 			},
 			{
 				Name:  "VALKEY_TLS_PORT_NUMBER",
@@ -470,25 +475,47 @@ const (
 // hash rolls the pods instead.
 const UserConfigHashAnnotation = "hyperspike.io/user-config-hash"
 
+// UserConfigShapeAnnotation records on the StatefulSet the hash of the same
+// parts without the values of the live directives (see LiveDirectives),
+// which the operator applies with CONFIG SET. While it stays the same, the
+// controller keeps the pod template's UserConfigHashAnnotation, so a new
+// value for a live directive restarts nothing. It is not on the pod template,
+// where adding it would have restarted the pods of every Valkey once.
+const UserConfigShapeAnnotation = "hyperspike.io/user-config-shape"
+
 // podAnnotations returns the StatefulSet pod template annotations. The config
 // hash is only set when modules or extraConfig are used, so clusters that use
 // neither keep an unchanged pod template across operator upgrades.
 func podAnnotations(valkey *hyperv1.Valkey) map[string]string {
 	a := annotations(valkey)
-	if len(valkey.Spec.Modules) == 0 && valkey.Spec.ExtraConfig == "" {
+	h := userConfigHash(valkey, valkey.Spec.ExtraConfig)
+	if h == "" {
 		return a
+	}
+	if a == nil {
+		a = map[string]string{}
+	}
+	a[UserConfigHashAnnotation] = h
+	return a
+}
+
+// UserConfigShape is the value of UserConfigShapeAnnotation, or "" when the
+// Valkey has neither modules nor extraConfig.
+func UserConfigShape(valkey *hyperv1.Valkey) string {
+	return userConfigHash(valkey, withoutLiveValues(valkey.Spec.ExtraConfig))
+}
+
+func userConfigHash(valkey *hyperv1.Valkey, extra string) string {
+	if len(valkey.Spec.Modules) == 0 && valkey.Spec.ExtraConfig == "" {
+		return ""
 	}
 	var b strings.Builder
 	for _, m := range valkey.Spec.Modules {
 		b.WriteString("module\x00" + m.Path + "\x00" + strings.Join(m.Args, "\x00") + "\x00")
 	}
-	b.WriteString("extra\x00" + valkey.Spec.ExtraConfig)
+	b.WriteString("extra\x00" + extra)
 	sum := sha256.Sum256([]byte(b.String()))
-	if a == nil {
-		a = map[string]string{}
-	}
-	a[UserConfigHashAnnotation] = hex.EncodeToString(sum[:8])
-	return a
+	return hex.EncodeToString(sum[:8])
 }
 
 func getNodeNames(valkey *hyperv1.Valkey) string {

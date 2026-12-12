@@ -19,7 +19,8 @@ func TestLoad(t *testing.T) {
 	for _, o := range objs {
 		names[o.GetName()] = true
 	}
-	for _, want := range []string{"valkeys.hyperspike.io", "valkeystreamgroups.hyperspike.io", "valkeyglobals.hyperspike.io"} {
+	for _, want := range []string{"valkeys.hyperspike.io", "valkeystreamgroups.hyperspike.io", "valkeyglobals.hyperspike.io",
+		"valkeybackups.hyperspike.io", "valkeyscheduledbackups.hyperspike.io"} {
 		if !names[want] {
 			t.Fatalf("embedded CRDs %v lack %s", names, want)
 		}

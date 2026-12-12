@@ -137,6 +137,9 @@ func (r *ValkeyReconciler) getClient(ctx context.Context, valkey *hyperv1.Valkey
 	opt.InitAddress = []string{address}
 	opt.ForceSingleClient = true
 	vc, err := valkeyClient.NewClient(opt)
+	if err != nil && opt.Username == resources.OperatorUser && wrongPassword(err) {
+		vc, err = r.healInternalUsers(ctx, valkey, address)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -31,6 +31,16 @@ spec:
       kind: ValkeyGlobal
       name: valkeyglobals.hyperspike.io
       version: v1
+    - description: One backup of a Valkey to S3-compatible storage.
+      displayName: Valkey Backup
+      kind: ValkeyBackup
+      name: valkeybackups.hyperspike.io
+      version: v1
+    - description: Backups of a Valkey taken on a cron schedule, keeping the latest.
+      displayName: Valkey Scheduled Backup
+      kind: ValkeyScheduledBackup
+      name: valkeyscheduledbackups.hyperspike.io
+      version: v1
   description: |
     The Valkey Operator runs [Valkey](https://valkey.io) on Kubernetes.
 

@@ -135,6 +135,43 @@ var _ = Describe("Children written by an older operator", func() {
 		}
 	})
 
+	// v0.3.1 hashed extraConfig whole. Its pods keep that hash until
+	// extraConfig changes in more than the value of a live directive.
+	It("applies a live setting to v0.3.1's pods without restarting them", func() {
+		data, err := os.ReadFile(filepath.Join("testdata", "v0.3.1", "extras.yaml"))
+		Expect(err).NotTo(HaveOccurred())
+		// Under another name, apart from the spec that keeps those pods.
+		docs := strings.SplitN(strings.ReplaceAll(string(data), "up-extras", "up-live-extras"), "\n---\n", 2)
+		valkey, sts := &hyperspikeiov1.Valkey{}, &appsv1.StatefulSet{}
+		Expect(yaml.UnmarshalStrict([]byte(docs[0]), valkey)).To(Succeed())
+		Expect(yaml.UnmarshalStrict([]byte(docs[1]), sts)).To(Succeed())
+		Expect(valkey.Name).To(Equal("up-live-extras"))
+		Expect(valkey.Spec.ExtraConfig).To(Equal("maxmemory 100mb"))
+		Expect(k8sClient.Create(ctx, valkey)).To(Succeed())
+		Expect(controllerutil.SetControllerReference(valkey, sts, k8sClient.Scheme())).To(Succeed())
+		Expect(k8sClient.Create(ctx, sts, client.FieldOwner("manager"))).To(Succeed())
+		DeferCleanup(func() {
+			Expect(k8sClient.Delete(ctx, valkey)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, sts)).To(Succeed())
+		})
+		key := client.ObjectKeyFromObject(sts)
+		Expect(r().reconcileStatefulSet(ctx, valkey, false)).To(Succeed())
+		Expect(k8sClient.Get(ctx, key, sts)).To(Succeed())
+		Expect(sts.Annotations).To(HaveKeyWithValue(resources.UserConfigShapeAnnotation, resources.UserConfigShape(valkey)))
+		template := sts.Spec.Template.DeepCopy()
+
+		valkey.Spec.ExtraConfig = "maxmemory 200mb"
+		Expect(r().reconcileStatefulSet(ctx, valkey, false)).To(Succeed())
+		Expect(k8sClient.Get(ctx, key, sts)).To(Succeed())
+		Expect(equality.Semantic.DeepEqual(sts.Spec.Template, *template)).To(BeTrue(), "a live value changed the pod template")
+
+		valkey.Spec.ExtraConfig = "maxmemory 200mb\nio-threads 4"
+		Expect(r().reconcileStatefulSet(ctx, valkey, false)).To(Succeed())
+		Expect(k8sClient.Get(ctx, key, sts)).To(Succeed())
+		Expect(sts.Spec.Template.Annotations[resources.UserConfigHashAnnotation]).NotTo(
+			Equal(template.Annotations[resources.UserConfigHashAnnotation]), "a directive that needs a restart didn't roll")
+	})
+
 	// Create and Update took a pull secret listed twice; apply refuses it.
 	It("takes over a StatefulSet that lists a pull secret twice", func() {
 		twice := []corev1.LocalObjectReference{{Name: "a"}, {Name: "b"}, {Name: "a"}}

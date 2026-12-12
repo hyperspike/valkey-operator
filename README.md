@@ -37,11 +37,14 @@ kubectl wait valkey/my-valkey --for=jsonpath='{.status.ready}'=true --timeout=10
 - [Getting started](docs/getting-started.md): a running cluster, and how to connect to it
 - [Installation](docs/installation.md): Helm, plain manifests and OLM, and how CRDs are upgraded
 - [Verifying releases](docs/signing.md): checking the signatures on images, charts and manifests
+- [Configuration](docs/configuration.md): `extraConfig`, and which changes apply without a restart
 - [Storage and persistence](docs/storage.md): volumes, `emptyDir`, snapshots and append-only files
-- [TLS](docs/tls.md): certificates from cert-manager
+- [Authentication](docs/authentication.md): the password, rotating it, and the operator's own users
+- [TLS](docs/tls.md): certificates from cert-manager, and client certificates
 - [Network policies](docs/network-policies.md): who can connect, with Kubernetes, Calico or Cilium policies
 - [Scheduling](docs/scheduling.md): spreading pods over nodes and zones
 - [Rollouts](docs/rollouts.md): how pods are replaced without losing writes
+- [Backups and restores](docs/backups.md): to S3-compatible storage, on a schedule, and into a new Valkey
 - [Hibernation](docs/hibernation.md): stopping an idle cluster and keeping its data
 - [Monitoring and status](docs/monitoring.md): metrics, conditions and what each node reports
 - [Stream consumer groups](docs/stream-consumer-groups.md): cleaning up dead consumers

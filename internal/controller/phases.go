@@ -79,6 +79,8 @@ func (r *ValkeyReconciler) phases() []phase {
 		{"topology", r.topologyPhase},
 		{"rollout", r.rolloutPhase},
 		{"persistence", r.persistencePhase},
+		{"liveConfig", r.liveConfigPhase},
+		{"shutdown", r.shutdownPhase},
 	}
 }
 
@@ -258,7 +260,15 @@ func (r *ValkeyReconciler) securityPhase(ctx context.Context, s *scope) (ctrl.Re
 	if !s.valkey.Spec.TLS {
 		return ctrl.Result{}, nil
 	}
-	return ctrl.Result{}, r.upsertCertificate(ctx, s.valkey)
+	if err := r.upsertCertificate(ctx, s.valkey); err != nil {
+		return ctrl.Result{}, err
+	}
+	if s.valkey.Spec.TLSClientAuth == nil {
+		return ctrl.Result{}, nil
+	}
+	// Before the pods ask for it: the operator dials them with it.
+	_, err := r.applyChild(ctx, s.valkey, resources.OperatorClientCertificate(s.valkey))
+	return ctrl.Result{}, err
 }
 
 // servicesPhase writes the ways in: the Services, what the other members of a
@@ -317,6 +327,12 @@ func (r *ValkeyReconciler) workloadPhase(ctx context.Context, s *scope) (ctrl.Re
 		if err := r.drainRemovedPods(ctx, s.valkey); err != nil {
 			return r.waitUnready(ctx, s.valkey, err)
 		}
+	}
+	if wait, err := r.prepareRestore(ctx, s.valkey); err != nil {
+		return ctrl.Result{}, err
+	} else if wait != "" {
+		log.FromContext(ctx).Info("waiting to restore", "reason", wait)
+		return ctrl.Result{RequeueAfter: restoreWait}, nil
 	}
 	if err := r.upsertStatefulSet(ctx, s.valkey); err != nil {
 		return ctrl.Result{}, err

@@ -402,9 +402,9 @@ func (r *ValkeyReconciler) reshard(ctx context.Context, t *topology) error {
 	if len(plan.Moves) == 0 {
 		return nil
 	}
-	password := ""
+	var auth cluster.Auth
 	if !t.valkey.Spec.AnonymousAuth {
-		if password, err = r.clusterPassword(ctx, t.valkey); err != nil {
+		if auth.User, auth.Password, err = r.operatorCredentials(ctx, t.valkey); err != nil {
 			return err
 		}
 	}
@@ -419,7 +419,7 @@ func (r *ValkeyReconciler) reshard(ctx context.Context, t *topology) error {
 			if mv.Atomic() {
 				return r.startMigration(ctx, t.valkey, mv)
 			}
-			if err := mv.Drive(ctx, password, t.primaries, deadline); err != nil {
+			if err := mv.Drive(ctx, auth, t.primaries, deadline); err != nil {
 				return err
 			}
 		}

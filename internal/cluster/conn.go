@@ -26,6 +26,13 @@ import (
 
 // Conn is what the operator asks of, and tells, one node. NewConn implements
 // it on a client; the tests implement it on a simulated cluster.
+// Auth is how a node authenticates to another, for MIGRATE: as User, or as
+// the default user when User is "". A Password of "" sends no credentials.
+type Auth struct {
+	User     string
+	Password string
+}
+
 type Conn interface {
 	// Scrape reads INFO and, with cluster, CLUSTER INFO and CLUSTER NODES,
 	// in one round trip. On an error it returns what it could read.
@@ -62,7 +69,7 @@ type Conn interface {
 	SetSlots(ctx context.Context, slots []int, state SlotState, id string) error
 	// MigrateKeys moves up to a batch of keys from each of the slots to the
 	// node at ip:port, and returns the slots that may have more.
-	MigrateKeys(ctx context.Context, slots []int, ip string, port int, password string) ([]int, error)
+	MigrateKeys(ctx context.Context, slots []int, ip string, port int, auth Auth) ([]int, error)
 }
 
 // SlotState is a CLUSTER SETSLOT state.
@@ -241,7 +248,7 @@ func (c *clientConn) SetSlots(ctx context.Context, slots []int, state SlotState,
 	return nil
 }
 
-func (c *clientConn) MigrateKeys(ctx context.Context, slots []int, ip string, port int, password string) ([]int, error) {
+func (c *clientConn) MigrateKeys(ctx context.Context, slots []int, ip string, port int, auth Auth) ([]int, error) {
 	c.changed()
 	get := make(valkeyClient.Commands, 0, len(slots))
 	for _, s := range slots {
@@ -259,9 +266,12 @@ func (c *clientConn) MigrateKeys(ctx context.Context, slots []int, ip string, po
 		mig := c.B().Migrate().Host(ip).Port(int64(port)).Key("").DestinationDb(0).
 			Timeout(migrateTimeoutMs).Replace()
 		var cmd valkeyClient.Completed
-		if password != "" {
-			cmd = mig.Auth(password).Keys(keys...).Build()
-		} else {
+		switch {
+		case auth.User != "":
+			cmd = mig.Auth2(auth.User, auth.Password).Keys(keys...).Build()
+		case auth.Password != "":
+			cmd = mig.Auth(auth.Password).Keys(keys...).Build()
+		default:
 			cmd = mig.Keys(keys...).Build()
 		}
 		// NOKEY means every key expired or moved in the meantime.

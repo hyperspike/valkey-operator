@@ -62,7 +62,15 @@ func TestLegacyAuthTemplate(t *testing.T) {
 		Spec: hyperv1.ValkeySpec{ServicePassword: &corev1.SecretKeySelector{
 			LocalObjectReference: corev1.LocalObjectReference{Name: "mine"}, Key: "pw"}}}
 	vk.Spec.Prometheus = true
-	desired := &resources.StatefulSet(vk, resources.StatefulSetOptions{Config: &globalcfg.Config{}}).Spec.Template
+	current := &resources.StatefulSet(vk, resources.StatefulSetOptions{Config: &globalcfg.Config{}}).Spec.Template
+	if !usesExporterUser(current) {
+		t.Fatal("the exporter doesn't read as _exporter")
+	}
+	// Before the internal users, as quietTemplate compares it.
+	desired := legacyExporterTemplate(vk, current)
+	if usesExporterUser(desired) {
+		t.Fatal("the legacy exporter still reads as _exporter")
+	}
 	// The password variables of each container, as Secret/key.
 	passwords := func(tmpl *corev1.PodTemplateSpec) map[string][]string {
 		out := map[string][]string{}

@@ -237,6 +237,23 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "controller", "ValkeyStreamGroup")
 		os.Exit(1)
 	}
+	if err = (&controller.ValkeyBackupReconciler{
+		Client:       mgr.GetClient(),
+		Scheme:       mgr.GetScheme(),
+		Recorder:     mgr.GetEventRecorder("valkeybackup-controller"),
+		GlobalConfig: config,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "ValkeyBackup")
+		os.Exit(1)
+	}
+	if err = (&controller.ValkeyScheduledBackupReconciler{
+		Client:   mgr.GetClient(),
+		Scheme:   mgr.GetScheme(),
+		Recorder: mgr.GetEventRecorder("valkeyscheduledbackup-controller"),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "ValkeyScheduledBackup")
+		os.Exit(1)
+	}
 	// +kubebuilder:scaffold:builder
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {

@@ -145,8 +145,8 @@ func (m Move) Start(ctx context.Context) (string, error) {
 // Drive moves the slots with the classic protocol until it is done or
 // deadline passes, which is a not-ready error. It is safe to run again after
 // an interruption.
-func (m Move) Drive(ctx context.Context, password string, primaries []*Node, deadline time.Time) error {
-	if err := migrateSlotsLegacy(ctx, m.Src, m.Dst, m.Slots, password, primaries, deadline); err != nil {
+func (m Move) Drive(ctx context.Context, auth Auth, primaries []*Node, deadline time.Time) error {
+	if err := migrateSlotsLegacy(ctx, m.Src, m.Dst, m.Slots, auth, primaries, deadline); err != nil {
 		return fmt.Errorf("migrating slots from %s to %s: %w", m.Src.Name, m.Dst.Name, err)
 	}
 	return nil
@@ -156,7 +156,7 @@ func (m Move) Drive(ctx context.Context, password string, primaries []*Node, dea
 // target, MIGRATING on the source, MIGRATE every key, then SETSLOT NODE.
 // Clients are ASK-redirected while a slot is in flight, so no keys are dropped,
 // and MIGRATE ... REPLACE makes it safe to resume after an interruption.
-func migrateSlotsLegacy(ctx context.Context, src, dst *Node, slots []int, password string, primaries []*Node, deadline time.Time) error {
+func migrateSlotsLegacy(ctx context.Context, src, dst *Node, slots []int, auth Auth, primaries []*Node, deadline time.Time) error {
 	for i := 0; i < len(slots); i += legacyBatchSize {
 		batch := slots[i:min(i+legacyBatchSize, len(slots))]
 		paused := func() error {
@@ -182,7 +182,7 @@ func migrateSlotsLegacy(ctx context.Context, src, dst *Node, slots []int, passwo
 				return err
 			}
 			var err error
-			if pending, err = src.MigrateKeys(ctx, pending, dst.IP, dst.Port, password); err != nil {
+			if pending, err = src.MigrateKeys(ctx, pending, dst.IP, dst.Port, auth); err != nil {
 				return fmt.Errorf("%s: %w", src.Name, err)
 			}
 		}

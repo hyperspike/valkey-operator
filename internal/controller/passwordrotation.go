@@ -49,6 +49,8 @@ type authConfState struct {
 	password string
 	previous string
 	revision string
+	// internal are the internal users' passwords (see internalusers.go).
+	internal resources.InternalPasswords
 }
 
 // readAuthConf reads the Valkey's auth.conf Secret. A Secret of that name the
@@ -70,6 +72,11 @@ func (r *ValkeyReconciler) readAuthConf(ctx context.Context, valkey *hyperv1.Val
 		password: string(secret.Data[resources.AuthConfPasswordKey]),
 		previous: string(secret.Data[resources.AuthConfPreviousKey]),
 		revision: secret.Annotations[resources.PasswordRevisionAnnotation],
+		internal: resources.InternalPasswords{
+			Operator:    string(secret.Data[resources.AuthConfOperatorKey]),
+			Replication: string(secret.Data[resources.AuthConfReplicationKey]),
+			Exporter:    string(secret.Data[resources.AuthConfExporterKey]),
+		},
 	}, nil
 }
 
@@ -86,6 +93,21 @@ func (r *ValkeyReconciler) clusterPassword(ctx context.Context, valkey *hyperv1.
 	return r.GetPassword(ctx, valkey)
 }
 
+// operatorCredentials are the user and password the operator dials the pods
+// with: _operator once the internal users run, or else the default user ("")
+// with clusterPassword.
+func (r *ValkeyReconciler) operatorCredentials(ctx context.Context, valkey *hyperv1.Valkey) (string, string, error) {
+	st, err := r.readAuthConf(ctx, valkey)
+	if err != nil {
+		return "", "", err
+	}
+	if resources.InternalUsers(valkey) && st.internal.Set() {
+		return resources.OperatorUser, st.internal.Operator, nil
+	}
+	password, err := r.clusterPassword(ctx, valkey)
+	return "", password, err
+}
+
 // reconcileAuth brings auth.conf, and the running pods, to the password in
 // the Valkey's password Secret. It reports whether a rotation is waiting on
 // pods it could not reach yet, which the caller requeues.
@@ -94,9 +116,28 @@ func (r *ValkeyReconciler) reconcileAuth(ctx context.Context, valkey *hyperv1.Va
 	if err != nil {
 		return false, err
 	}
+	// The internal users come first: once they run, a rotation leaves
+	// replication alone.
+	if resources.InternalUsers(valkey) && !st.internal.Set() {
+		internal, err := newInternalPasswords()
+		if err != nil {
+			return false, err
+		}
+		if err := r.addInternalUsers(ctx, valkey, internal, password, st.password, st.previous); err != nil {
+			return r.rotationWaits(ctx, err)
+		}
+		st.internal = internal
+		if st.found && st.password != "" {
+			if err := r.upsertAuthConf(ctx, valkey, st); err != nil {
+				return false, err
+			}
+			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "InternalUsers", "Configure", "%s",
+				"Every pod runs the _operator, _replication and _exporter users")
+		}
+	}
 	switch {
 	case !st.found || st.password == "":
-		return false, r.upsertAuthConf(ctx, valkey, authConfState{password: password})
+		return false, r.upsertAuthConf(ctx, valkey, authConfState{password: password, internal: st.internal})
 
 	case st.password != password:
 		if err := r.acceptPassword(ctx, valkey, password, st.password, st.previous); err != nil {
@@ -107,7 +148,7 @@ func (r *ValkeyReconciler) reconcileAuth(ctx context.Context, valkey *hyperv1.Va
 			return false, err
 		}
 		if err := r.upsertAuthConf(ctx, valkey, authConfState{
-			password: password, previous: st.password, revision: rev,
+			password: password, previous: st.password, revision: rev, internal: st.internal,
 		}); err != nil {
 			return false, err
 		}
@@ -125,7 +166,7 @@ func (r *ValkeyReconciler) reconcileAuth(ctx context.Context, valkey *hyperv1.Va
 		if err != nil || !done {
 			return false, err
 		}
-		return false, r.upsertAuthConf(ctx, valkey, authConfState{password: password, revision: st.revision})
+		return false, r.upsertAuthConf(ctx, valkey, authConfState{password: password, revision: st.revision, internal: st.internal})
 
 	default:
 		return false, r.upsertAuthConf(ctx, valkey, st)
@@ -192,6 +233,13 @@ func (r *ValkeyReconciler) acceptPassword(ctx context.Context, valkey *hyperv1.V
 			return unreachable(pod.Name, fmt.Errorf("adding the new password on %s: %w", pod.Name, err))
 		}
 	}
+	if st, err := r.readAuthConf(ctx, valkey); err != nil {
+		return err
+	} else if st.internal.Set() {
+		// Replicas authenticate as _replication, which a rotation leaves
+		// alone.
+		return nil
+	}
 	for i, vc := range clients {
 		if err := vc.Do(ctx, vc.B().ConfigSet().ParameterValue().ParameterValue("primaryauth", password).Build()).Error(); err != nil {
 			return unreachable(pods[i].Name, fmt.Errorf("setting primaryauth on %s: %w", pods[i].Name, err))
@@ -215,7 +263,7 @@ func (r *ValkeyReconciler) dialWithAny(ctx context.Context, valkey *hyperv1.Valk
 		}
 		tried[pw] = true
 		opt := copyClientOption(base)
-		opt.Password = pw
+		opt.Username, opt.Password = "", pw
 		opt.InitAddress = []string{addr}
 		opt.ForceSingleClient = true
 		vc, err := valkeyClient.NewClient(opt)

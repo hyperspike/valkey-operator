@@ -24,4 +24,8 @@ resources:
 - valkeystreamgroup_viewer_role.yaml
 - valkeyglobal_editor_role.yaml
 - valkeyglobal_viewer_role.yaml
+- valkeybackup_editor_role.yaml
+- valkeybackup_viewer_role.yaml
+- valkeyscheduledbackup_editor_role.yaml
+- valkeyscheduledbackup_viewer_role.yaml
 

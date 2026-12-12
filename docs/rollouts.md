@@ -28,7 +28,15 @@ healthy and every replica is in sync:
 - A preStop hook hands a primary's slots to a replica when its pod is
   deleted or evicted outside a rollout (a node drain, say).
   `spec.terminationGracePeriodSeconds` (default 60) bounds the handoff and
-  the shutdown save.
+  the shutdown save. The hook takes at most half of it, and 30 seconds.
+- On Valkey 9 and later, the operator also sets `shutdown-on-sigterm
+  failover` on every node, so a primary that gets SIGTERM without the hook
+  having handed its slots over (the hook failed or timed out, or a service
+  mesh cut the pod off before it ran) still promotes a synced replica before
+  it exits. The server waits up to `shutdown-timeout` (10 seconds) for a
+  replica to catch up, inside the same grace period. It is set at runtime,
+  as older versions refuse to start with it, and set again after a node
+  restarts. Setting `shutdown-on-sigterm` in `extraConfig` turns this off.
 - A pod that can't start on the new template (its image can't be pulled, it
   crashes, or it fits on no node) stops the rollout there. Correct the spec,
   and the operator replaces that pod and goes on. It leaves the pod alone if

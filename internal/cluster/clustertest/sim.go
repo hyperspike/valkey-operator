@@ -503,7 +503,7 @@ func (c *conn) SetSlots(_ context.Context, slots []int, state cluster.SlotState,
 	})
 }
 
-func (c *conn) MigrateKeys(_ context.Context, slots []int, ip string, _ int, _ string) ([]int, error) {
+func (c *conn) MigrateKeys(_ context.Context, slots []int, ip string, _ int, _ cluster.Auth) ([]int, error) {
 	var left []int
 	err := c.do("", func() error {
 		dst := c.sim.servers[ip]

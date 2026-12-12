@@ -11,14 +11,17 @@ cluster or a single server.
 
 ## Configuring a cluster
 
+- [Configuration](configuration.md): `extraConfig`, and which changes apply without a restart
 - [Storage and persistence](storage.md): volumes, `emptyDir`, snapshots and append-only files
-- [TLS](tls.md): certificates from cert-manager
+- [Authentication](authentication.md): the password, rotating it, and the operator's own users
+- [TLS](tls.md): certificates from cert-manager, and client certificates
 - [Network policies](network-policies.md): who can connect, with Kubernetes, Calico or Cilium policies
 - [Scheduling](scheduling.md): spreading pods over nodes and zones
 
 ## Running a cluster
 
 - [Rollouts](rollouts.md): how pods are replaced without losing writes
+- [Backups and restores](backups.md): to S3-compatible storage, on a schedule, and into a new Valkey
 - [Hibernation](hibernation.md): stopping an idle cluster and keeping its data
 - [Pausing](pausing.md): keeping the operator away during maintenance by hand
 - [Monitoring and status](monitoring.md): metrics, alerts, conditions and what each node reports

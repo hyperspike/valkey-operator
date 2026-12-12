@@ -39,6 +39,6 @@ patches:
       value: apiextensions.k8s.io
     - op: test
       path: /rules/5/resourceNames
-      value: [valkeyglobals.hyperspike.io, valkeys.hyperspike.io, valkeystreamgroups.hyperspike.io]
+      value: [valkeybackups.hyperspike.io, valkeyglobals.hyperspike.io, valkeys.hyperspike.io, valkeyscheduledbackups.hyperspike.io, valkeystreamgroups.hyperspike.io]
     - op: remove
       path: /rules/5

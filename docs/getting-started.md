@@ -51,6 +51,7 @@ that supports Valkey Cluster, or run a [standalone server](#standalone-server)
 for one that doesn't.
 
 To use your own password, point `spec.servicePassword` at a key in a Secret.
+See [Authentication](authentication.md).
 
 ## 4. Clean up
 

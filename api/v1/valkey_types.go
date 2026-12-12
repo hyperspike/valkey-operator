@@ -36,6 +36,11 @@ import (
 // +kubebuilder:validation:XValidation:rule="!has(self.issuerRef) || !has(self.certIssuer)",message="issuerRef replaces certIssuer: set only one of them"
 // +kubebuilder:validation:XValidation:rule="has(self.global) == has(oldSelf.global)",message="global cannot be added or removed after creation"
 // +kubebuilder:validation:XValidation:rule="!has(self.global) || !has(self.standalone) || !self.standalone",message="global does not apply to a standalone server"
+// +kubebuilder:validation:XValidation:rule="!has(self.tlsClientAuth) || (has(self.tls) && self.tls)",message="tlsClientAuth needs tls: true"
+// +kubebuilder:validation:XValidation:rule="has(self.restore) == has(oldSelf.restore) && (!has(self.restore) || self.restore == oldSelf.restore)",message="restore can only be set when the Valkey is created, and not changed or removed"
+// +kubebuilder:validation:XValidation:rule="!has(self.restore) || !has(self.global)",message="restore does not apply to a member of a global Valkey, which syncs from the others"
+// +kubebuilder:validation:XValidation:rule="!has(self.tlsClientAuth) || !has(self.global)",message="tlsClientAuth does not apply to a member of a global Valkey"
+// +kubebuilder:validation:XValidation:rule="!has(self.tlsClientAuth) || self.tlsClientAuth.mode != 'Required' || !has(self.externalAccess) || !has(self.externalAccess.enabled) || !self.externalAccess.enabled || self.externalAccess.type != 'Proxy'",message="tlsClientAuth mode Required does not work behind the external access proxy, which presents no client certificate; use Optional"
 type ValkeySpec struct {
 	// Image to use
 	// +optional
@@ -93,6 +98,10 @@ type ValkeySpec struct {
 	// other.
 	// +optional
 	IssuerRef *IssuerRef `json:"issuerRef,omitempty"`
+	// TLSClientAuth asks clients for a certificate signed by the server
+	// certificate's CA (mutual TLS). Changing it rolls the pods.
+	// +optional
+	TLSClientAuth *TLSClientAuthSpec `json:"tlsClientAuth,omitempty"`
 	// Certificate Issuer.
 	//
 	// Deprecated: use issuerRef.
@@ -261,12 +270,24 @@ type ValkeySpec struct {
 	// appendonly. Single-value directives override the defaults. Multi-value
 	// directives such as save are added to the default rules instead of
 	// replacing them: start with `save ""` to clear the defaults first.
-	// Changing this field rolls the pods.
+	// Changing this field rolls the pods, except for a new value of a
+	// directive that can be set at runtime (maxmemory, maxmemory-policy,
+	// timeout and others listed in docs/configuration.md), which the
+	// operator applies with CONFIG SET.
 	//
 	// The operator relies on dir, port, cluster-enabled and the tls-* settings.
 	// Overriding them can break the cluster.
 	// +optional
 	ExtraConfig string `json:"extraConfig,omitempty"`
+
+	// Restore loads a ValkeyBackup into the new Valkey: each shard's RDB file
+	// is downloaded into its first pod's empty data directory before the
+	// server starts, and that pod becomes the shard's primary. The Valkey
+	// must have as many shards as the backup (one, for a standalone
+	// server). It can only be set at creation, and never changed: once the
+	// restored cluster is ready it does nothing more.
+	// +optional
+	Restore *RestoreSpec `json:"restore,omitempty"`
 
 	// Which endpoint is shown as the preferred endpoint valid values are 'ip', 'hostname', or 'unknown-endpoint'.
 	// +kubebuilder:default:="ip"
@@ -406,6 +427,29 @@ type AOFSpec struct {
 	// +optional
 	Fsync string `json:"fsync,omitempty"`
 }
+
+// TLSClientAuthSpec configures client certificate authentication.
+type TLSClientAuthSpec struct {
+	// Mode is Required, to refuse a client without a certificate the CA
+	// signed, or Optional, to check a certificate only when a client
+	// presents one.
+	// +kubebuilder:validation:Enum=Required;Optional
+	// +required
+	Mode string `json:"mode"`
+	// UserFrom logs a client in as the ACL user named by a field of its
+	// certificate, without AUTH: CN, its subject's common name. A client
+	// whose certificate names no user is the default user, which still
+	// needs AUTH. Needs Valkey 9.0 or later.
+	// +kubebuilder:validation:Enum=CN
+	// +optional
+	UserFrom string `json:"userFrom,omitempty"`
+}
+
+// The modes of TLSClientAuthSpec.
+const (
+	TLSClientAuthRequired = "Required"
+	TLSClientAuthOptional = "Optional"
+)
 
 // ModuleConfig defines a Valkey module to load at startup.
 type ModuleConfig struct {

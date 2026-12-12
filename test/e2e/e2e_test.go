@@ -60,6 +60,12 @@ const (
 	// tlsName is the TLS Valkey CR, with the external access proxy, whose
 	// certificates are renewed while it runs.
 	tlsName = "e2e-tls"
+	// The backup spec's S3 store, Valkeys and backups.
+	s3Name         = "e2e-s3"
+	backupSource   = "e2e-backup-src"
+	backupRestored = "e2e-restored"
+	backupObject   = "e2e-backup"
+	backupSchedule = "e2e-schedule"
 	// tlsIssuer is a CA Issuer: renewals keep the CA, as they do in a real
 	// deployment, so peers on old and new certificates still trust each other.
 	tlsIssuer = "e2e-tls-ca"
@@ -147,6 +153,18 @@ type nodeStatus struct {
 	Synced    bool   `json:"synced"`
 	Reachable bool   `json:"reachable"`
 	Host      string `json:"host"`
+}
+
+// nodeRole is a pod's role in the named CR's status.nodes.
+func nodeRole(name, pod string) string {
+	nodes, err := getNodeStatus(name)
+	Expect(err).NotTo(HaveOccurred())
+	for _, n := range nodes {
+		if n.Name == pod {
+			return n.Role
+		}
+	}
+	return ""
 }
 
 // getNodeStatus reads the named CR's status.nodes.
@@ -616,7 +634,7 @@ func expectClusterNodes(name, pw string, pods int) {
 }
 
 // primaryPod returns a pod of the named CR that is a primary.
-func primaryPod(name, pw string, pods int) string {
+func primaryPod(name, pw string, pods int) string { //nolint:unparam // every cluster the specs use has six pods, for now
 	for i := 0; i < pods; i++ {
 		pod := fmt.Sprintf("%s-%d", name, i)
 		out, err := valkeyCLI(pod, pw, "", "role")
@@ -738,9 +756,16 @@ var _ = Describe("valkey-operator", Ordered, func() {
 		_, _ = kubectl("delete", "valkey", tlsName, "--ignore-not-found", "--wait=true")
 		_, _ = kubectl("delete", "pvc", "-l", "app.kubernetes.io/instance="+tlsName, "--ignore-not-found")
 		// cert-manager leaves the Secrets it issued behind.
-		_, _ = kubectl("delete", "secret", tlsName+"-tls", tlsName+"-proxy-tls", tlsIssuer, "--ignore-not-found")
+		_, _ = kubectl("delete", "secret", tlsName+"-tls", tlsName+"-proxy-tls", tlsName+"-operator-client", tlsIssuer, "--ignore-not-found")
 		_, _ = kubectl("delete", "issuer", tlsIssuer, "e2e-selfsigned", "--ignore-not-found")
 		_, _ = kubectl("delete", "certificate", tlsIssuer, "--ignore-not-found")
+		_, _ = kubectl("delete", "valkeyscheduledbackup", backupSchedule, "--ignore-not-found", "--wait=true")
+		_, _ = kubectl("delete", "valkeybackup", "--all", "--ignore-not-found", "--wait=true")
+		for _, name := range []string{backupSource, backupRestored} {
+			_, _ = kubectl("delete", "valkey", name, "--ignore-not-found", "--wait=true")
+			_, _ = kubectl("delete", "pvc", "-l", "app.kubernetes.io/instance="+name, "--ignore-not-found")
+		}
+		_, _ = kubectl("delete", "deployment,service,secret", s3Name, "--ignore-not-found")
 		_, _ = kubectl("delete", "ns", namespace, "--ignore-not-found")
 		if installedCertManager {
 			utils.UninstallCertManager()
@@ -1042,6 +1067,7 @@ spec:
   nodes: 3
   replicas: 1
   volumePermissions: true
+  prometheus: true
 `, rolloutName)
 		apply := exec.Command("kubectl", "apply", "-f", "-")
 		apply.Stdin = strings.NewReader(manifest)
@@ -1056,16 +1082,49 @@ spec:
 		Expect(err).NotTo(HaveOccurred())
 		pw := string(pwBytes)
 
+		By("running the operator, the replicas and the exporter as their own users")
+		primary0 := primaryPod(rolloutName, pw, 6)
+		Eventually(func(g Gomega) {
+			out, err := valkeyCLI(primary0, pw, "", "client", "list", "type", "replica")
+			g.Expect(err).NotTo(HaveOccurred(), out)
+			g.Expect(out).To(ContainSubstring("user=_replication"))
+			metrics, err := kubectl("get", "--raw", "/api/v1/namespaces/default/pods/"+primary0+":9121/proxy/metrics")
+			g.Expect(err).NotTo(HaveOccurred(), metrics)
+			g.Expect(metrics).To(MatchRegexp(`(?m)^redis_up 1$`))
+			g.Expect(metrics).To(MatchRegexp(`(?m)^redis_exporter_last_scrape_error\{err=""\} 0$`))
+		}, 2*time.Minute, 2*time.Second).Should(Succeed())
+
 		startWriter(rolloutName, pw)
 
 		By("changing the config, which rolls every pod")
 		before, err := kubectl("get", "sts", rolloutName, "-o", "jsonpath={.status.currentRevision}")
 		Expect(err).NotTo(HaveOccurred())
 		_, err = kubectl("patch", "valkey", rolloutName, "--type", "merge",
-			"-p", `{"spec":{"extraConfig":"# e2e rollout\n"}}`)
+			"-p", `{"spec":{"extraConfig":"# e2e rollout\nmaxmemory-policy noeviction\n"}}`)
 		Expect(err).NotTo(HaveOccurred())
 		waitForRollout(rolloutName, before, 6)
 		waitForReady(rolloutName, 6)
+
+		By("changing a live setting, which rolls nothing")
+		rolled, err := kubectl("get", "sts", rolloutName, "-o", "jsonpath={.status.updateRevision}")
+		Expect(err).NotTo(HaveOccurred())
+		_, err = kubectl("patch", "valkey", rolloutName, "--type", "merge",
+			"-p", `{"spec":{"extraConfig":"# e2e rollout\nmaxmemory-policy allkeys-lru\n"}}`)
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func(g Gomega) {
+			for i := 0; i < 6; i++ {
+				out, err := valkeyCLI(fmt.Sprintf("%s-%d", rolloutName, i), pw, "", "config", "get", "maxmemory-policy")
+				g.Expect(err).NotTo(HaveOccurred(), out)
+				g.Expect(out).To(ContainSubstring("allkeys-lru"))
+			}
+			cond, err := kubectl("get", "valkey", rolloutName, "-o",
+				`jsonpath={.status.conditions[?(@.type=="ConfigApplied")].status}`)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(cond).To(Equal("True"))
+		}, 2*time.Minute, 2*time.Second).Should(Succeed())
+		rev, err := kubectl("get", "sts", rolloutName, "-o", "jsonpath={.status.updateRevision}")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(rev).To(Equal(rolled), "a live setting rolled the pods")
 
 		By("deleting a primary's pod, which hands its slots over in preStop")
 		var primary string
@@ -1096,6 +1155,29 @@ spec:
 			}
 		}, 2*time.Minute, 5*time.Second).Should(Succeed())
 
+		checkWrites(rolloutName, pw)
+
+		By("stopping a primary's server with SIGTERM alone, which hands its slots over without preStop")
+		Eventually(func(g Gomega) {
+			for i := 0; i < 6; i++ {
+				out, err := valkeyCLI(fmt.Sprintf("%s-%d", rolloutName, i), pw, "", "config", "get", "shutdown-on-sigterm")
+				g.Expect(err).NotTo(HaveOccurred(), out)
+				g.Expect(out).To(ContainSubstring("failover"))
+			}
+		}, 2*time.Minute, 2*time.Second).Should(Succeed())
+		startWriter(rolloutName, pw)
+		time.Sleep(10 * time.Second) // checkWrites wants more than 100 writes
+		primary = primaryPod(rolloutName, pw, 6)
+		// The server is PID 1: signalling it directly skips the preStop hook,
+		// as when a mesh or a failed hook leaves only the signal.
+		out, err := kubectl("exec", primary, "-c", "valkey", "--", "sh", "-c", "kill -TERM 1")
+		Expect(err).NotTo(HaveOccurred(), out)
+		Eventually(func(g Gomega) {
+			out, err := valkeyCLI(primary, pw, "", "role")
+			g.Expect(err).NotTo(HaveOccurred(), out)
+			g.Expect(out).To(HavePrefix("slave"), "%s came back as a replica", primary)
+		}, 2*time.Minute, 2*time.Second).Should(Succeed())
+		waitForReady(rolloutName, 6)
 		checkWrites(rolloutName, pw)
 
 		Expect(eventReasons(rolloutName)).NotTo(ContainSubstring("FailoverTimeout"))
@@ -1347,6 +1429,71 @@ spec:
 			"--cacert", "/etc/valkey/certs/ca.crt", "-a", string(pw), "--no-auth-warning", "cluster", "info")
 		Expect(err).NotTo(HaveOccurred(), out)
 		Expect(out).To(ContainSubstring("cluster_state:ok"))
+
+		By("logging clients in by their certificate's CN")
+		// Optional: the proxy presents no certificate.
+		rolled, err := kubectl("get", "sts", tlsName, "-o", "jsonpath={.status.currentRevision}")
+		Expect(err).NotTo(HaveOccurred())
+		_, err = kubectl("patch", "valkey", tlsName, "--type", "merge",
+			"-p", `{"spec":{"tlsClientAuth":{"mode":"Optional","userFrom":"CN"}}}`)
+		Expect(err).NotTo(HaveOccurred())
+		waitForRollout(tlsName, rolled, 3)
+		waitForReady(tlsName, 3)
+		Expect(apply(fmt.Sprintf(`apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: %[1]s-app
+  namespace: default
+spec:
+  commonName: appuser
+  secretName: %[1]s-app
+  usages: [digital signature, key encipherment, client auth]
+  issuerRef:
+    name: %[2]s
+    kind: Issuer
+`, tlsName, tlsIssuer))).To(Succeed())
+		DeferCleanup(func() { _, _ = kubectl("delete", "certificate,secret", tlsName+"-app", "--ignore-not-found") })
+		_, err = kubectl("wait", "certificate", tlsName+"-app", "--for=condition=Ready", "--timeout=2m")
+		Expect(err).NotTo(HaveOccurred())
+		cli := func(pod string, args ...string) (string, error) {
+			return kubectl(append([]string{"exec", pod, "-c", "valkey", "--", "valkey-cli", "--tls",
+				"--cacert", "/etc/valkey/certs/ca.crt"}, args...)...)
+		}
+		for _, pod := range pods {
+			out, err := cli(pod, "-a", string(pw), "--no-auth-warning", "acl", "setuser", "appuser", "on", "nopass", "~*", "+@all")
+			Expect(err).NotTo(HaveOccurred(), out)
+			for _, f := range []string{"tls.crt", "tls.key"} {
+				data, err := kubectl("get", "secret", tlsName+"-app", "-o", "jsonpath={.data."+strings.ReplaceAll(f, ".", `\.`)+"}")
+				Expect(err).NotTo(HaveOccurred())
+				pem, err := base64.StdEncoding.DecodeString(data)
+				Expect(err).NotTo(HaveOccurred())
+				cp := exec.Command("kubectl", "exec", "-i", pod, "-c", "valkey", "--", "sh", "-c", "cat > /tmp/app-"+f)
+				cp.Stdin = strings.NewReader(string(pem))
+				out, err := cp.CombinedOutput()
+				Expect(err).NotTo(HaveOccurred(), string(out))
+			}
+		}
+		// Without the container's REDISCLI_AUTH, which would log in as
+		// default after the handshake.
+		anonymous := func(pod string, args ...string) (string, error) {
+			return kubectl(append([]string{"exec", pod, "-c", "valkey", "--", "env", "-u", "REDISCLI_AUTH",
+				"valkey-cli", "--tls", "--cacert", "/etc/valkey/certs/ca.crt"}, args...)...)
+		}
+		out, err = anonymous(pods[0], "--cert", "/tmp/app-tls.crt", "--key", "/tmp/app-tls.key", "acl", "whoami")
+		Expect(err).NotTo(HaveOccurred(), out)
+		Expect(strings.TrimSpace(out)).To(Equal("appuser"))
+		out, _ = anonymous(pods[0], "acl", "whoami")
+		Expect(out).To(ContainSubstring("NOAUTH"), "a client without a certificate or a password got in")
+		// The operator reaches every node, presenting its own client
+		// certificate: the nodes refuse a handshake with one they don't
+		// trust, even in Optional mode.
+		Eventually(func(g Gomega) {
+			out, err := kubectl("get", "valkey", tlsName, "-o",
+				`jsonpath={range .status.nodes[*]}{.name}={.reachable} {end}`)
+			g.Expect(err).NotTo(HaveOccurred(), out)
+			g.Expect(strings.Fields(out)).To(HaveLen(len(pods)), out)
+			g.Expect(out).NotTo(ContainSubstring("=false"), out)
+		}, 2*time.Minute, 5*time.Second).Should(Succeed())
 	})
 
 	It("rotates the password on a running cluster", func() {
@@ -1470,6 +1617,169 @@ spec:
 		waitForBadImage(name + "-0")
 		repairImage(name)
 		waitForReady(name, 3)
+	})
+
+	It("backs a cluster up to S3 and restores it into a new Valkey", Label("pr"), func() {
+		By("running an S3-compatible store (RustFS)")
+		Expect(apply(fmt.Sprintf(`apiVersion: v1
+kind: Secret
+metadata:
+  name: %[1]s
+  namespace: default
+stringData:
+  AWS_ACCESS_KEY_ID: e2e-backup
+  AWS_SECRET_ACCESS_KEY: e2e-backup-secret
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: %[1]s
+  namespace: default
+spec:
+  selector:
+    matchLabels: {app: %[1]s}
+  template:
+    metadata:
+      labels: {app: %[1]s}
+    spec:
+      containers:
+      - name: s3
+        image: rustfs/rustfs:latest
+        env:
+        - {name: RUSTFS_ACCESS_KEY, value: e2e-backup}
+        - {name: RUSTFS_SECRET_KEY, value: e2e-backup-secret}
+        ports:
+        - containerPort: 9000
+        readinessProbe:
+          tcpSocket: {port: 9000}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: %[1]s
+  namespace: default
+spec:
+  selector: {app: %[1]s}
+  ports:
+  - {port: 9000, targetPort: 9000}
+`, s3Name))).To(Succeed())
+		_, err := kubectl("rollout", "status", "deployment/"+s3Name, "--timeout=5m")
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func(g Gomega) {
+			_, _ = kubectl("delete", "pod", s3Name+"-mb", "--ignore-not-found", "--wait=true")
+			out, err := kubectl("run", s3Name+"-mb", "--rm", "-i", "--restart=Never", "--image=curlimages/curl", "--",
+				"-sf", "-X", "PUT", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", "e2e-backup:e2e-backup-secret",
+				fmt.Sprintf("http://%s:9000/backups", s3Name))
+			g.Expect(err).NotTo(HaveOccurred(), out)
+		}, 3*time.Minute, 10*time.Second).Should(Succeed())
+
+		By("writing keys to a cluster with replicas")
+		Expect(apply(fmt.Sprintf(`apiVersion: hyperspike.io/v1
+kind: Valkey
+metadata:
+  name: %s
+  namespace: default
+spec:
+  nodes: 2
+  replicas: 1
+  volumePermissions: true
+`, backupSource))).To(Succeed())
+		waitForReady(backupSource, 4)
+		srcPW := crPassword(backupSource)
+		writeKeys(backupSource, srcPW)
+
+		destination := fmt.Sprintf(`destination:
+    s3:
+      bucket: backups
+      endpoint: %s:9000
+      insecure: true
+      prefix: e2e
+      credentialsSecret: {name: %s}`, s3Name, s3Name)
+		By("taking a backup")
+		Expect(apply(fmt.Sprintf(`apiVersion: hyperspike.io/v1
+kind: ValkeyBackup
+metadata:
+  name: %s
+  namespace: default
+spec:
+  valkeyName: %s
+  %s
+`, backupObject, backupSource, destination))).To(Succeed())
+		Eventually(func(g Gomega) {
+			phase, err := kubectl("get", "valkeybackup", backupObject, "-o", `jsonpath={.status.conditions[?(@.type=="Succeeded")].reason} {.status.conditions[?(@.type=="Succeeded")].message}`)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(phase).NotTo(HavePrefix("Failed"))
+			g.Expect(phase).To(HavePrefix("Completed"))
+		}, 5*time.Minute, 5*time.Second).Should(Succeed())
+		out, err := kubectl("get", "valkeybackup", backupObject, "-o",
+			`jsonpath={range .status.shards[*]}{.index}:{.slots}:{.pod}:{.bytes} {end}`)
+		Expect(err).NotTo(HaveOccurred())
+		shards := strings.Fields(out)
+		Expect(shards).To(HaveLen(2), out)
+		for _, sh := range shards {
+			f := strings.Split(sh, ":")
+			Expect(f[1]).NotTo(BeEmpty(), out)
+			// Read from a synced replica, not the primary.
+			Expect(nodeRole(backupSource, f[2])).To(Equal("replica"), out)
+			n, err := strconv.Atoi(f[3])
+			Expect(err).NotTo(HaveOccurred(), out)
+			Expect(n).To(BeNumerically(">", 1000), out)
+		}
+
+		By("restoring it into a new Valkey")
+		Expect(apply(fmt.Sprintf(`apiVersion: hyperspike.io/v1
+kind: Valkey
+metadata:
+  name: %s
+  namespace: default
+spec:
+  nodes: 2
+  replicas: 1
+  volumePermissions: true
+  restore:
+    backupName: %s
+`, backupRestored, backupObject))).To(Succeed())
+		waitForReady(backupRestored, 4)
+		expectKeys(backupRestored, crPassword(backupRestored))
+		Eventually(func(g Gomega) {
+			restored, err := kubectl("get", "valkey", backupRestored, "-o",
+				`jsonpath={.status.conditions[?(@.type=="Restored")].status}`)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(restored).To(Equal("True"))
+			// Gone, so a pod that starts on an empty volume later syncs from
+			// its shard instead of loading the backup again.
+			out, _ := kubectl("get", "configmap,secret", backupRestored+"-restore", "--ignore-not-found", "-o", "name")
+			g.Expect(strings.TrimSpace(out)).To(BeEmpty())
+		}, 2*time.Minute, 5*time.Second).Should(Succeed())
+
+		By("taking backups on a schedule and keeping the latest")
+		Expect(apply(fmt.Sprintf(`apiVersion: hyperspike.io/v1
+kind: ValkeyScheduledBackup
+metadata:
+  name: %s
+  namespace: default
+spec:
+  schedule: "@every 20s"
+  keep: 1
+  template:
+    valkeyName: %s
+    %s
+`, backupSchedule, backupSource, strings.ReplaceAll(destination, "\n", "\n  ")))).To(Succeed())
+		Eventually(func(g Gomega) {
+			out, err := kubectl("get", "valkeybackup", "-l", "hyperspike.io/scheduled-backup="+backupSchedule,
+				"-o", `jsonpath={range .items[*]}{.status.conditions[?(@.type=="Succeeded")].reason} {end}`)
+			g.Expect(err).NotTo(HaveOccurred())
+			last, err := kubectl("get", "valkeyscheduledbackup", backupSchedule, "-o", "jsonpath={.status.lastBackup}")
+			g.Expect(err).NotTo(HaveOccurred())
+			// At least two backups taken, and only the latest completed
+			// one kept.
+			g.Expect(last).NotTo(BeEmpty())
+			g.Expect(strings.Count(out, "Completed")).To(Equal(1), out)
+			events := eventReasons(backupSchedule)
+			g.Expect(events).To(ContainSubstring("BackupDeleted"))
+		}, 4*time.Minute, 5*time.Second).Should(Succeed())
+		_, err = kubectl("delete", "valkeyscheduledbackup", backupSchedule, "--wait=true")
+		Expect(err).NotTo(HaveOccurred())
 	})
 
 	It("never panics", Label("pr"), func() {

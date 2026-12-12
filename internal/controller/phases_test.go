@@ -64,6 +64,7 @@ func TestPhaseOrder(t *testing.T) {
 		{"workload", "topology"},    //
 		{"topology", "rollout"},     // only a healthy cluster gives up another pod
 		{"topology", "persistence"}, //
+		{"topology", "liveConfig"},  // a cluster that is changing shape is left alone
 	} {
 		if slices.Index(names, before[0]) >= slices.Index(names, before[1]) || !slices.Contains(names, before[0]) {
 			t.Errorf("%s must run before %s: %v", before[0], before[1], names)

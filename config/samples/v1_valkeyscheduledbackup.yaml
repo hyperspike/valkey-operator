@@ -1,0 +1,14 @@
+apiVersion: hyperspike.io/v1
+kind: ValkeyScheduledBackup
+metadata:
+  name: valkeyscheduledbackup-sample
+spec:
+  schedule: "0 3 * * *"
+  keep: 7
+  template:
+    valkeyName: valkey-sample
+    destination:
+      s3:
+        bucket: valkey-backups
+        credentialsSecret:
+          name: s3-credentials

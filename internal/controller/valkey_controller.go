@@ -26,6 +26,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,6 +39,7 @@ import (
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	valkeyClient "github.com/valkey-io/valkey-go"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -238,31 +240,30 @@ func (r *ValkeyReconciler) validateValkeySpec(valkey *hyperv1.Valkey) error {
 }
 
 func (r *ValkeyReconciler) getCACertificate(ctx context.Context, valkey *hyperv1.Valkey) (string, error) {
-	cert := &certv1.Certificate{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: valkey.Name}, cert); err != nil {
-		return "", fmt.Errorf("getting Certificate %s: %w", valkey.Name, err)
-	}
-	if cert.Status.Conditions == nil {
-		return "", nil
-	}
-	good := false
-	for _, cond := range cert.Status.Conditions {
-		if cond.Type == certv1.CertificateConditionReady {
-			if cond.Status == cmetav1.ConditionTrue {
-				good = true
-				break
-			}
-		}
-	}
-	if !good {
-		return "", nil
-	}
-	tls := &corev1.Secret{}
-	err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: cert.Spec.SecretName}, tls)
-	if err != nil {
-		return "", fmt.Errorf("getting the TLS Secret %s: %w", cert.Spec.SecretName, err)
+	tls, err := r.readyCertificateSecret(ctx, valkey.Namespace, valkey.Name)
+	if err != nil || tls == nil {
+		return "", err
 	}
 	return string(tls.Data["ca.crt"]), nil
+}
+
+// readyCertificateSecret returns the Secret of a cert-manager Certificate
+// once it is Ready, or nil before.
+func (r *ValkeyReconciler) readyCertificateSecret(ctx context.Context, namespace, name string) (*corev1.Secret, error) {
+	cert := &certv1.Certificate{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, cert); err != nil {
+		return nil, fmt.Errorf("getting Certificate %s: %w", name, err)
+	}
+	if !slices.ContainsFunc(cert.Status.Conditions, func(c certv1.CertificateCondition) bool {
+		return c.Type == certv1.CertificateConditionReady && c.Status == cmetav1.ConditionTrue
+	}) {
+		return nil, nil
+	}
+	tls := &corev1.Secret{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: cert.Spec.SecretName}, tls); err != nil {
+		return nil, fmt.Errorf("getting the TLS Secret %s: %w", cert.Spec.SecretName, err)
+	}
+	return tls, nil
 }
 
 func (r *ValkeyReconciler) GetPassword(ctx context.Context, valkey *hyperv1.Valkey) (string, error) {
@@ -344,7 +345,7 @@ func (r *ValkeyReconciler) clientOption(ctx context.Context, valkey *hyperv1.Val
 	}
 	if !valkey.Spec.AnonymousAuth {
 		var err error
-		opt.Password, err = r.clusterPassword(ctx, valkey)
+		opt.Username, opt.Password, err = r.operatorCredentials(ctx, valkey)
 		if err != nil {
 			return opt, fmt.Errorf("getting the password: %w", err)
 		}
@@ -368,8 +369,59 @@ func (r *ValkeyReconciler) clientOption(ctx context.Context, valkey *hyperv1.Val
 			RootCAs:    certpool,
 			ServerName: valkey.Name,
 		}
+		if valkey.Spec.TLSClientAuth != nil {
+			secret, err := r.readyCertificateSecret(ctx, valkey.Namespace, resources.OperatorClientCertificateName(valkey))
+			if err != nil {
+				return opt, err
+			}
+			if secret == nil {
+				return opt, fmt.Errorf("the operator's client certificate is not ready")
+			}
+			cert, err := tls.X509KeyPair(secret.Data[corev1.TLSCertKey], secret.Data[corev1.TLSPrivateKeyKey])
+			if err != nil {
+				return opt, fmt.Errorf("loading the operator's client certificate: %w", err)
+			}
+			if err := verifyClientCertificate(cert, ca); err != nil {
+				// Signed by another CA: the CA was replaced, or the Secret
+				// outlived an earlier Valkey of the same name. cert-manager
+				// calls such a Secret Ready and keeps it until it renews,
+				// while the nodes refuse it; deleting it makes cert-manager
+				// issue a new one at once.
+				if derr := r.Delete(ctx, secret); derr != nil && !apierrors.IsNotFound(derr) {
+					return opt, fmt.Errorf("deleting the operator's stale client certificate: %w", derr)
+				}
+				r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "ClientCertificateReissued", "Reissue",
+					"Deleted the operator's client certificate %s so cert-manager issues it again: %v", secret.Name, err)
+				return opt, fmt.Errorf("the operator's client certificate is being issued again: %w", err)
+			}
+			opt.TLSConfig.Certificates = []tls.Certificate{cert}
+		}
 	}
 	return opt, nil
+}
+
+// verifyClientCertificate checks that cert is a client certificate the
+// nodes, which trust caPEM, accept.
+func verifyClientCertificate(cert tls.Certificate, caPEM string) error {
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM([]byte(caPEM)) {
+		return errors.New("no CA certificate to verify it with")
+	}
+	leaf := cert.Leaf
+	if leaf == nil {
+		var err error
+		if leaf, err = x509.ParseCertificate(cert.Certificate[0]); err != nil {
+			return err
+		}
+	}
+	inter := x509.NewCertPool()
+	for _, c := range cert.Certificate[1:] {
+		if ic, err := x509.ParseCertificate(c); err == nil {
+			inter.AddCert(ic)
+		}
+	}
+	_, err := leaf.Verify(x509.VerifyOptions{Roots: pool, Intermediates: inter, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})
+	return err
 }
 
 // setClusterAnnounceIp makes every node announce its LoadBalancer IP. A node
@@ -599,6 +651,8 @@ func CacheByObject() map[client.Object]cache.ByObject {
 	for _, obj := range ownedKinds() {
 		by[obj] = cache.ByObject{Label: managedByLabel}
 	}
+	// The backup Jobs, which carry the label too.
+	by[&batchv1.Job{}] = cache.ByObject{Label: managedByLabel}
 	return by
 }
 

@@ -28,7 +28,7 @@ import (
 
 // Creating can't be limited to a name; everything else is.
 // +kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,verbs=create
-// +kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,verbs=get;patch,resourceNames=valkeys.hyperspike.io;valkeystreamgroups.hyperspike.io;valkeyglobals.hyperspike.io
+// +kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,verbs=get;patch,resourceNames=valkeys.hyperspike.io;valkeystreamgroups.hyperspike.io;valkeyglobals.hyperspike.io;valkeybackups.hyperspike.io;valkeyscheduledbackups.hyperspike.io
 
 // VersionAnnotation records the operator version that last applied a CRD.
 const VersionAnnotation = "hyperspike.io/operator-version"

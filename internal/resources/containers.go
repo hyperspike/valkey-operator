@@ -84,7 +84,13 @@ func Exporter(valkey *hyperv1.Valkey, cfg *globalcfg.Config) corev1.Container {
 			},
 		},
 	}
-	if !valkey.Spec.AnonymousAuth {
+	switch {
+	case InternalUsers(valkey):
+		// The exporter reads as _exporter, which may only read.
+		container.Env = append(container.Env,
+			corev1.EnvVar{Name: "REDIS_USER", Value: ExporterUser},
+			authSecretEnv(valkey, "REDIS_PASSWORD", AuthConfExporterKey))
+	case !valkey.Spec.AnonymousAuth:
 		container.Env = append(container.Env,
 			authPasswordEnv(valkey, "VALKEY_PASSWORD"),
 			authPasswordEnv(valkey, "REDIS_PASSWORD"))
@@ -104,19 +110,16 @@ func Exporter(valkey *hyperv1.Valkey, cfg *globalcfg.Config) corev1.Container {
 				Name:  "REDIS_EXPORTER_SKIP_TLS_VERIFICATION",
 				Value: "true",
 			},
-			/*
-				{
-					Name:  "REDIS_EXPORTER_TLS_CLIENT_KEY_FILE",
-					Value: "/etc/valkey/certs/tls.key",
-				},
-				{
-					Name:  "REDIS_EXPORTER_TLS_CLIENT_CERT_FILE",
-					Value: "/etc/valkey/certs/tls.crt",
-				}, */
 			{
 				Name:  "REDIS_EXPORTER_TLS_CA_FILE",
 				Value: "/etc/valkey/certs/ca.crt",
 			},
+		}
+		if valkey.Spec.TLSClientAuth != nil {
+			// The pod's own certificate, which the CA signed.
+			tlsExporterEnv = append(tlsExporterEnv,
+				corev1.EnvVar{Name: "REDIS_EXPORTER_TLS_CLIENT_KEY_FILE", Value: tlsCertsMountPath + "/tls.key"},
+				corev1.EnvVar{Name: "REDIS_EXPORTER_TLS_CLIENT_CERT_FILE", Value: tlsCertsMountPath + "/tls.crt"})
 		}
 		container.Env = append(container.Env, tlsExporterEnv...)
 	}

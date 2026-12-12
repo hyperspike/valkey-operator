@@ -1297,7 +1297,10 @@ spec:
                   appendonly. Single-value directives override the defaults. Multi-value
                   directives such as save are added to the default rules instead of
                   replacing them: start with `save ""` to clear the defaults first.
-                  Changing this field rolls the pods.
+                  Changing this field rolls the pods, except for a new value of a
+                  directive that can be set at runtime (maxmemory, maxmemory-policy,
+                  timeout and others listed in docs/configuration.md), which the
+                  operator applies with CONFIG SET.
 
                   The operator relies on dir, port, cluster-enabled and the tls-* settings.
                   Overriding them can break the cluster.
@@ -1882,6 +1885,24 @@ spec:
                       More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                     type: object
                 type: object
+              restore:
+                description: |-
+                  Restore loads a ValkeyBackup into the new Valkey: each shard's RDB file
+                  is downloaded into its first pod's empty data directory before the
+                  server starts, and that pod becomes the shard's primary. The Valkey
+                  must have as many shards as the backup (one, for a standalone
+                  server). It can only be set at creation, and never changed: once the
+                  restored cluster is ready it does nothing more.
+                properties:
+                  backupName:
+                    description: |-
+                      BackupName is a Completed ValkeyBackup in the Valkey's namespace. The
+                      Valkey must have as many shards as the backup.
+                    minLength: 1
+                    type: string
+                required:
+                - backupName
+                type: object
               rollout:
                 description: Rollout configures how pod template changes are rolled
                   out.
@@ -2423,6 +2444,32 @@ spec:
                 default: false
                 description: TLS Support
                 type: boolean
+              tlsClientAuth:
+                description: |-
+                  TLSClientAuth asks clients for a certificate signed by the server
+                  certificate's CA (mutual TLS). Changing it rolls the pods.
+                properties:
+                  mode:
+                    description: |-
+                      Mode is Required, to refuse a client without a certificate the CA
+                      signed, or Optional, to check a certificate only when a client
+                      presents one.
+                    enum:
+                    - Required
+                    - Optional
+                    type: string
+                  userFrom:
+                    description: |-
+                      UserFrom logs a client in as the ACL user named by a field of its
+                      certificate, without AUTH: CN, its subject's common name. A client
+                      whose certificate names no user is the default user, which still
+                      needs AUTH. Needs Valkey 9.0 or later.
+                    enum:
+                    - CN
+                    type: string
+                required:
+                - mode
+                type: object
               tolerations:
                 description: Tolerations
                 items:
@@ -2682,6 +2729,22 @@ spec:
               rule: has(self.global) == has(oldSelf.global)
             - message: global does not apply to a standalone server
               rule: '!has(self.global) || !has(self.standalone) || !self.standalone'
+            - message: 'tlsClientAuth needs tls: true'
+              rule: '!has(self.tlsClientAuth) || (has(self.tls) && self.tls)'
+            - message: restore can only be set when the Valkey is created, and not
+                changed or removed
+              rule: has(self.restore) == has(oldSelf.restore) && (!has(self.restore)
+                || self.restore == oldSelf.restore)
+            - message: restore does not apply to a member of a global Valkey, which
+                syncs from the others
+              rule: '!has(self.restore) || !has(self.global)'
+            - message: tlsClientAuth does not apply to a member of a global Valkey
+              rule: '!has(self.tlsClientAuth) || !has(self.global)'
+            - message: tlsClientAuth mode Required does not work behind the external
+                access proxy, which presents no client certificate; use Optional
+              rule: '!has(self.tlsClientAuth) || self.tlsClientAuth.mode != ''Required''
+                || !has(self.externalAccess) || !has(self.externalAccess.enabled)
+                || !self.externalAccess.enabled || self.externalAccess.type != ''Proxy'''
           status:
             description: ValkeyStatus defines the observed state of Valkey
             properties:

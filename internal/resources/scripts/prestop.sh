@@ -19,7 +19,7 @@ cli() {
   port=$2
   shift 2
   if [ "$VALKEY_TLS_ENABLED" = "yes" ]; then
-    timeout -s 15 5 valkey-cli -h "$host" -p "$port" --tls --cacert "$VALKEY_TLS_CA_FILE" "$@"
+    timeout -s 15 5 valkey-cli -h "$host" -p "$port" --tls --cacert "$VALKEY_TLS_CA_FILE" --cert "$VALKEY_TLS_CERT_FILE" --key "$VALKEY_TLS_KEY_FILE" "$@"
   else
     timeout -s 15 5 valkey-cli -h "$host" -p "$port" "$@"
   fi
