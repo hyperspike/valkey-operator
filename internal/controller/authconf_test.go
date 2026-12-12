@@ -27,10 +27,10 @@ func TestLegacyAuthCommand(t *testing.T) {
 		"--cluster-announce-hostname", "$(POD_NAME).cache-headless.apps.svc.cluster.local")
 
 	if !slices.Equal(legacyPlain, legacyAuthCommand(resources.LegacyCommand(plain, nil))) {
-		t.Errorf("legacy command counted as changed: %v", resources.Command(plain, nil))
+		t.Errorf("legacy command counted as changed: %v", resources.LegacyCommand(plain, nil))
 	}
 	if !slices.Equal(legacyHostname, legacyAuthCommand(resources.LegacyCommand(hostname, nil))) {
-		t.Errorf("legacy hostname command counted as changed: %v", resources.Command(hostname, nil))
+		t.Errorf("legacy hostname command counted as changed: %v", resources.LegacyCommand(hostname, nil))
 	}
 	// Anything else still counts.
 	if slices.Equal(legacyPlain, legacyAuthCommand(resources.LegacyCommand(hostname, nil))) {

@@ -4,7 +4,7 @@ data:
   ping_liveness_local.sh: (819 bytes)
   ping_readiness_local.sh: (3769 bytes)
   prestop.sh: (3542 bytes)
-  start.sh: (4109 bytes)
+  start.sh: (6310 bytes)
   valkey.conf: |
     bind * -::*
     protected-mode yes
