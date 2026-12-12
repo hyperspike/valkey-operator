@@ -99,17 +99,17 @@ func (r *ValkeyReconciler) reconcileHibernation(ctx context.Context, valkey *hyp
 		r.setHibernated(valkey, metav1.ConditionTrue, "Hibernated", "no pods are running")
 		return true, nil
 	}
-	if st.size != 0 {
-		log.FromContext(ctx).Info("hibernating", "pods", st.size)
+	if st.scale != 0 {
+		log.FromContext(ctx).Info("hibernating", "pods", st.scale)
 	}
 	// Also when it is stopped already: an operator that hibernated it may
 	// have kept its place in an upgrade.
 	if err := w.hibernate(ctx, st); err != nil {
 		return true, err
 	}
-	if st.size != 0 {
+	if st.scale != 0 {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Hibernating", "Hibernate", "%s",
-			fmt.Sprintf("Stopping %d pods; their volumes are kept", st.size))
+			fmt.Sprintf("Stopping %d pods; their volumes are kept", st.scale))
 	}
 	if st.running > 0 {
 		r.setHibernated(valkey, metav1.ConditionFalse, "Hibernating",

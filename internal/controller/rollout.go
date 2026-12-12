@@ -167,7 +167,7 @@ func (r *ValkeyReconciler) stepRollout(ctx context.Context, valkey *hyperv1.Valk
 	if err := w.release(ctx, st, next); err != nil {
 		return "", err
 	}
-	pod := fmt.Sprintf("%s-%d", valkey.Name, next)
+	pod := resources.PodName(valkey, next)
 	switch {
 	case valkey.Spec.Standalone:
 		// There is no replica to resync from: the new pod starts empty.

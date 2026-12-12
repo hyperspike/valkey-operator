@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"slices"
+	"strconv"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -48,6 +49,8 @@ type workload interface {
 type workloadState struct {
 	// size is how many nodes the workload is to run.
 	size int32
+	// scale is how many pods it asks for: size, or 0 while hibernating.
+	scale int32
 	// running is how many pods it has, and ready how many of those are
 	// Ready.
 	running, ready int32
@@ -66,6 +69,11 @@ type workloadState struct {
 	// partition is how many nodes, from index 0, are still held: node
 	// partition-1 is the one a rollout releases next. 0 when none is.
 	partition int
+	// stopped: no pod runs, and none is to (hibernation).
+	stopped bool
+	// replacing: some pods are on another template than the latest, a
+	// scale aside.
+	replacing bool
 	// nodes are the nodes by index, size of them.
 	nodes []workloadNode
 	// removing are the nodes at or above size that still have a pod: a
@@ -89,6 +97,8 @@ type workloadNode struct {
 	current bool
 	// released: a pod made for the node now gets the latest template.
 	released bool
+	// set is the node's own StatefulSet in the PerNode model.
+	set *appsv1.StatefulSet
 }
 
 // held reports whether a rollout holds nodes back.
@@ -121,8 +131,25 @@ func (st *workloadState) updatedPods() map[string]bool {
 	return out
 }
 
+// nodeIndex is the index of a pod's node: its node label (PerNode), else the
+// ordinal its name ends in.
+func nodeIndex(pod *corev1.Pod) (int, error) {
+	if v, ok := pod.Labels[resources.NodeLabel]; ok {
+		return strconv.Atoi(v)
+	}
+	return cluster.PodIndex(pod.Name)
+}
+
+// rollout is how far the workload's own rollout is.
+func (st *workloadState) rollout() rolloutState {
+	return rolloutState{held: st.held(), rolling: st.rolling, ready: st.ready, size: st.size}
+}
+
 // workload returns the workload that runs the Valkey's nodes.
 func (r *ValkeyReconciler) workload(valkey *hyperv1.Valkey) workload {
+	if resources.PerNode(valkey) {
+		return &perNodeWorkload{r: r, valkey: valkey}
+	}
 	return &sharedWorkload{r: r, valkey: valkey}
 }
 
@@ -185,15 +212,18 @@ func (w *sharedWorkload) hibernate(ctx context.Context, st *workloadState) error
 func sharedState(sts *appsv1.StatefulSet, pods []corev1.Pod) *workloadState {
 	size := ptr.Deref(sts.Spec.Replicas, 1)
 	st := &workloadState{
-		size:     size,
-		running:  sts.Status.Replicas,
-		ready:    sts.Status.ReadyReplicas,
-		settling: sts.Status.ObservedGeneration < sts.Generation,
-		revision: sts.Status.UpdateRevision,
-		upToDate: sts.Status.UpdateRevision != "" && sts.Status.UpdateRevision == sts.Status.CurrentRevision,
-		rolling:  statefulSetRolling(sts),
-		template: &sts.Spec.Template,
-		sts:      sts,
+		size:      size,
+		running:   sts.Status.Replicas,
+		ready:     sts.Status.ReadyReplicas,
+		settling:  sts.Status.ObservedGeneration < sts.Generation,
+		revision:  sts.Status.UpdateRevision,
+		upToDate:  sts.Status.UpdateRevision != "" && sts.Status.UpdateRevision == sts.Status.CurrentRevision,
+		rolling:   statefulSetRolling(sts),
+		scale:     size,
+		stopped:   size == 0 && sts.Status.Replicas == 0,
+		replacing: sts.Status.UpdateRevision != sts.Status.CurrentRevision,
+		template:  &sts.Spec.Template,
+		sts:       sts,
 	}
 	if ru := sts.Spec.UpdateStrategy.RollingUpdate; ru != nil {
 		st.partition = int(min(ptr.Deref(ru.Partition, 0), size))

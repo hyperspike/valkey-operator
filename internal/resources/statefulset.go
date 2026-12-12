@@ -680,7 +680,7 @@ func userConfigHash(valkey *hyperv1.Valkey, extra string) string {
 func getNodeNames(valkey *hyperv1.Valkey) string {
 	var nodes []string
 	for i := 0; i < int(PodCount(valkey)); i++ {
-		nodes = append(nodes, valkey.Name+"-"+fmt.Sprint(i)+"."+valkey.Name+"-headless")
+		nodes = append(nodes, PodName(valkey, i)+"."+valkey.Name+"-headless")
 	}
 	return strings.Join(nodes, " ")
 }

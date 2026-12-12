@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -11,6 +13,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/resources"
 )
 
 func revPod(name, rev string) corev1.Pod {
@@ -140,5 +143,70 @@ func TestSharedWorkload(t *testing.T) {
 	}
 	if _, ok := got.Annotations[upgradingAnnotation]; ok {
 		t.Error("hibernate kept the place in the upgrade")
+	}
+}
+
+func nodeSet(i int, partition int32, current, update string, ready int32) *appsv1.StatefulSet {
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("vk-%d", i), Generation: 1,
+		Labels: map[string]string{resources.NodeLabel: strconv.Itoa(i)}},
+		Status: appsv1.StatefulSetStatus{ObservedGeneration: 1, CurrentRevision: current, UpdateRevision: update,
+			Replicas: 1, ReadyReplicas: ready}}
+	sts.Spec.Replicas = ptr.To(int32(1))
+	sts.Spec.UpdateStrategy = partitioned(partition)
+	return sts
+}
+
+func nodePod(i int, rev string) corev1.Pod {
+	p := revPod(fmt.Sprintf("vk-%d-0", i), rev)
+	p.Labels[resources.NodeLabel] = strconv.Itoa(i)
+	return p
+}
+
+func TestPerNodeState(t *testing.T) {
+	// Node 2 is released and replaced; 0 and 1 are held. Node 3 is being
+	// removed.
+	gone := nodeSet(3, 0, "a3", "a3", 1)
+	gone.DeletionTimestamp = &metav1.Time{}
+	sets := []*appsv1.StatefulSet{nodeSet(0, 1, "a0", "b0", 1), nodeSet(1, 1, "a1", "b1", 1), nodeSet(2, 0, "b2", "b2", 1), gone}
+	pods := []corev1.Pod{nodePod(0, "a0"), nodePod(1, "a1"), nodePod(2, "b2"), nodePod(3, "a3")}
+	st := perNodeState(sets, pods)
+	if st.size != 3 || st.scale != 3 || st.running != 4 || st.ready != 3 || st.partition != 2 || st.upToDate || !st.replacing || st.stopped {
+		t.Errorf("state: %+v", st)
+	}
+	if st.revision == "" {
+		t.Error("no revision")
+	}
+	for i, want := range []struct{ updated, current, released bool }{{false, true, false}, {false, true, false}, {true, true, true}} {
+		n := st.nodes[i]
+		if n.updated != want.updated || n.current != want.current || n.released != want.released || n.pod == nil || n.set == nil {
+			t.Errorf("node %d: %+v", i, n)
+		}
+	}
+	if len(st.removing) != 1 || st.removing[0].index != 3 {
+		t.Errorf("removing: %+v", st.removing)
+	}
+	if got := st.updatedPods(); len(got) != 1 || !got["vk-2-0"] {
+		t.Errorf("updatedPods() = %v", got)
+	}
+
+	// Every node's template has the same revision, whatever node it names.
+	a, b := nodeSet(0, 0, "x", "x", 1), nodeSet(1, 0, "y", "y", 1)
+	a.Spec.Template.Labels = map[string]string{resources.NodeLabel: "0"}
+	b.Spec.Template.Labels = map[string]string{resources.NodeLabel: "1"}
+	if templateRevision(&a.Spec.Template) != templateRevision(&b.Spec.Template) {
+		t.Error("the revision depends on the node")
+	}
+
+	// A missing node is no pod, and keeps the rollout from being done.
+	st = perNodeState([]*appsv1.StatefulSet{nodeSet(1, 0, "a", "a", 1)}, nil)
+	if st.size != 2 || st.nodes[0].set != nil || st.upToDate || st.pods() != 0 {
+		t.Errorf("with node 0 missing: %+v", st)
+	}
+
+	// Hibernated: every node scaled to 0, no pod left.
+	h := nodeSet(0, 0, "a", "a", 0)
+	h.Spec.Replicas = ptr.To(int32(0))
+	if st := perNodeState([]*appsv1.StatefulSet{h}, nil); !st.stopped || st.scale != 0 || st.size != 1 {
+		t.Errorf("hibernated: %+v", st)
 	}
 }

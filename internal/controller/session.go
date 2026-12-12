@@ -168,7 +168,11 @@ func (r *ValkeyReconciler) observeAfresh(ctx context.Context, valkey *hyperv1.Va
 	pods := make([]cluster.Pod, 0, len(list.Items))
 	for i := range list.Items {
 		p := &list.Items[i]
-		pods = append(pods, cluster.Pod{Name: p.Name, IP: p.Status.PodIP, Host: p.Spec.NodeName,
+		idx, err := nodeIndex(p)
+		if err != nil {
+			return nil, err
+		}
+		pods = append(pods, cluster.Pod{Name: p.Name, Index: idx, IP: p.Status.PodIP, Host: p.Spec.NodeName,
 			Zone: zones[p.Spec.NodeName], Terminating: p.DeletionTimestamp != nil})
 	}
 	s := sessionFrom(ctx)

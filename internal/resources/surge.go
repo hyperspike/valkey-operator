@@ -67,6 +67,8 @@ func SurgeStatefulSet(valkey *hyperv1.Valkey, main *corev1.PodTemplateSpec, repl
 	sel := ComponentSelector(valkey, ValkeySurge)
 	tmpl.Labels = MergeLabels(tmpl.Labels, sel)
 	delete(tmpl.Labels, appsv1.ControllerRevisionHashLabelKey)
+	// A PerNode template is node 0's: the surge pods are no node of it.
+	delete(tmpl.Labels, NodeLabel)
 
 	vols := make([]corev1.Volume, 0, len(tmpl.Spec.Volumes)+1)
 	for _, v := range tmpl.Spec.Volumes {

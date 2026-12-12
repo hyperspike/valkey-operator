@@ -1,0 +1,586 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	"hyperspike.io/valkey-operator/internal/resources"
+)
+
+// perNodeWorkload runs each node of a Valkey in a StatefulSet of its own,
+// with one replica (see resources.NodeStatefulSet). A rollout holds a new pod
+// template back from a node with that StatefulSet's partition, and releases
+// it by lowering the partition to 0: the same mechanism as the shared
+// StatefulSet's, one node at a time. Nodes are held and released from the
+// top, as in the shared model, so the held ones are always nodes 0 to
+// partition-1 and the rollout code reads both models alike.
+//
+// The operator makes each node's data claim, and deletes it on a scale-down
+// when spec.persistentVolumeClaimRetentionPolicy.whenScaled is Delete. With
+// whenDeleted Delete the claims are owned by the Valkey.
+//
+// An operator upgrade's annotations (see upgrade.go) are on the Valkey: there
+// is no one StatefulSet to hold them.
+type perNodeWorkload struct {
+	r      *ValkeyReconciler
+	valkey *hyperv1.Valkey
+}
+
+// upgradeAnnotations are the annotations admitTemplate keeps its state in.
+var upgradeAnnotations = []string{operatorAnnotation, pendingUpgradeAnnotation, upgradingAnnotation, appliedGenerationAnnotation}
+
+func (w *perNodeWorkload) load(ctx context.Context) (*workloadState, error) {
+	return w.r.loadPerNode(ctx, w.r.Client, w.valkey)
+}
+
+// loadPerNode reads a PerNode Valkey's workload through reader.
+func (r *ValkeyReconciler) loadPerNode(ctx context.Context, reader client.Reader, valkey *hyperv1.Valkey) (*workloadState, error) {
+	list := &appsv1.StatefulSetList{}
+	if err := reader.List(ctx, list, client.InNamespace(valkey.Namespace),
+		client.MatchingLabels(resources.SelectorLabels(valkey)), client.HasLabels{resources.NodeLabel}); err != nil {
+		return nil, err
+	}
+	var sets []*appsv1.StatefulSet
+	for i := range list.Items {
+		if metav1.IsControlledBy(&list.Items[i], valkey) {
+			sets = append(sets, &list.Items[i])
+		}
+	}
+	if len(sets) == 0 {
+		return nil, nil
+	}
+	pods := &corev1.PodList{}
+	if err := reader.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(resources.SelectorLabels(valkey))); err != nil {
+		return nil, err
+	}
+	return perNodeState(sets, pods.Items), nil
+}
+
+// perNodeState is the state of a PerNode workload: its node StatefulSets and
+// the Valkey's pods.
+func perNodeState(sets []*appsv1.StatefulSet, pods []corev1.Pod) *workloadState {
+	st := &workloadState{upToDate: true}
+	live := map[int]*appsv1.StatefulSet{}
+	for _, set := range sets {
+		idx, err := strconv.Atoi(set.Labels[resources.NodeLabel])
+		if err != nil || set.DeletionTimestamp != nil {
+			// Being removed: its pod, if any, is in removing.
+			continue
+		}
+		live[idx] = set
+		st.size = max(st.size, int32(idx+1)) // #nosec G115 -- a node index
+	}
+	st.nodes = make([]workloadNode, st.size)
+	top := -1
+	for i := range st.nodes {
+		set := live[i]
+		st.nodes[i] = workloadNode{index: i, set: set}
+		if set == nil {
+			// Not made yet.
+			st.upToDate = false
+			continue
+		}
+		top = i
+		if p := ptr.Deref(set.Spec.UpdateStrategy.RollingUpdate, appsv1.RollingUpdateStatefulSetStrategy{}).Partition; ptr.Deref(p, 0) > 0 {
+			st.partition = i + 1
+		}
+		st.settling = st.settling || set.Status.ObservedGeneration < set.Generation
+		st.upToDate = st.upToDate && set.Status.UpdateRevision != "" && set.Status.UpdateRevision == set.Status.CurrentRevision
+		st.rolling = st.rolling || statefulSetRolling(set)
+		st.ready += set.Status.ReadyReplicas
+		st.scale += ptr.Deref(set.Spec.Replicas, 1)
+		st.replacing = st.replacing || set.Status.UpdateRevision != set.Status.CurrentRevision
+	}
+	if top >= 0 {
+		// The latest template: every node's is, apart from what names the
+		// node, as a rollout holds it back with the partition.
+		set := live[top]
+		st.template = &set.Spec.Template
+		if !st.settling && !slices.ContainsFunc(sets, func(s *appsv1.StatefulSet) bool { return s.Status.UpdateRevision == "" }) {
+			st.revision = templateRevision(&set.Spec.Template)
+		}
+	}
+	for i := range st.nodes {
+		st.nodes[i].released = i >= st.partition
+	}
+	for i := range pods {
+		pod := &pods[i]
+		idx, err := nodeIndex(pod)
+		if err != nil {
+			continue
+		}
+		st.running++
+		var set *appsv1.StatefulSet
+		if idx < len(st.nodes) {
+			set = st.nodes[idx].set
+		}
+		node := workloadNode{index: idx, pod: pod, set: set, released: idx >= st.partition}
+		if set != nil {
+			node.updated = set.Status.UpdateRevision != "" && podRevision(pod) == set.Status.UpdateRevision
+			node.current = podRevision(pod) == set.Status.CurrentRevision
+		}
+		if set != nil {
+			st.nodes[idx] = node
+		} else {
+			st.removing = append(st.removing, node)
+		}
+	}
+	st.stopped = st.scale == 0 && st.running == 0
+	return st
+}
+
+// templateRevision names a node's pod template without what names the node,
+// so every node of a template has the same one.
+func templateRevision(t *corev1.PodTemplateSpec) string {
+	t = t.DeepCopy()
+	delete(t.Labels, resources.NodeLabel)
+	for i := range t.Spec.Volumes {
+		if c := t.Spec.Volumes[i].PersistentVolumeClaim; c != nil && t.Spec.Volumes[i].Name == resources.DataVolumeName {
+			c.ClaimName = ""
+		}
+	}
+	b, _ := json.Marshal(t)
+	return shortHash(b)
+}
+
+// retarget makes node from's pod template node to's.
+func retarget(valkey *hyperv1.Valkey, t *corev1.PodTemplateSpec, to int) corev1.PodTemplateSpec {
+	out := *t.DeepCopy()
+	out.Labels = resources.MergeLabels(out.Labels, map[string]string{resources.NodeLabel: strconv.Itoa(to)})
+	for i := range out.Spec.Volumes {
+		if c := out.Spec.Volumes[i].PersistentVolumeClaim; c != nil && out.Spec.Volumes[i].Name == resources.DataVolumeName {
+			c.ClaimName = resources.DataClaimName(valkey, to)
+		}
+	}
+	return out
+}
+
+func (w *perNodeWorkload) release(ctx context.Context, st *workloadState, idx int) error {
+	for i := max(idx, 0); i < len(st.nodes); i++ {
+		set := st.nodes[i].set
+		if set == nil || !rolloutHeld(set) {
+			continue
+		}
+		if err := w.r.setPartition(ctx, set, 0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *perNodeWorkload) hibernate(ctx context.Context, st *workloadState) error {
+	for _, node := range st.nodes {
+		set := node.set
+		if set == nil || ptr.Deref(set.Spec.Replicas, 1) == 0 {
+			continue
+		}
+		patch := client.MergeFrom(set.DeepCopy())
+		// Every node stops at once, saving its data on SIGTERM (see
+		// sharedWorkload.hibernate).
+		set.Spec.Replicas = ptr.To(int32(0))
+		if err := w.r.Patch(ctx, set, patch); err != nil {
+			return err
+		}
+	}
+	// Its place in an operator upgrade goes too (see sharedWorkload).
+	ann := maps.Clone(w.valkey.Annotations)
+	delete(ann, upgradingAnnotation)
+	return w.r.setUpgradeAnnotations(ctx, w.valkey, ann)
+}
+
+// live is what admitTemplate reads of the workload.
+func (w *perNodeWorkload) live(st *workloadState) liveWorkload {
+	l := liveWorkload{annotations: w.valkey.Annotations, template: &corev1.PodTemplateSpec{}}
+	if st == nil {
+		return l
+	}
+	if st.template != nil {
+		l.template = st.template
+	}
+	l.stopped = st.stopped
+	l.replacing = st.held() || st.replacing
+	l.rollout = st.rollout()
+	return l
+}
+
+// nodePlan is what apply does with one node.
+type nodePlan struct {
+	idx      int
+	existing *appsv1.StatefulSet
+	desired  *appsv1.StatefulSet
+	// changes is true when the desired pod template restarts the pod.
+	changes bool
+}
+
+// apply writes each node's claim and StatefulSet. A new pod template goes
+// through the same gates as the shared StatefulSet's (admitTemplate), and is
+// then held on every node until advanceRollout releases them one at a time.
+func (w *perNodeWorkload) apply(ctx context.Context, holdReplicas bool) error {
+	r, valkey := w.r, w.valkey
+	shared, err := r.desiredStatefulSet(ctx, valkey)
+	if err != nil {
+		return err
+	}
+	st, err := w.load(ctx)
+	if err != nil {
+		return err
+	}
+	want := int(resources.PodCount(valkey))
+	if err := w.applyClaims(ctx, want); err != nil {
+		return err
+	}
+	plans, err := w.plans(ctx, shared, st, want, holdReplicas)
+	if err != nil {
+		return err
+	}
+	ann, wait, took, err := w.admit(ctx, st, plans)
+	if err != nil {
+		return err
+	}
+	applied := false
+	if took {
+		// It took a place: give it back unless it is applied.
+		defer func() {
+			if !applied {
+				r.places.release(client.ObjectKeyFromObject(valkey))
+			}
+		}()
+	}
+	if err := w.updateNodes(ctx, plans, wait); err != nil {
+		return err
+	}
+	created, err := w.createNodes(ctx, shared, st, want, wait)
+	if err != nil {
+		return err
+	}
+	if !holdReplicas && st != nil {
+		if err := w.removeNodes(ctx, st, want); err != nil {
+			return err
+		}
+	}
+	if err := r.setUpgradeAnnotations(ctx, valkey, ann); err != nil {
+		return err
+	}
+	applied = true
+	r.setModuleImageCondition(valkey, true)
+	r.setUpgradePending(valkey, wait)
+	w.checkClaims(ctx)
+	w.record(ctx, shared, st, plans, ann, wait, created > 0, want)
+	return nil
+}
+
+// plans works out the nodes that exist and stay: with holdReplicas, those a
+// shrink removes too, until their slots have moved. They still take
+// unrelated changes meanwhile (an image fix, say), or a broken pod could
+// block its own repair.
+func (w *perNodeWorkload) plans(ctx context.Context, shared *appsv1.StatefulSet, st *workloadState, want int, holdReplicas bool) ([]*nodePlan, error) {
+	if st == nil {
+		return nil, nil
+	}
+	var plans []*nodePlan
+	for _, node := range st.nodes {
+		if node.set == nil || node.index >= want && !holdReplicas {
+			continue
+		}
+		p, err := w.plan(ctx, shared, node.set, node.index)
+		if err != nil {
+			return nil, err
+		}
+		plans = append(plans, p)
+	}
+	return plans, nil
+}
+
+// admit returns the upgrade annotations to keep on the Valkey, why a new
+// pod template has to wait (or ""), and whether this took a place in an
+// operator upgrade.
+func (w *perNodeWorkload) admit(ctx context.Context, st *workloadState, plans []*nodePlan) (map[string]string, string, bool, error) {
+	r, valkey := w.r, w.valkey
+	switch {
+	case len(plans) == 0:
+		// Nothing runs yet: every node is made on this operator's template.
+		return r.appliedAnnotations(valkey), "", false, nil
+	case slices.ContainsFunc(plans, func(p *nodePlan) bool { return p.changes }):
+		ann, wait, err := r.admitTemplate(ctx, valkey, w.live(st), &plans[0].desired.Spec.Template)
+		took := err == nil && ann[upgradingAnnotation] != "" && valkey.Annotations[upgradingAnnotation] == ""
+		return ann, wait, took, err
+	default:
+		ann, err := r.settledAnnotations(ctx, valkey, w.live(st))
+		return ann, "", false, err
+	}
+}
+
+// updateNodes applies the planned StatefulSets. A new template is held on
+// each node (when the rollout is gated), or kept off while an upgrade waits.
+func (w *perNodeWorkload) updateNodes(ctx context.Context, plans []*nodePlan, wait string) error {
+	r, valkey := w.r, w.valkey
+	var changed []string
+	for _, p := range plans {
+		sts := p.desired
+		switch {
+		case !p.changes:
+			sts.Spec.UpdateStrategy = liveStrategy(valkey, p.existing)
+		case wait != "":
+			sts.Spec.Template = *p.existing.Spec.Template.DeepCopy()
+			sts.Spec.UpdateStrategy = liveStrategy(valkey, p.existing)
+		case gatedRollout(valkey):
+			sts.Spec.UpdateStrategy = holdAll(p.existing)
+		default:
+			sts.Spec.UpdateStrategy = partitioned(0)
+		}
+		if wait != "" {
+			// The template stays as it is, and with it what it was made from.
+			setUserConfigShape(sts, p.existing.Annotations[resources.UserConfigShapeAnnotation])
+		}
+		fields, err := changedFields(&p.existing.Spec, &sts.Spec)
+		if err != nil {
+			return err
+		}
+		if len(fields) > 0 {
+			sessionFrom(ctx).changed()
+			changed = append(changed, fmt.Sprintf("%s (%s)", sts.Name, strings.Join(fields, ", ")))
+		}
+		if _, err := r.applyChild(ctx, valkey, sts); err != nil {
+			return err
+		}
+	}
+	if len(changed) > 0 {
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Update", "%s",
+			"StatefulSets updated: "+strings.Join(changed, "; "))
+	}
+	return nil
+}
+
+// createNodes makes the StatefulSets of the nodes below want that have
+// none, released: on the latest template, or the live one while an upgrade
+// waits. It returns how many it made.
+func (w *perNodeWorkload) createNodes(ctx context.Context, shared *appsv1.StatefulSet, st *workloadState, want int, wait string) (int, error) {
+	r, valkey := w.r, w.valkey
+	created := 0
+	for i := 0; i < want; i++ {
+		if st != nil && i < len(st.nodes) && st.nodes[i].set != nil {
+			continue
+		}
+		sts := resources.NodeStatefulSet(valkey, shared, i)
+		setUserConfigShape(sts, resources.UserConfigShape(valkey))
+		if wait != "" && st != nil && st.template != nil {
+			sts.Spec.Template = retarget(valkey, st.template, i)
+		}
+		sts.Spec.UpdateStrategy = partitioned(0)
+		if resources.HasModuleImage(valkey) {
+			// Ask first whether the server keeps the module image volumes:
+			// once the StatefulSet is there, its pod is on its way.
+			stored := sts.DeepCopy()
+			if err := controllerutil.SetControllerReference(valkey, stored, r.Scheme); err != nil {
+				return created, err
+			}
+			if err := r.Create(ctx, stored, client.DryRunAll); err != nil {
+				return created, fmt.Errorf("checking StatefulSet %s: %w", client.ObjectKeyFromObject(sts), err)
+			}
+			if err := r.checkModuleVolumes(valkey, &stored.Spec.Template.Spec); err != nil {
+				return created, err
+			}
+		}
+		sessionFrom(ctx).changed()
+		if _, err := r.applyChild(ctx, valkey, sts); err != nil {
+			return created, err
+		}
+		created++
+	}
+	return created, nil
+}
+
+// record puts what the pods are made from into the status, and the rollout
+// into the tracker.
+func (w *perNodeWorkload) record(ctx context.Context, shared *appsv1.StatefulSet, st *workloadState, plans []*nodePlan,
+	ann map[string]string, wait string, created bool, want int) {
+	if len(plans) > 0 || created {
+		rec := shared.DeepCopy()
+		if len(plans) > 0 && wait != "" {
+			rec.Spec.Template = plans[0].existing.Spec.Template
+		}
+		rec.Annotations = ann
+		recordWorkload(w.valkey, rec)
+	}
+	t := trackerFrom(ctx)
+	if t == nil {
+		return
+	}
+	t.upgrading = ann[upgradingAnnotation] != ""
+	roll := int32(0)
+	for _, p := range plans {
+		if p.idx < want && (p.changes && wait == "" || !st.nodes[p.idx].updated) {
+			roll++
+		}
+	}
+	t.rolloutPods = ptr.To(roll)
+}
+
+// plan works out node idx's StatefulSet, and whether its pod template
+// changes in a way that restarts the pod.
+func (w *perNodeWorkload) plan(ctx context.Context, shared, existing *appsv1.StatefulSet, idx int) (*nodePlan, error) {
+	r, valkey := w.r, w.valkey
+	sts := resources.NodeStatefulSet(valkey, shared, idx)
+	if err := controllerutil.SetControllerReference(valkey, sts, r.Scheme); err != nil {
+		return nil, err
+	}
+	// As for the shared StatefulSet (see keepImmutable): VALKEY_NODES stays
+	// while the cluster is multi-node, and the selector can't change.
+	preserveNodesEnv(existing.Spec.Template.Spec.Containers[0].Env, sts.Spec.Template.Spec.Containers[0].Env)
+	sts.Spec.Selector = existing.Spec.Selector
+	keepLiveConfigHash(valkey, existing, sts)
+	setUserConfigShape(sts, resources.UserConfigShape(valkey))
+	sts.Spec.Template = *quietTemplate(valkey, &existing.Spec.Template, &sts.Spec.Template)
+	sts.Spec.UpdateStrategy = liveStrategy(valkey, existing)
+	stored, err := r.dryRunApply(ctx, existing, sts)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.checkModuleVolumes(valkey, &stored.Spec.Template.Spec); err != nil {
+		return nil, err
+	}
+	return &nodePlan{idx: idx, existing: existing, desired: sts,
+		changes: !equality.Semantic.DeepEqual(stored.Spec.Template, existing.Spec.Template)}, nil
+}
+
+// applyClaims makes the data claims of nodes 0 to want-1 that don't exist.
+// An existing claim is left as it is.
+func (w *perNodeWorkload) applyClaims(ctx context.Context, want int) error {
+	r, valkey := w.r, w.valkey
+	if valkey.Spec.EmptyDir != nil {
+		return nil
+	}
+	for i := 0; i < want; i++ {
+		pvc := resources.NodeClaim(valkey, i)
+		err := r.Get(ctx, client.ObjectKeyFromObject(pvc), &corev1.PersistentVolumeClaim{})
+		if err == nil {
+			continue
+		}
+		if !apierrors.IsNotFound(err) {
+			return err
+		}
+		if p := resources.RetentionPolicy(valkey); p != nil && p.WhenDeleted == appsv1.DeletePersistentVolumeClaimRetentionPolicyType {
+			if err := controllerutil.SetControllerReference(valkey, pvc, r.Scheme); err != nil {
+				return err
+			}
+		}
+		if err := r.Create(ctx, pvc); err != nil && !apierrors.IsAlreadyExists(err) {
+			return fmt.Errorf("creating claim %s: %w", pvc.Name, err)
+		}
+		log.FromContext(ctx).Info("created data claim", "claim", pvc.Name)
+	}
+	return nil
+}
+
+// removeNodes deletes the StatefulSets of nodes want and above, whose slots
+// have been moved off, and with whenScaled Delete their claims.
+func (w *perNodeWorkload) removeNodes(ctx context.Context, st *workloadState, want int) error {
+	r, valkey := w.r, w.valkey
+	for _, node := range st.nodes[min(want, len(st.nodes)):] {
+		if node.set == nil {
+			continue
+		}
+		if err := r.Delete(ctx, node.set, client.PropagationPolicy(metav1.DeletePropagationBackground)); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("removing node %d: %w", node.index, err)
+		}
+		sessionFrom(ctx).changed()
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Removed", "ScaleDown", "%s",
+			fmt.Sprintf("StatefulSet %s/%s is removed", valkey.Namespace, node.set.Name))
+		if p := resources.RetentionPolicy(valkey); p == nil || p.WhenScaled != appsv1.DeletePersistentVolumeClaimRetentionPolicyType {
+			continue
+		}
+		pvc := resources.NodeClaim(valkey, node.index)
+		if err := r.Delete(ctx, pvc); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("removing claim %s: %w", pvc.Name, err)
+		}
+	}
+	return nil
+}
+
+// checkClaims reports in StorageSynced whether node 0's claim is what
+// spec.storage asks for. A claim is never changed yet: a resize comes later
+// (docs/design/per-node-workloads.md).
+func (w *perNodeWorkload) checkClaims(ctx context.Context) {
+	r, valkey := w.r, w.valkey
+	if valkey.Spec.EmptyDir != nil {
+		return
+	}
+	live := &corev1.PersistentVolumeClaim{}
+	want := resources.NodeClaim(valkey, 0)
+	if err := r.Get(ctx, client.ObjectKeyFromObject(want), live); err != nil {
+		return
+	}
+	cur, def := claimShape(&live.Spec), claimShape(&want.Spec)
+	if def.StorageClassName == nil {
+		// The API server fills in the default class.
+		def.StorageClassName = cur.StorageClassName
+	}
+	r.setStorageCondition(ctx, valkey, cur, def)
+}
+
+// claimShape is the part of a claim's spec that spec.storage sets.
+func claimShape(s *corev1.PersistentVolumeClaimSpec) corev1.PersistentVolumeClaimSpec {
+	return corev1.PersistentVolumeClaimSpec{
+		AccessModes:      s.AccessModes,
+		StorageClassName: s.StorageClassName,
+		Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: s.Resources.Requests[corev1.ResourceStorage]}},
+		VolumeMode:       ptr.To(ptr.Deref(s.VolumeMode, corev1.PersistentVolumeFilesystem)),
+	}
+}
+
+// setUpgradeAnnotations writes the upgrade annotations of ann onto the
+// Valkey, and removes those it doesn't have. Nothing else of the Valkey is
+// written.
+func (r *ValkeyReconciler) setUpgradeAnnotations(ctx context.Context, valkey *hyperv1.Valkey, ann map[string]string) error {
+	patch := map[string]any{}
+	for _, k := range upgradeAnnotations {
+		v, want := ann[k]
+		was, has := valkey.Annotations[k]
+		switch {
+		case want && (!has || was != v):
+			patch[k] = v
+		case !want && has:
+			patch[k] = nil
+		}
+	}
+	if len(patch) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": patch}})
+	if err != nil {
+		return err
+	}
+	obj := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Name: valkey.Name, Namespace: valkey.Namespace}}
+	obj.SetGroupVersionKind(hyperv1.GroupVersion.WithKind("Valkey"))
+	if err := r.Patch(ctx, obj, client.RawPatch(types.MergePatchType, b)); err != nil {
+		return fmt.Errorf("recording the upgrade on the Valkey: %w", err)
+	}
+	if valkey.Annotations == nil {
+		valkey.Annotations = map[string]string{}
+	}
+	for k, v := range patch {
+		if v == nil {
+			delete(valkey.Annotations, k)
+		} else {
+			valkey.Annotations[k] = v.(string)
+		}
+	}
+	return nil
+}

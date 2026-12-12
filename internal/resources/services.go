@@ -127,10 +127,14 @@ func MetricsService(valkey *hyperv1.Valkey) *corev1.Service {
 	return svc
 }
 
-// ExternalService exposes shard i's first pod outside the cluster.
+// ExternalService exposes node i's pod outside the cluster.
 func ExternalService(valkey *hyperv1.Valkey, i int) *corev1.Service {
 	podSelector := SelectorLabels(valkey)
-	podSelector["apps.kubernetes.io/pod-index"] = fmt.Sprintf("%d", i)
+	if PerNode(valkey) {
+		podSelector = NodeSelectorLabels(valkey, i)
+	} else {
+		podSelector["apps.kubernetes.io/pod-index"] = fmt.Sprintf("%d", i)
+	}
 	svcLabels := Labels(valkey)
 	svcLabels["app.kubernetes.io/component"] = "valkey-external"
 	svc := &corev1.Service{

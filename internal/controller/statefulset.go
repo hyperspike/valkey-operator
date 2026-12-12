@@ -114,11 +114,11 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	wait, applied := "", false
 	if equality.Semantic.DeepEqual(stored.Spec.Template, existing.Spec.Template) {
 		sts = quiet
-		if sts.Annotations, err = r.settledAnnotations(ctx, valkey, existing); err != nil {
+		if sts.Annotations, err = r.settledAnnotations(ctx, valkey, liveStatefulSet(existing)); err != nil {
 			return err
 		}
 	} else {
-		if sts.Annotations, wait, err = r.admitTemplate(ctx, valkey, existing, &quiet.Spec.Template); err != nil {
+		if sts.Annotations, wait, err = r.admitTemplate(ctx, valkey, liveStatefulSet(existing), &quiet.Spec.Template); err != nil {
 			return err
 		}
 		if sts.Annotations[upgradingAnnotation] != "" && existing.Annotations[upgradingAnnotation] == "" {

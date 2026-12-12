@@ -152,7 +152,7 @@ type zoneEntry struct {
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get
-// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;patch
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="apps",resources=statefulsets;deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
@@ -553,7 +553,8 @@ func externalIPs(valkey *hyperv1.Valkey, svcs []corev1.Service) (map[string]stri
 		if ingress[0].IP == "" {
 			continue
 		}
-		ips[valkey.Name+"-"+index] = ingress[0].IP
+		i, _ := strconv.Atoi(index)
+		ips[resources.PodName(valkey, i)] = ingress[0].IP
 	}
 	return ips, ""
 }
