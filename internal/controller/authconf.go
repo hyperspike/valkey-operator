@@ -122,3 +122,29 @@ func legacyExporterTemplate(valkey *hyperv1.Valkey, desired *corev1.PodTemplateS
 	}
 	return t
 }
+
+// usesStartScript reports whether the valkey container runs valkey-server
+// through start.sh.
+func usesStartScript(t *corev1.PodTemplateSpec) bool {
+	for _, c := range t.Spec.Containers {
+		if c.Name == resources.Valkey {
+			return slices.ContainsFunc(c.Command, func(a string) bool { return strings.Contains(a, resources.StartScriptPath) })
+		}
+	}
+	return false
+}
+
+// legacyStartTemplate is the desired pod template with the valkey container
+// starting valkey-server directly, as operators before start.sh did. A live
+// template from such an operator is compared against this form, so the move
+// to start.sh alone restarts no pod; it comes with the next rollout that has
+// another reason. Until then a crashed primary isn't held back, as before.
+func legacyStartTemplate(desired *corev1.PodTemplateSpec) *corev1.PodTemplateSpec {
+	t := desired.DeepCopy()
+	for i := range t.Spec.Containers {
+		if c := &t.Spec.Containers[i]; c.Name == resources.Valkey {
+			c.Command = resources.WithoutStartScript(c.Command)
+		}
+	}
+	return t
+}

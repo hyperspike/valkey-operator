@@ -26,24 +26,24 @@ func TestLegacyAuthCommand(t *testing.T) {
 	legacyHostname := append(append([]string{}, legacyPlain...),
 		"--cluster-announce-hostname", "$(POD_NAME).cache-headless.apps.svc.cluster.local")
 
-	if !slices.Equal(legacyPlain, legacyAuthCommand(resources.Command(plain, nil))) {
-		t.Errorf("legacy command counted as changed: %v", resources.Command(plain, nil))
+	if !slices.Equal(legacyPlain, legacyAuthCommand(resources.LegacyCommand(plain, nil))) {
+		t.Errorf("legacy command counted as changed: %v", resources.LegacyCommand(plain, nil))
 	}
-	if !slices.Equal(legacyHostname, legacyAuthCommand(resources.Command(hostname, nil))) {
-		t.Errorf("legacy hostname command counted as changed: %v", resources.Command(hostname, nil))
+	if !slices.Equal(legacyHostname, legacyAuthCommand(resources.LegacyCommand(hostname, nil))) {
+		t.Errorf("legacy hostname command counted as changed: %v", resources.LegacyCommand(hostname, nil))
 	}
 	// Anything else still counts.
-	if slices.Equal(legacyPlain, legacyAuthCommand(resources.Command(hostname, nil))) {
+	if slices.Equal(legacyPlain, legacyAuthCommand(resources.LegacyCommand(hostname, nil))) {
 		t.Error("legacy command without the announce flag not counted as changed")
 	}
-	anon := resources.Command(&hyperv1.Valkey{Spec: hyperv1.ValkeySpec{AnonymousAuth: true}}, nil)
+	anon := resources.LegacyCommand(&hyperv1.Valkey{Spec: hyperv1.ValkeySpec{AnonymousAuth: true}}, nil)
 	if slices.Equal(legacyPlain, legacyAuthCommand(anon)) {
 		t.Error("switching to anonymous auth not counted as changed")
 	}
 
 	vk, _, global := testGlobal("east")
 	global.spec.Network = hyperv1.GlobalNetworkLoadBalancer
-	desired := resources.Command(vk, global.view(vk))
+	desired := resources.LegacyCommand(vk, global.view(vk))
 	legacy := []string{desired[0], desired[1], strings.Replace(desired[2], "--include "+resources.AuthConfPath,
 		`--requirepass "$VALKEY_PASSWORD" --primaryauth "$VALKEY_PASSWORD"`, 1)}
 	if legacy[2] == desired[2] {
@@ -51,6 +51,34 @@ func TestLegacyAuthCommand(t *testing.T) {
 	}
 	if !slices.Equal(legacy, legacyAuthCommand(desired)) {
 		t.Errorf("legacy global LoadBalancer command counted as changed: %v", desired)
+	}
+}
+
+// Moving the valkey container to start.sh alone restarts no pod: the legacy
+// form is the command without it, for every shape of command.
+func TestLegacyStartTemplate(t *testing.T) {
+	vk, _, global := testGlobal("east")
+	global.spec.Network = hyperv1.GlobalNetworkLoadBalancer
+	plain := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "cache", Namespace: "apps"}}
+	for _, c := range []struct {
+		vk *hyperv1.Valkey
+		g  *resources.Global
+	}{{plain, nil}, {vk, global.view(vk)}} {
+		desired := resources.Command(c.vk, c.g)
+		if slices.Equal(desired, resources.LegacyCommand(c.vk, c.g)) {
+			t.Fatalf("no start.sh in %v", desired)
+		}
+		tmpl := &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: resources.Valkey, Command: desired}}}}
+		if !usesStartScript(tmpl) {
+			t.Errorf("start.sh not seen in %v", desired)
+		}
+		legacy := legacyStartTemplate(tmpl)
+		if got := legacy.Spec.Containers[0].Command; !slices.Equal(got, resources.LegacyCommand(c.vk, c.g)) {
+			t.Errorf("legacy command %v, want %v", got, resources.LegacyCommand(c.vk, c.g))
+		}
+		if usesStartScript(legacy) {
+			t.Errorf("legacy template still uses start.sh: %v", legacy.Spec.Containers[0].Command)
+		}
 	}
 }
 

@@ -73,6 +73,12 @@ func heal() {
 // Deleting the pod wouldn't do, not even by force: the kubelet still runs the
 // preStop hook, which hands the shard over first.
 func crash(pod string) {
+	// A PodChaos injects once: drop the last test's, so that this one kills.
+	_, err := kubectl("delete", "podchaos", killName, "--ignore-not-found", "--wait")
+	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(func() {
+		_, _ = kubectl("delete", "podchaos", killName, "--ignore-not-found")
+	})
 	Expect(apply(fmt.Sprintf(`apiVersion: chaos-mesh.org/v1alpha1
 kind: PodChaos
 metadata:
@@ -86,7 +92,7 @@ spec:
     pods:
       default: [%s]
 `, killName, pod))).To(Succeed())
-	_, err := kubectl("wait", "podchaos/"+killName, "--for=condition=AllInjected", "--timeout=2m")
+	_, err = kubectl("wait", "podchaos/"+killName, "--for=condition=AllInjected", "--timeout=2m")
 	Expect(err).NotTo(HaveOccurred())
 }
 
@@ -173,11 +179,9 @@ spec:
   nodes: 3
   replicas: 1
   volumePermissions: true
-  # Not the default, snapshots: a primary that crashes is back on its last
-  # snapshot before the others call it failed, and its replica then drops
-  # what it had on top of that.
-  persistence:
-    mode: aof
+  # The default persistence, snapshots: a primary that crashes comes back on
+  # its last snapshot, and only start.sh holding it back keeps its replica
+  # from syncing that and dropping the writes since.
 `, chaosName))).To(Succeed())
 		waitForReady(chaosName, chaosPods)
 		expectNodeStatus(chaosName, 3, 3, false)
@@ -223,8 +227,53 @@ spec:
 		By("killing the server of " + pod)
 		crash(pod)
 		Eventually(restarts, time.Minute, time.Second).ShouldNot(Equal(before))
-		// It is back on its volume, as the primary it was, or as a replica if
-		// the others called it failed first. Either way nothing is missing.
+		// It is back on its volume as the replica of the one that took over,
+		// and syncs the writes since its last snapshot from it.
+		Eventually(func() (string, error) { return valkeyCLI(pod, pw, "", "role") }, 2*time.Minute, time.Second).
+			Should(HavePrefix("slave"), "the crashed primary was not held back until its replica took over")
+		waitForReady(chaosName, chaosPods)
+		expectNodeStatus(chaosName, 3, 3, false)
+		expectOneView(pw)
+		_, _, lost := stopWriter(chaosName, pw)
+		Expect(len(lost)).To(BeNumerically("<=", maxLostToAKill))
+		expectKeys(chaosName, pw)
+		expectNoOperatorPanics()
+	})
+
+	It("restarts a primary that crashes with an append-only file at once", func() {
+		By("switching to the append-only file")
+		_, err := kubectl("patch", "valkey", chaosName, "--type=merge", "-p", `{"spec":{"persistence":{"mode":"aof"}}}`)
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func() (string, error) {
+			return kubectl("get", "valkey", chaosName, "-o", "jsonpath={.status.persistence.mode}/{.status.persistenceSwitch}")
+		}, 5*time.Minute, 2*time.Second).Should(Equal("aof/"))
+		DeferCleanup(func() {
+			By("switching back to snapshots")
+			_, err := kubectl("patch", "valkey", chaosName, "--type=merge", "-p", `{"spec":{"persistence":{"mode":"rdb"}}}`)
+			Expect(err).NotTo(HaveOccurred())
+			Eventually(func() (string, error) {
+				return kubectl("get", "valkey", chaosName, "-o", "jsonpath={.status.persistence.mode}/{.status.persistenceSwitch}")
+			}, 5*time.Minute, 2*time.Second).Should(Equal("rdb/"))
+		})
+		writeKeys(chaosName, pw)
+
+		pod, _, _, _ := victim()
+		restarts := func() (string, error) {
+			return kubectl("get", "pod", pod, "-o", `jsonpath={.metadata.uid} {.status.containerStatuses[?(@.name=="valkey")].restartCount}`)
+		}
+		before, err := restarts()
+		Expect(err).NotTo(HaveOccurred())
+		startWriter(chaosName, pw)
+		By("killing the server of " + pod)
+		crash(pod)
+		Eventually(restarts, time.Minute, time.Second).ShouldNot(Equal(before))
+		// Its writes are in the append-only file: start.sh has nothing to
+		// wait for, and the server starts straight away.
+		Eventually(func() (string, error) { return valkeyCLI(pod, pw, "", "ping") }, time.Minute, time.Second).
+			Should(Equal("PONG"))
+		logs, err := kubectl("logs", pod, "-c", "valkey")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(logs).NotTo(ContainSubstring("waiting up to"), "start.sh held back a primary with an append-only file")
 		waitForReady(chaosName, chaosPods)
 		expectNodeStatus(chaosName, 3, 3, false)
 		expectOneView(pw)

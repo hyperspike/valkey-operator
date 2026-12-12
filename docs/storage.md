@@ -57,13 +57,29 @@ spec:
 | `aof` | at most about a second of writes with `everysec` | durable data |
 | `rdb+aof` | as `aof`, and keeps snapshots for backups | durable data |
 
-Replicas don't make up for `none` and `rdb` when a primary crashes. Kubernetes
-restarts its container within seconds, which is sooner than the other nodes
-call it failed (15 seconds) and promote a replica. It is then still the
-primary, with the data of its last snapshot, and its replicas copy that and
-drop the newer writes they had. Use `aof` or `rdb+aof` for data that has to
-survive a crash. Rollouts, drains and deleted pods aren't affected, as the
-primary hands over to a replica first.
+A primary whose server crashes (killed for memory, or a segfault) is
+restarted by Kubernetes within seconds, with only what it had on disk: the
+last snapshot with `rdb`, nothing with `none`. Its replicas still have the
+writes since. So that they keep them, the container holds a crashed primary
+back before starting the server, until one of its replicas has taken the
+shard over; the node then rejoins as that replica's replica and syncs from
+it. This costs the shard about the cluster-node-timeout (15 seconds) without
+writes, as any failover would. It holds only a node that was a primary with
+slots, when one of its replicas can win an election with newer data (it was
+in sync until the primary went down, and neither
+`cluster-replica-no-failover` nor `cluster-replica-validity-factor` rules it
+out) and enough other primaries answer to elect it; otherwise it starts at
+once. It holds for about three node timeouts at most. With `aof` and `rdb+aof`
+it doesn't hold: the node restores its writes from the append-only file and
+comes back within seconds. A shard without replicas has nothing newer to
+wait for: use `aof` or `rdb+aof` there for data that has to survive a crash.
+Rollouts, drains and deleted pods aren't held either way: the primary hands
+over to a replica before it stops. When that can't finish (no replica in
+sync), with `rdb` it pauses writes and saves a snapshot that holds them all,
+and starts at once on that; with `none` it saves nothing, and comes back as
+after a crash.
+
+Pods from before this behaviour get it with their next rollout.
 
 Changing the mode does not restart pods. The operator switches running nodes
 with `CONFIG SET`, waits until each has written its data in the new format, and

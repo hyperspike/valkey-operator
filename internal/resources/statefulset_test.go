@@ -129,12 +129,30 @@ func TestValkeyCommandAnnounceHostname(t *testing.T) {
 // node can read: valkey-server includes it from auth.conf.
 func TestValkeyCommandIP(t *testing.T) {
 	auth := Command(&hyperspikeiov1.Valkey{Spec: hyperspikeiov1.ValkeySpec{}}, nil)
-	if want := []string{"valkey-server", ValkeyConfPath, "--include", AuthConfPath}; !slices.Equal(auth, want) {
+	if want := []string{"sh", "-c", startWrapper, StartScript, "valkey-server", ValkeyConfPath, "--include", AuthConfPath}; !slices.Equal(auth, want) {
 		t.Errorf("auth command = %v, want %v", auth, want)
 	}
 	anon := Command(&hyperspikeiov1.Valkey{Spec: hyperspikeiov1.ValkeySpec{AnonymousAuth: true}}, nil)
-	if want := []string{"valkey-server", ValkeyConfPath, "--protected-mode", "no"}; !slices.Equal(anon, want) {
+	if want := []string{"sh", "-c", startWrapper, StartScript, "valkey-server", ValkeyConfPath, "--protected-mode", "no"}; !slices.Equal(anon, want) {
 		t.Errorf("anonymous command = %v, want %v", anon, want)
+	}
+	// A standalone server has no replica to hand over to.
+	alone := Command(&hyperspikeiov1.Valkey{Spec: hyperspikeiov1.ValkeySpec{Standalone: true}}, nil)
+	if alone[0] != "valkey-server" {
+		t.Errorf("standalone command = %v", alone)
+	}
+	// The LoadBalancer member's shell execs valkey-server through start.sh.
+	lb := Command(&hyperspikeiov1.Valkey{}, &Global{LocalDomain: "a.example", LoadBalancer: true})
+	if !strings.Contains(lb[len(lb)-1], execStartServer) {
+		t.Errorf("LoadBalancer command = %v", lb)
+	}
+	// Both forms undo to the command from before start.sh.
+	if got := WithoutStartScript(auth); !slices.Equal(got, LegacyCommand(&hyperspikeiov1.Valkey{}, nil)) {
+		t.Errorf("WithoutStartScript(%v) = %v", auth, got)
+	}
+	legacyLB := LegacyCommand(&hyperspikeiov1.Valkey{}, &Global{LocalDomain: "a.example", LoadBalancer: true})
+	if got := WithoutStartScript(lb); !slices.Equal(got, legacyLB) {
+		t.Errorf("WithoutStartScript(%v) = %v, want %v", lb, got, legacyLB)
 	}
 }
 

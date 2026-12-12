@@ -331,7 +331,7 @@ func TestGlobalLBCommand(t *testing.T) {
 		`--cluster-announce-ip "$ip" --replica-announce-ip "$ip"`,
 		`--include ` + resources.AuthConfPath,
 		`--cluster-announce-hostname "$POD_NAME.east.cache-headless.cache.svc.clusterset.local"`,
-		`exec valkey-server "$@"`,
+		`then exec sh ` + resources.StartScriptPath + ` valkey-server "$@"; fi; exec valkey-server "$@"`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("script %q lacks %q", script, want)

@@ -100,6 +100,10 @@ func ConfigMap(valkey *hyperv1.Valkey, p PersistenceConf) (*corev1.ConfigMap, er
 	if err != nil {
 		return nil, err
 	}
+	start, err := scripts.ReadFile("scripts/start.sh")
+	if err != nil {
+		return nil, err
+	}
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      valkey.Name,
@@ -111,6 +115,7 @@ func ConfigMap(valkey *hyperv1.Valkey, p PersistenceConf) (*corev1.ConfigMap, er
 			"ping_readiness_local.sh": string(pingReadinessLocal),
 			"ping_liveness_local.sh":  string(pingLivenessLocal),
 			"prestop.sh":              string(preStop),
+			StartScript:               string(start),
 		},
 	}
 	if valkey.Spec.TLS {
