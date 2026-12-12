@@ -31,7 +31,7 @@ password. Each node has three more users:
 | User | Used by | May run |
 |---|---|---|
 | `_operator` | the operator | everything |
-| `_replication` | a replica, to sync from its primary | `PSYNC`, `SYNC`, `REPLCONF`, `PING` |
+| `_replication` | a replica, to sync from its primary, and a node importing slots from another (Valkey 9) | everything: the import runs the moved keys' writes as this user |
 | `_exporter` | the metrics sidecar | the read-only commands redis_exporter needs |
 
 Their passwords are random. They live in the `<name>.auth-conf` Secret, which

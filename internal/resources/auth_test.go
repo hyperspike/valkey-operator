@@ -36,7 +36,7 @@ func TestRenderAuthConfInternalUsers(t *testing.T) {
 	for _, want := range []string{
 		"requirepass \"pw\"\n",
 		"user _operator on " + PasswordHash("op") + " ~* &* +@all\n",
-		"user _replication on " + PasswordHash(`re"pl`) + " -@all +psync +sync +replconf +ping\n",
+		"user _replication on " + PasswordHash(`re"pl`) + " ~* &* +@all\n",
 		"user _exporter on " + PasswordHash("ex") + " -@all +@connection ",
 		"primaryuser _replication\nprimaryauth \"re\\\"pl\"\n",
 	} {

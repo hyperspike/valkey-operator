@@ -33,7 +33,7 @@ The operator waits until the Valkey is ready. It then runs a Job that, for
 each shard, reads a snapshot from a fully synced replica, or from the primary
 if the shard has none, and streams it to the bucket. The snapshot is read
 over the replication protocol (`REPLCONF rdb-only`, then `SYNC`), as the
-`_replication` user, which can do that and nothing else
+`_replication` user, whose password the clients don't have
 ([Authentication](authentication.md)). The node forks and writes the
 snapshot as it would for a new replica: to a temporary file on its data
 volume, unless `extraConfig` turns on `repl-diskless-sync`. The shard keeps

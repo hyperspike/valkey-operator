@@ -120,8 +120,13 @@ func (p InternalPasswords) Users() []InternalUser {
 	return []InternalUser{
 		// The operator runs the cluster: CLUSTER, CONFIG, MIGRATE and more.
 		{OperatorUser, p.Operator, []string{"~*", "&*", "+@all"}},
-		// What a replica sends its primary.
-		{ReplicationUser, p.Replication, []string{"-@all", "+psync", "+sync", "+replconf", "+ping"}},
+		// Replicas sync from their primary as this user, and Valkey 9's
+		// atomic slot migrations log in to the target with the same
+		// credentials (primaryuser/primaryauth). The target then runs the
+		// moved keys' data stream (SELECT, RESTORE and every write the slots
+		// take meanwhile) as this user, so it needs every command on every
+		// key. Its password is still apart from the clients'.
+		{ReplicationUser, p.Replication, []string{"~*", "&*", "+@all"}},
 		// What redis_exporter reads, as its documentation lists it.
 		{ExporterUser, p.Exporter, []string{"-@all", "+@connection", "+memory", "-readonly", "+strlen", "+config|get",
 			"+xinfo", "+pfcount", "-quit", "+zcard", "+type", "+xlen", "-readwrite", "-command", "+client", "-wait",
