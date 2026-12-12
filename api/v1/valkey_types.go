@@ -484,7 +484,8 @@ type ModuleImage struct {
 	// different builds of the module. imagePullSecrets apply.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:Pattern=`^[^\s]+$`
-	Reference string `json:"reference"`
+	// +required
+	Reference string `json:"reference"` //nolint:kubeapilinter // named as in corev1.ImageVolumeSource, which this mirrors
 	// PullPolicy is Always, Never or IfNotPresent. Defaults to Always for
 	// a :latest tag and IfNotPresent otherwise.
 	// +kubebuilder:validation:Enum=Always;Never;IfNotPresent
