@@ -380,10 +380,47 @@ func (r *ValkeyReconciler) clientOption(ctx context.Context, valkey *hyperv1.Val
 			if err != nil {
 				return opt, fmt.Errorf("loading the operator's client certificate: %w", err)
 			}
+			if err := verifyClientCertificate(cert, ca); err != nil {
+				// Signed by another CA: the CA was replaced, or the Secret
+				// outlived an earlier Valkey of the same name. cert-manager
+				// calls such a Secret Ready and keeps it until it renews,
+				// while the nodes refuse it; deleting it makes cert-manager
+				// issue a new one at once.
+				if derr := r.Delete(ctx, secret); derr != nil && !apierrors.IsNotFound(derr) {
+					return opt, fmt.Errorf("deleting the operator's stale client certificate: %w", derr)
+				}
+				r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "ClientCertificateReissued", "Reissue",
+					"Deleted the operator's client certificate %s so cert-manager issues it again: %v", secret.Name, err)
+				return opt, fmt.Errorf("the operator's client certificate is being issued again: %w", err)
+			}
 			opt.TLSConfig.Certificates = []tls.Certificate{cert}
 		}
 	}
 	return opt, nil
+}
+
+// verifyClientCertificate checks that cert is a client certificate the
+// nodes, which trust caPEM, accept.
+func verifyClientCertificate(cert tls.Certificate, caPEM string) error {
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM([]byte(caPEM)) {
+		return errors.New("no CA certificate to verify it with")
+	}
+	leaf := cert.Leaf
+	if leaf == nil {
+		var err error
+		if leaf, err = x509.ParseCertificate(cert.Certificate[0]); err != nil {
+			return err
+		}
+	}
+	inter := x509.NewCertPool()
+	for _, c := range cert.Certificate[1:] {
+		if ic, err := x509.ParseCertificate(c); err == nil {
+			inter.AddCert(ic)
+		}
+	}
+	_, err := leaf.Verify(x509.VerifyOptions{Roots: pool, Intermediates: inter, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})
+	return err
 }
 
 // setClusterAnnounceIp makes every node announce its LoadBalancer IP. A node

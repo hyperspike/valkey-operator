@@ -738,7 +738,7 @@ var _ = Describe("valkey-operator", Ordered, func() {
 		_, _ = kubectl("delete", "valkey", tlsName, "--ignore-not-found", "--wait=true")
 		_, _ = kubectl("delete", "pvc", "-l", "app.kubernetes.io/instance="+tlsName, "--ignore-not-found")
 		// cert-manager leaves the Secrets it issued behind.
-		_, _ = kubectl("delete", "secret", tlsName+"-tls", tlsName+"-proxy-tls", tlsIssuer, "--ignore-not-found")
+		_, _ = kubectl("delete", "secret", tlsName+"-tls", tlsName+"-proxy-tls", tlsName+"-operator-client", tlsIssuer, "--ignore-not-found")
 		_, _ = kubectl("delete", "issuer", tlsIssuer, "e2e-selfsigned", "--ignore-not-found")
 		_, _ = kubectl("delete", "certificate", tlsIssuer, "--ignore-not-found")
 		_, _ = kubectl("delete", "ns", namespace, "--ignore-not-found")
