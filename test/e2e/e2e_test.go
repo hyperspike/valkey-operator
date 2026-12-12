@@ -1066,7 +1066,7 @@ spec:
 			metrics, err := kubectl("get", "--raw", "/api/v1/namespaces/default/pods/"+primary0+":9121/proxy/metrics")
 			g.Expect(err).NotTo(HaveOccurred(), metrics)
 			g.Expect(metrics).To(MatchRegexp(`(?m)^redis_up 1$`))
-			g.Expect(metrics).To(MatchRegexp(`(?m)^redis_exporter_last_scrape_error 0$`))
+			g.Expect(metrics).To(MatchRegexp(`(?m)^redis_exporter_last_scrape_error\{err=""\} 0$`))
 		}, 2*time.Minute, 2*time.Second).Should(Succeed())
 
 		startWriter(rolloutName, pw)
@@ -1448,10 +1448,16 @@ spec:
 				Expect(err).NotTo(HaveOccurred(), string(out))
 			}
 		}
-		out, err = cli(pods[0], "--cert", "/tmp/app-tls.crt", "--key", "/tmp/app-tls.key", "acl", "whoami")
+		// Without the container's REDISCLI_AUTH, which would log in as
+		// default after the handshake.
+		anonymous := func(pod string, args ...string) (string, error) {
+			return kubectl(append([]string{"exec", pod, "-c", "valkey", "--", "env", "-u", "REDISCLI_AUTH",
+				"valkey-cli", "--tls", "--cacert", "/etc/valkey/certs/ca.crt"}, args...)...)
+		}
+		out, err = anonymous(pods[0], "--cert", "/tmp/app-tls.crt", "--key", "/tmp/app-tls.key", "acl", "whoami")
 		Expect(err).NotTo(HaveOccurred(), out)
 		Expect(strings.TrimSpace(out)).To(Equal("appuser"))
-		out, _ = cli(pods[0], "acl", "whoami")
+		out, _ = anonymous(pods[0], "acl", "whoami")
 		Expect(out).To(ContainSubstring("NOAUTH"), "a client without a certificate or a password got in")
 		// The operator logs in by its own certificate's CN.
 		Eventually(func(g Gomega) {
