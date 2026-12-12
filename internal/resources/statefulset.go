@@ -417,6 +417,40 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 // With a password, valkey-server includes it from auth.conf (see auth.go)
 // rather than taking it on its command line.
 func Command(valkey *hyperv1.Valkey, global *Global) []string {
+	cmd := LegacyCommand(valkey, global)
+	if valkey.Spec.Standalone {
+		return cmd
+	}
+	// start.sh holds a primary coming back from a crash until a replica
+	// has taken over.
+	if cmd[0] == "sh" {
+		cmd[len(cmd)-1] = strings.Replace(cmd[len(cmd)-1], `exec valkey-server "$@"`, `exec sh `+StartScriptPath+` valkey-server "$@"`, 1)
+		return cmd
+	}
+	return append([]string{"sh", StartScriptPath}, cmd...)
+}
+
+// StartScript is the scripts ConfigMap's key for start.sh, which the nodes of
+// a cluster run valkey-server through, and StartScriptPath where they find it.
+const (
+	StartScript     = "start.sh"
+	StartScriptPath = "/scripts/" + StartScript
+)
+
+// WithoutStartScript is a Command as operators before start.sh wrote it.
+func WithoutStartScript(cmd []string) []string {
+	if len(cmd) > 2 && cmd[0] == "sh" && cmd[1] == StartScriptPath {
+		return slices.Clone(cmd[2:])
+	}
+	out := slices.Clone(cmd)
+	if len(out) > 0 {
+		out[len(out)-1] = strings.Replace(out[len(out)-1], `exec sh `+StartScriptPath+` valkey-server "$@"`, `exec valkey-server "$@"`, 1)
+	}
+	return out
+}
+
+// LegacyCommand is Command without start.sh.
+func LegacyCommand(valkey *hyperv1.Valkey, global *Global) []string {
 	var cmd []string
 	if valkey.Spec.AnonymousAuth {
 		cmd = []string{

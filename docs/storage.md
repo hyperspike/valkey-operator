@@ -57,13 +57,22 @@ spec:
 | `aof` | at most about a second of writes with `everysec` | durable data |
 | `rdb+aof` | as `aof`, and keeps snapshots for backups | durable data |
 
-Replicas don't make up for `none` and `rdb` when a primary crashes. Kubernetes
-restarts its container within seconds, which is sooner than the other nodes
-call it failed (15 seconds) and promote a replica. It is then still the
-primary, with the data of its last snapshot, and its replicas copy that and
-drop the newer writes they had. Use `aof` or `rdb+aof` for data that has to
-survive a crash. Rollouts, drains and deleted pods aren't affected, as the
-primary hands over to a replica first.
+A primary whose server crashes (killed for memory, or a segfault) is
+restarted by Kubernetes within seconds, with only what it had on disk: the
+last snapshot with `rdb`, nothing with `none`. Its replicas still have the
+writes since. So that they keep them, the container holds a crashed primary
+back before starting the server, until one of its replicas has taken the
+shard over; the node then rejoins as that replica's replica and syncs from
+it. This costs the shard about the cluster-node-timeout (15 seconds) without
+writes, as any failover would. It holds only a node that was a primary with
+slots, when one of its replicas answers and enough other primaries answer to
+elect it; otherwise, and after three node timeouts at most, it starts at
+once. A shard without replicas has nothing newer to wait for: use `aof` or
+`rdb+aof` there for data that has to survive a crash. Rollouts, drains and
+deleted pods aren't affected either way, as the primary hands over to a
+replica before it stops.
+
+Pods from before this behaviour get it with their next rollout.
 
 Changing the mode does not restart pods. The operator switches running nodes
 with `CONFIG SET`, waits until each has written its data in the new format, and

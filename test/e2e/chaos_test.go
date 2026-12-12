@@ -173,11 +173,9 @@ spec:
   nodes: 3
   replicas: 1
   volumePermissions: true
-  # Not the default, snapshots: a primary that crashes is back on its last
-  # snapshot before the others call it failed, and its replica then drops
-  # what it had on top of that.
-  persistence:
-    mode: aof
+  # The default persistence, snapshots: a primary that crashes comes back on
+  # its last snapshot, and only start.sh holding it back keeps its replica
+  # from syncing that and dropping the writes since.
 `, chaosName))).To(Succeed())
 		waitForReady(chaosName, chaosPods)
 		expectNodeStatus(chaosName, 3, 3, false)
@@ -223,8 +221,10 @@ spec:
 		By("killing the server of " + pod)
 		crash(pod)
 		Eventually(restarts, time.Minute, time.Second).ShouldNot(Equal(before))
-		// It is back on its volume, as the primary it was, or as a replica if
-		// the others called it failed first. Either way nothing is missing.
+		// It is back on its volume as the replica of the one that took over,
+		// and syncs the writes since its last snapshot from it.
+		Eventually(func() (string, error) { return valkeyCLI(pod, pw, "", "role") }, 2*time.Minute, time.Second).
+			Should(HavePrefix("slave"), "the crashed primary was not held back until its replica took over")
 		waitForReady(chaosName, chaosPods)
 		expectNodeStatus(chaosName, 3, 3, false)
 		expectOneView(pw)

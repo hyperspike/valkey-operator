@@ -1,9 +1,10 @@
 ---
 # ConfigMap
 data:
-  ping_liveness_local.sh: (696 bytes)
+  ping_liveness_local.sh: (819 bytes)
   ping_readiness_local.sh: (3769 bytes)
   prestop.sh: (3542 bytes)
+  start.sh: (4109 bytes)
   valkey.conf: |
     bind * -::*
     protected-mode yes
@@ -224,6 +225,8 @@ spec:
       automountServiceAccountToken: false
       containers:
       - command:
+        - sh
+        - /scripts/start.sh
         - valkey-server
         - /valkey/etc/valkey.conf
         - --include

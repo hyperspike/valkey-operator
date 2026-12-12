@@ -246,11 +246,15 @@ var rollingAnnotations = []string{resources.UserConfigHashAnnotation, resources.
 //     rollingAnnotations;
 //   - the move to auth.conf of a template from before it (legacyAuthTemplate);
 //   - the exporter's move to the _exporter user (legacyExporterTemplate);
+//   - the move to start.sh (legacyStartTemplate);
 //   - an empty affinity (which turns the default one off) where there is none:
 //     the API server stores one or the other depending on what was there
 //     before.
 func quietTemplate(valkey *hyperv1.Valkey, live, desired *corev1.PodTemplateSpec) *corev1.PodTemplateSpec {
 	t := desired.DeepCopy()
+	if usesStartScript(t) && !usesStartScript(live) {
+		t = legacyStartTemplate(t)
+	}
 	if usesExporterUser(t) && !usesExporterUser(live) {
 		t = legacyExporterTemplate(valkey, t)
 	}
