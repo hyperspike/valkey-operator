@@ -95,6 +95,7 @@ the cluster stops serving, but is
 `false` while the cluster changes shape, even if it is `Available`. The feature conditions (`PersistenceApplied`,
 `Hibernated`, `StorageSynced`, `PVCRetentionPolicyApplied`) are unchanged.
 `ConfigApplied` reports the [settings applied without a restart](configuration.md#which-changes-restart-the-pods).
+`UsersApplied` reports whether every node runs the [ACL users](users.md#how-it-works).
 
 Two more appear only while they are true: `Paused`, while the operator
 [leaves the Valkey alone](pausing.md), and `UpgradePending`, while the Valkey

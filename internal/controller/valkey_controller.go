@@ -718,6 +718,15 @@ func (r *ValkeyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			func(_ context.Context, obj client.Object) []reconcile.Request {
 				return []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(obj)}}
 			}), builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		// A ValkeyUser is a line of the Valkey's ACL file (see acl.go).
+		Watches(&hyperv1.ValkeyUser{}, handler.EnqueueRequestsFromMapFunc(
+			func(_ context.Context, obj client.Object) []reconcile.Request {
+				u, ok := obj.(*hyperv1.ValkeyUser)
+				if !ok {
+					return nil
+				}
+				return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: u.Namespace, Name: u.Spec.ValkeyRef.Name}}}
+			}), builder.WithPredicates(valkeyUserRendered)).
 		// A reshard can keep one reconcile busy for a while; don't let it
 		// stall every other Valkey in the cluster.
 		WithOptions(controller.Options{MaxConcurrentReconciles: 4}).

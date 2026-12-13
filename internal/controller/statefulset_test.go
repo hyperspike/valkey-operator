@@ -64,7 +64,7 @@ func TestQuietTemplate(t *testing.T) {
 		},
 		Spec: corev1.PodSpec{NodeSelector: map[string]string{"pool": "db"}},
 	}
-	got := quietTemplate(vk, live, desired)
+	got := quietTemplate(vk, live, desired, false)
 	if got.Labels["team"] != "a" || got.Annotations["note"] != "old" {
 		t.Errorf("copied metadata changed: %v %v", got.Labels, got.Annotations)
 	}

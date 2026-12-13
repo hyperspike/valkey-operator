@@ -43,6 +43,8 @@ type StatefulSetOptions struct {
 	// PasswordRevision names the password rotation auth.conf is at, "" before
 	// the first one.
 	PasswordRevision string
+	// ACLFile has the pods start with the ACL file (see ACLFileAnnotation).
+	ACLFile bool
 }
 
 // StatefulSet runs the Valkey's pods.
@@ -388,6 +390,12 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 				sts.Spec.Template.Annotations = map[string]string{}
 			}
 			sts.Spec.Template.Annotations[PasswordRevisionAnnotation] = o.PasswordRevision
+		}
+		if o.ACLFile {
+			if sts.Spec.Template.Annotations == nil {
+				sts.Spec.Template.Annotations = map[string]string{}
+			}
+			sts.Spec.Template.Annotations[ACLFileAnnotation] = envYes
 		}
 		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, authConfVolume(valkey))
 		sts.Spec.Template.Spec.Containers[0].VolumeMounts = append(sts.Spec.Template.Spec.Containers[0].VolumeMounts,

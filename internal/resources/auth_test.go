@@ -32,23 +32,36 @@ func TestQuoteConfValue(t *testing.T) {
 
 func TestRenderAuthConfInternalUsers(t *testing.T) {
 	internal := InternalPasswords{Operator: "op", Replication: `re"pl`, Exporter: "ex"}
-	got := renderAuthConf("pw", internal)
+	if got, want := renderAuthConf("pw", internal),
+		"aclfile "+ACLFilePath+"\nprimaryuser _replication\nprimaryauth \"re\\\"pl\"\n"; got != want {
+		t.Errorf("auth.conf = %q, want %q", got, want)
+	}
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "ns"}}
+	secret := AuthConfSecret(vk, "pw", "old", "", internal, ACL{})
+	file := string(secret.Data[ACLFileKey])
 	for _, want := range []string{
-		"requirepass \"pw\"\n",
+		"user default on " + PasswordHash("pw") + " " + PasswordHash("old") + " ~* &* +@all\n",
 		"user _operator on " + PasswordHash("op") + " ~* &* +@all\n",
 		"user _replication on " + PasswordHash(`re"pl`) + " ~* &* +@all\n",
 		"user _exporter on " + PasswordHash("ex") + " -@all +@connection ",
-		"primaryuser _replication\nprimaryauth \"re\\\"pl\"\n",
+		"user " + ACLRevisionUserPrefix + secret.Annotations[ACLRevisionAnnotation] + " off\n",
 	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("auth.conf lacks %q:\n%s", want, got)
+		if !strings.Contains(file, want) {
+			t.Errorf("users.acl lacks %q:\n%s", want, file)
 		}
 	}
-	if strings.Contains(got, "op ") || strings.Contains(got, "ex ") {
-		t.Errorf("auth.conf holds a user's password in the clear:\n%s", got)
+	for _, clear := range []string{" pw ", " old ", "op ", "ex "} {
+		if strings.Contains(file, clear) {
+			t.Errorf("users.acl holds a password in the clear (%q):\n%s", clear, file)
+		}
 	}
 	if PasswordHash("a") != "#ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb" {
 		t.Error("PasswordHash is not #<sha256>")
+	}
+	// Without the internal users there is no ACL file.
+	legacy := AuthConfSecret(vk, "pw", "", "", InternalPasswords{}, ACL{})
+	if _, ok := legacy.Data[ACLFileKey]; ok || legacy.Annotations[ACLRevisionAnnotation] != "" {
+		t.Errorf("an auth.conf without the internal users has an ACL file: %v", legacy.Annotations)
 	}
 }
 

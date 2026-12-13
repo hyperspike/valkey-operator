@@ -29,12 +29,12 @@ func TestLegacyAnnounceTemplate(t *testing.T) {
 	}
 
 	// quietTemplate takes a live template from before for unchanged.
-	if got := quietTemplate(vk, legacy, desired); !slices.Equal(got.Spec.Containers[0].Command, c.Command) ||
+	if got := quietTemplate(vk, legacy, desired, false); !slices.Equal(got.Spec.Containers[0].Command, c.Command) ||
 		len(got.Spec.Containers[0].Env) != len(c.Env) {
 		t.Errorf("quiet template %v", got.Spec.Containers[0])
 	}
 	// And one that announces it already as it is.
-	if got := quietTemplate(vk, desired, desired); !announcesIP(got) {
+	if got := quietTemplate(vk, desired, desired, false); !announcesIP(got) {
 		t.Error("quiet template dropped the announce flags of a live template that has them")
 	}
 }
@@ -46,12 +46,12 @@ func TestQuietTemplatePodMetadata(t *testing.T) {
 	live := &resources.StatefulSet(vk, resources.StatefulSetOptions{Config: &globalcfg.Config{}}).Spec.Template
 	vk.Spec.PodMetadata = &hyperv1.PodMetadata{Labels: map[string]string{"sidecar.istio.io/inject": "true"}}
 	desired := &resources.StatefulSet(vk, resources.StatefulSetOptions{Config: &globalcfg.Config{}}).Spec.Template
-	got := quietTemplate(vk, live, desired)
+	got := quietTemplate(vk, live, desired, false)
 	if got.Annotations[resources.PodMetadataHashAnnotation] == "" {
 		t.Error("podMetadata hash dropped: the change wouldn't roll the pods")
 	}
 	vk.Spec.PodMetadata = nil
-	if got := quietTemplate(vk, desired, live); got.Annotations[resources.PodMetadataHashAnnotation] != "" {
+	if got := quietTemplate(vk, desired, live, false); got.Annotations[resources.PodMetadataHashAnnotation] != "" {
 		t.Error("removing podMetadata doesn't drop the hash")
 	}
 }

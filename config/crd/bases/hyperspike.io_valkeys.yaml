@@ -2862,12 +2862,17 @@ spec:
           status:
             description: ValkeyStatus defines the observed state of Valkey
             properties:
+              aclRevision:
+                description: |-
+                  ACLRevision is the revision of the ACL file every node runs: the
+                  default and internal users, and the ValkeyUsers.
+                type: string
               conditions:
                 description: |-
                   Conditions are the Valkey's standard conditions (Ready, Available,
                   Progressing, Degraded) and the feature conditions (PersistenceApplied,
                   Hibernated, Paused, UpgradePending, StorageSynced,
-                  PVCRetentionPolicyApplied).
+                  PVCRetentionPolicyApplied, ConfigApplied, UsersApplied).
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.

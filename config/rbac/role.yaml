@@ -67,6 +67,7 @@ rules:
   - valkeys.hyperspike.io
   - valkeyscheduledbackups.hyperspike.io
   - valkeystreamgroups.hyperspike.io
+  - valkeyusers.hyperspike.io
   resources:
   - customresourcedefinitions
   verbs:
@@ -148,6 +149,7 @@ rules:
   - valkeys/status
   - valkeyscheduledbackups/status
   - valkeystreamgroups/status
+  - valkeyusers/status
   verbs:
   - get
   - patch
@@ -173,6 +175,7 @@ rules:
   - hyperspike.io
   resources:
   - valkeys/finalizers
+  - valkeyusers/finalizers
   verbs:
   - update
 - apiGroups:
@@ -180,6 +183,7 @@ rules:
   resources:
   - valkeyscheduledbackups
   - valkeystreamgroups
+  - valkeyusers
   verbs:
   - get
   - list

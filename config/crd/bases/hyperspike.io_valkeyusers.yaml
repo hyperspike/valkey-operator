@@ -1,0 +1,284 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: valkeyusers.hyperspike.io
+spec:
+  group: hyperspike.io
+  names:
+    kind: ValkeyUser
+    listKind: ValkeyUserList
+    plural: valkeyusers
+    shortNames:
+    - vku
+    singular: valkeyuser
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.valkeyRef.name
+      name: Valkey
+      type: string
+    - jsonPath: .status.username
+      name: Username
+      type: string
+    - jsonPath: .status.secretName
+      name: Secret
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          ValkeyUser declares a Valkey ACL user: its password, and the keys, channels
+          and commands it may use. The operator writes every user of a Valkey into an
+          ACL file the servers load, so users survive restarts and are the same on
+          every node.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              ValkeyUserSpec defines the desired state of ValkeyUser.
+
+              The user starts with no keys, no channels and no commands: keys, channels,
+              commands and rules grant them. Each item is one ACL rule and may not hold
+              whitespace.
+            properties:
+              channels:
+                description: |-
+                  Channels are the Pub/Sub channel patterns the user may access:
+                  "orders.*" or "&orders.*".
+                items:
+                  maxLength: 512
+                  minLength: 1
+                  pattern: ^\S+$
+                  type: string
+                maxItems: 256
+                type: array
+                x-kubernetes-list-type: atomic
+              commands:
+                description: |-
+                  Commands allow and deny commands and categories, in order: "+@read",
+                  "+get", "-@dangerous", "+config|get".
+                items:
+                  maxLength: 256
+                  minLength: 2
+                  pattern: ^[+-]\S+$
+                  type: string
+                maxItems: 256
+                type: array
+                x-kubernetes-list-type: atomic
+              enabled:
+                default: true
+                description: |-
+                  Enabled turns the user on. A user that is off can't authenticate;
+                  its connections stay open.
+                type: boolean
+              keys:
+                description: |-
+                  Keys are the key patterns the user may access: "orders:*" or
+                  "~orders:*" for read and write, "%R~orders:*" for read only,
+                  "%W~orders:*" for write only.
+                items:
+                  maxLength: 512
+                  minLength: 1
+                  pattern: ^\S+$
+                  type: string
+                maxItems: 256
+                type: array
+                x-kubernetes-list-type: atomic
+              passwordSecret:
+                description: |-
+                  PasswordSecret holds the user's password. When it is not set, the
+                  operator generates one into a Secret named after the ValkeyUser
+                  (status.secretName), with the username, host, port and a URI next to
+                  it. The server stores the password's SHA-256 only.
+                properties:
+                  key:
+                    default: password
+                    description: Key of the password in the Secret.
+                    minLength: 1
+                    type: string
+                  name:
+                    description: Name of the Secret, in the ValkeyUser's namespace.
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
+              rotationGracePeriod:
+                default: 5m
+                description: |-
+                  RotationGracePeriod is how long the previous password keeps working
+                  after the password changes, so clients can move to the new one. "0s"
+                  drops it at once.
+                type: string
+                x-kubernetes-validations:
+                - message: rotationGracePeriod must not be negative
+                  rule: duration(self) >= duration('0s')
+              rules:
+                description: |-
+                  Rules are raw ACL SETUSER rules, applied after keys, channels and
+                  commands, for what those don't cover: a selector such as
+                  "(~logs:* +@read)" is one item. The password and whether the user is
+                  on are not set here: rules that would (on, off, nopass, resetpass,
+                  reset, and those starting with >, <, # or !) are refused.
+                items:
+                  maxLength: 512
+                  minLength: 1
+                  pattern: ^(\S+|\([^()\r\n]+\))$
+                  type: string
+                maxItems: 256
+                type: array
+                x-kubernetes-list-type: atomic
+                x-kubernetes-validations:
+                - message: rules may not set the password or turn the user on or off
+                  rule: self.all(r, !(r.lowerAscii() in ['on', 'off', 'nopass', 'resetpass',
+                    'reset']) && !r.startsWith('>') && !r.startsWith('<') && !r.startsWith('#')
+                    && !r.startsWith('!'))
+              username:
+                description: |-
+                  Username is the ACL user's name. It defaults to the ValkeyUser's name.
+                  "default" and names that start with "_" are the operator's.
+                maxLength: 128
+                pattern: ^[A-Za-z0-9][A-Za-z0-9._@:-]*$
+                type: string
+                x-kubernetes-validations:
+                - message: the default user is the operator's
+                  rule: self != 'default'
+              valkeyRef:
+                description: ValkeyRef is the Valkey the user is defined on, in the
+                  same namespace.
+                properties:
+                  name:
+                    description: Name of the Valkey.
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
+                x-kubernetes-validations:
+                - message: valkeyRef is immutable
+                  rule: self == oldSelf
+            required:
+            - valkeyRef
+            type: object
+            x-kubernetes-validations:
+            - message: username is immutable
+              rule: has(self.username) == has(oldSelf.username) && (!has(self.username)
+                || self.username == oldSelf.username)
+          status:
+            description: ValkeyUserStatus defines the observed state of ValkeyUser.
+            properties:
+              acceptedGeneration:
+                description: |-
+                  AcceptedGeneration is the last generation whose rules the Valkey
+                  accepted. The nodes run that generation's rules until a later one is
+                  accepted.
+                format: int64
+                type: integer
+              conditions:
+                description: 'Conditions: Ready, Accepted and SecretReady.'
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              observedGeneration:
+                description: ObservedGeneration is the generation the status describes.
+                format: int64
+                type: integer
+              secretName:
+                description: |-
+                  SecretName is the Secret holding the password: spec.passwordSecret's,
+                  or the one the operator generated.
+                type: string
+              username:
+                description: Username is the ACL user's name.
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: 'the default user is the operator''s: set spec.username'
+          rule: has(self.spec.username) || self.metadata.name != 'default'
+    served: true
+    storage: true
+    subresources:
+      status: {}

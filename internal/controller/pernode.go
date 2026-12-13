@@ -595,8 +595,7 @@ func (w *perNodeWorkload) plan(ctx context.Context, shared, existing *appsv1.Sta
 	// is a reason to, and then the whole new template is applied, with the
 	// labels and annotations that wait for a rollout.
 	quiet := sts.DeepCopy()
-	quiet.Spec.Template = *quietTemplate(valkey, &existing.Spec.Template, &sts.Spec.Template)
-	stored, err := r.dryRunApply(ctx, existing, quiet)
+	stored, err := r.dryRunQuiet(ctx, valkey, existing, quiet)
 	if err != nil {
 		return nil, err
 	}

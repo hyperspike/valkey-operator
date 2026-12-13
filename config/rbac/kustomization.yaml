@@ -28,4 +28,6 @@ resources:
 - valkeybackup_viewer_role.yaml
 - valkeyscheduledbackup_editor_role.yaml
 - valkeyscheduledbackup_viewer_role.yaml
+- valkeyuser_editor_role.yaml
+- valkeyuser_viewer_role.yaml
 

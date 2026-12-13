@@ -123,6 +123,7 @@ rules:
   - valkeys/status
   - valkeyscheduledbackups/status
   - valkeystreamgroups/status
+  - valkeyusers/status
   verbs:
   - get
   - patch
@@ -148,6 +149,7 @@ rules:
   - hyperspike.io
   resources:
   - valkeys/finalizers
+  - valkeyusers/finalizers
   verbs:
   - update
 - apiGroups:
@@ -155,6 +157,7 @@ rules:
   resources:
   - valkeyscheduledbackups
   - valkeystreamgroups
+  - valkeyusers
   verbs:
   - get
   - list

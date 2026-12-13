@@ -14,6 +14,7 @@ cluster or a single server.
 - [Configuration](configuration.md): `extraConfig`, and which changes apply without a restart
 - [Storage and persistence](storage.md): volumes, `emptyDir`, snapshots and append-only files
 - [Authentication](authentication.md): the password, rotating it, and the operator's own users
+- [ACL users](users.md): a `ValkeyUser` per application, with its own password, keys and commands
 - [TLS](tls.md): certificates from cert-manager, and client certificates
 - [Network policies](network-policies.md): who can connect, with Kubernetes, Calico or Cilium policies
 - [Service meshes](service-mesh.md): running in Istio, in sidecar or ambient mode
