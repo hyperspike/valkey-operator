@@ -757,7 +757,7 @@ type ValkeyStatus struct {
 	// Conditions are the Valkey's standard conditions (Ready, Available,
 	// Progressing, Degraded) and the feature conditions (PersistenceApplied,
 	// Hibernated, Paused, UpgradePending, StorageSynced,
-	// PVCRetentionPolicyApplied).
+	// PVCRetentionPolicyApplied, ConfigApplied, UsersApplied).
 	// +optional
 	// +listType=map
 	// +listMapKey=type
@@ -800,6 +800,11 @@ type ValkeyStatus struct {
 	// turned off.
 	// +optional
 	NetworkPolicy NetworkPolicyType `json:"networkPolicy,omitempty"`
+
+	// ACLRevision is the revision of the ACL file every node runs: the
+	// default and internal users, and the ValkeyUsers.
+	// +optional
+	ACLRevision string `json:"aclRevision,omitempty"`
 
 	// Nodes is what each Valkey server last reported about itself, one
 	// entry per pod, ordered by pod ordinal. It is refreshed while the

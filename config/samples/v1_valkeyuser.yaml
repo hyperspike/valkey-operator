@@ -1,0 +1,18 @@
+apiVersion: hyperspike.io/v1
+kind: ValkeyUser
+metadata:
+  labels:
+    app.kubernetes.io/name: valkey-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: orders-svc
+spec:
+  valkeyRef:
+    name: valkey-sample
+  # The password is generated into the Secret orders-svc-valkey-user unless
+  # passwordSecret names one:
+  # passwordSecret:
+  #   name: orders-svc-valkey
+  #   key: password
+  keys: ["orders:*"]
+  channels: ["orders.*"]
+  commands: ["+@connection", "+@read", "+@write", "-@dangerous"]

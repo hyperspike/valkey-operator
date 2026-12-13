@@ -158,8 +158,9 @@ func AuthConfSecretName(valkey *hyperv1.Valkey) string {
 
 // AuthConfSecret holds auth.conf: the password, the one a rotation replaced,
 // the rotation's revision, each "" when there is none, and the internal
-// users' passwords, if they are set.
-func AuthConfSecret(valkey *hyperv1.Valkey, password, previous, revision string, internal InternalPasswords) *corev1.Secret {
+// users' passwords, if they are set. With them, it holds users.acl too, which
+// defines the users, acl's among them.
+func AuthConfSecret(valkey *hyperv1.Valkey, password, previous, revision string, internal InternalPasswords, acl ACL) *corev1.Secret {
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      AuthConfSecretName(valkey),
@@ -172,33 +173,45 @@ func AuthConfSecret(valkey *hyperv1.Valkey, password, previous, revision string,
 			AuthConfPasswordKey: []byte(password),
 		},
 	}
+	annotations := map[string]string{}
 	if internal.Set() {
 		secret.Data[AuthConfOperatorKey] = []byte(internal.Operator)
 		secret.Data[AuthConfReplicationKey] = []byte(internal.Replication)
 		secret.Data[AuthConfExporterKey] = []byte(internal.Exporter)
+		// The previous password works until every pod has restarted with
+		// the new one, as on the pods that took it live.
+		file, rev := RenderACLFile([]string{password, previous}, internal, acl.Users)
+		secret.Data[ACLFileKey] = []byte(file)
+		if r := MarshalRotations(acl.Rotations); r != nil {
+			secret.Data[ACLRotationsKey] = r
+		}
+		if o := MarshalOwners(acl.Owners); o != nil {
+			secret.Data[ACLOwnersKey] = o
+		}
+		annotations[ACLRevisionAnnotation] = rev
 	}
 	if previous != "" {
 		secret.Data[AuthConfPreviousKey] = []byte(previous)
 	}
 	if revision != "" {
-		secret.Annotations = map[string]string{PasswordRevisionAnnotation: revision}
+		annotations[PasswordRevisionAnnotation] = revision
+	}
+	if len(annotations) > 0 {
+		secret.Annotations = annotations
 	}
 	return secret
 }
 
 // renderAuthConf is the config valkey-server includes for its password. With
-// the internal users, it defines them, and replicas authenticate to their
-// primary as _replication.
+// the internal users, it loads the users from users.acl, and replicas
+// authenticate to their primary as _replication.
 func renderAuthConf(password string, internal InternalPasswords) string {
 	q := quoteConfValue(password)
 	if !internal.Set() {
 		return "requirepass " + q + "\nprimaryauth " + q + "\n"
 	}
 	var b strings.Builder
-	b.WriteString("requirepass " + q + "\n")
-	for _, u := range internal.Users() {
-		b.WriteString("user " + u.Name + " on " + PasswordHash(u.Password) + " " + strings.Join(u.Rules, " ") + "\n")
-	}
+	b.WriteString("aclfile " + ACLFilePath + "\n")
 	b.WriteString("primaryuser " + ReplicationUser + "\n")
 	b.WriteString("primaryauth " + quoteConfValue(internal.Replication) + "\n")
 	return b.String()

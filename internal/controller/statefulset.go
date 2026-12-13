@@ -106,8 +106,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	// What is already there, as far as restarting pods goes: anything left
 	// that the dry run changes in the template is a reason to.
 	quiet := sts.DeepCopy()
-	quiet.Spec.Template = *quietTemplate(valkey, &existing.Spec.Template, &sts.Spec.Template)
-	stored, err := r.dryRunApply(ctx, existing, quiet)
+	stored, err := r.dryRunQuiet(ctx, valkey, existing, quiet)
 	if err != nil {
 		return err
 	}
@@ -205,6 +204,7 @@ func (r *ValkeyReconciler) desiredStatefulSet(ctx context.Context, valkey *hyper
 			return nil, err
 		}
 		opts.PasswordRevision = st.revision
+		opts.ACLFile = st.aclRevision != ""
 	}
 	sts := resources.StatefulSet(valkey, opts)
 	return sts, controllerutil.SetControllerReference(valkey, sts, r.Scheme)
@@ -280,7 +280,8 @@ func (r *ValkeyReconciler) clearHibernatedReplicas(ctx context.Context, sts *app
 // rollingAnnotations are the pod template annotations whose change is a
 // reason to restart the pods: they stand for a change in what the pods read
 // at startup.
-var rollingAnnotations = []string{resources.UserConfigHashAnnotation, resources.PasswordRevisionAnnotation, resources.PodMetadataHashAnnotation}
+var rollingAnnotations = []string{resources.UserConfigHashAnnotation, resources.PasswordRevisionAnnotation,
+	resources.PodMetadataHashAnnotation, resources.ACLFileAnnotation}
 
 // quietTemplate is the desired pod template without the changes that are no
 // reason to restart the pods, which wait for the next rollout that has one:
@@ -291,10 +292,13 @@ var rollingAnnotations = []string{resources.UserConfigHashAnnotation, resources.
 //   - the exporter's move to the _exporter user (legacyExporterTemplate);
 //   - the move to start.sh (legacyStartTemplate);
 //   - announcing the pod IP (legacyAnnounceTemplate);
+//   - starting with the ACL file, unless the Valkey has ValkeyUsers (aclUsers),
+//     which only the file defines: a pod from before it has the default and
+//     internal users from auth.conf;
 //   - an empty affinity (which turns the default one off) where there is none:
 //     the API server stores one or the other depending on what was there
 //     before.
-func quietTemplate(valkey *hyperv1.Valkey, live, desired *corev1.PodTemplateSpec) *corev1.PodTemplateSpec {
+func quietTemplate(valkey *hyperv1.Valkey, live, desired *corev1.PodTemplateSpec, aclUsers bool) *corev1.PodTemplateSpec {
 	t := desired.DeepCopy()
 	if usesStartScript(t) && !usesStartScript(live) {
 		t = legacyStartTemplate(t)
@@ -323,7 +327,21 @@ func quietTemplate(valkey *hyperv1.Valkey, live, desired *corev1.PodTemplateSpec
 			t.Annotations[k] = v
 		}
 	}
+	if _, had := live.Annotations[resources.ACLFileAnnotation]; !had && !aclUsers {
+		delete(t.Annotations, resources.ACLFileAnnotation)
+	}
 	return t
+}
+
+// dryRunQuiet makes quiet's pod template its quietTemplate against the live
+// StatefulSet's, and dry-runs applying it.
+func (r *ValkeyReconciler) dryRunQuiet(ctx context.Context, valkey *hyperv1.Valkey, existing, quiet *appsv1.StatefulSet) (*appsv1.StatefulSet, error) {
+	aclUsers, err := r.hasValkeyUsers(ctx, valkey)
+	if err != nil {
+		return nil, err
+	}
+	quiet.Spec.Template = *quietTemplate(valkey, &existing.Spec.Template, &quiet.Spec.Template, aclUsers)
+	return r.dryRunApply(ctx, existing, quiet)
 }
 
 // dryRunApply returns the StatefulSet as applying sts would leave it, with

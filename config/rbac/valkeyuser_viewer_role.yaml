@@ -1,0 +1,23 @@
+# permissions for end users to view valkeyusers.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  labels:
+    app.kubernetes.io/name: valkey-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: valkeyuser-viewer-role
+rules:
+- apiGroups:
+  - hyperspike.io
+  resources:
+  - valkeyusers
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - hyperspike.io
+  resources:
+  - valkeyusers/status
+  verbs:
+  - get

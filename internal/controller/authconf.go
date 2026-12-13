@@ -16,7 +16,7 @@ import (
 
 // upsertAuthConf writes the Secret holding auth.conf: the password, the one
 // a rotation replaced (if it is still in use) and the rotation's revision
-// (see passwordrotation.go). The pods read it when valkey-server starts, as
+// (see passwordrotation.go), and users.acl with the ValkeyUsers (see acl.go). The pods read it when valkey-server starts, as
 // they read the password from the environment before.
 func (r *ValkeyReconciler) upsertAuthConf(ctx context.Context, valkey *hyperv1.Valkey, st authConfState) error {
 	existing := &corev1.Secret{}
@@ -30,7 +30,16 @@ func (r *ValkeyReconciler) upsertAuthConf(ctx context.Context, valkey *hyperv1.V
 	if err == nil && !metav1.IsControlledBy(existing, valkey) {
 		return fmt.Errorf("secret %s exists and is not controlled by Valkey %s", existing.Name, valkey.Name)
 	}
-	_, err = r.applyChild(ctx, valkey, resources.AuthConfSecret(valkey, st.password, st.previous, st.revision, st.internal))
+	if err != nil {
+		existing = nil
+	}
+	var acl resources.ACL
+	if resources.InternalUsers(valkey) && st.internal.Set() {
+		if acl, err = r.desiredACL(ctx, valkey, existing); err != nil {
+			return err
+		}
+	}
+	_, err = r.applyChild(ctx, valkey, resources.AuthConfSecret(valkey, st.password, st.previous, st.revision, st.internal, acl))
 	return err
 }
 

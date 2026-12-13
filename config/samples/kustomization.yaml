@@ -6,4 +6,5 @@ resources:
 - v1_valkeyglobal.yaml
 - v1_valkeybackup.yaml
 - v1_valkeyscheduledbackup.yaml
+- v1_valkeyuser.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples

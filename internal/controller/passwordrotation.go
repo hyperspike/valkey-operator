@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"time"
 
 	valkeyClient "github.com/valkey-io/valkey-go"
 	corev1 "k8s.io/api/core/v1"
@@ -51,6 +52,11 @@ type authConfState struct {
 	revision string
 	// internal are the internal users' passwords (see internalusers.go).
 	internal resources.InternalPasswords
+	// aclRevision is the revision of users.acl, "" while auth.conf defines
+	// the users itself (see acl.go).
+	aclRevision string
+	// aclRotations are until when users keep their previous passwords.
+	aclRotations map[string]time.Time
 }
 
 // readAuthConf reads the Valkey's auth.conf Secret. A Secret of that name the
@@ -68,10 +74,12 @@ func (r *ValkeyReconciler) readAuthConf(ctx context.Context, valkey *hyperv1.Val
 		return authConfState{}, nil
 	}
 	return authConfState{
-		found:    true,
-		password: string(secret.Data[resources.AuthConfPasswordKey]),
-		previous: string(secret.Data[resources.AuthConfPreviousKey]),
-		revision: secret.Annotations[resources.PasswordRevisionAnnotation],
+		found:        true,
+		password:     string(secret.Data[resources.AuthConfPasswordKey]),
+		previous:     string(secret.Data[resources.AuthConfPreviousKey]),
+		revision:     secret.Annotations[resources.PasswordRevisionAnnotation],
+		aclRevision:  secret.Annotations[resources.ACLRevisionAnnotation],
+		aclRotations: resources.UnmarshalRotations(secret.Data[resources.ACLRotationsKey]),
 		internal: resources.InternalPasswords{
 			Operator:    string(secret.Data[resources.AuthConfOperatorKey]),
 			Replication: string(secret.Data[resources.AuthConfReplicationKey]),
@@ -163,8 +171,12 @@ func (r *ValkeyReconciler) reconcileAuth(ctx context.Context, valkey *hyperv1.Va
 			return r.rotationWaits(ctx, err)
 		}
 		done, err := r.podsOnPasswordRevision(ctx, valkey, st.revision)
-		if err != nil || !done {
+		if err != nil {
 			return false, err
+		}
+		if !done {
+			// As it is, with the ValkeyUsers as they are now.
+			return false, r.upsertAuthConf(ctx, valkey, st)
 		}
 		return false, r.upsertAuthConf(ctx, valkey, authConfState{password: password, revision: st.revision, internal: st.internal})
 

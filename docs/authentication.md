@@ -15,6 +15,9 @@ spec:
 
 `spec.anonymousAuth: true` runs without a password.
 
+To give each application its own user, with its own password and only the
+keys and commands it needs, see [ACL users](users.md).
+
 ### Rotating it
 
 Change the password in the Secret. The operator adds the new password next to
@@ -35,12 +38,13 @@ password. Each node has three more users:
 | `_exporter` | the metrics sidecar | the read-only commands redis_exporter needs |
 
 Their passwords are random. They live in the `<name>.auth-conf` Secret, which
-the operator owns, and `auth.conf` gives the nodes only their SHA-256. A
-client's password therefore grants none of what the cluster runs on. You can
-restrict the `default` user with `ACL SETUSER` without breaking
-replication or the operator. The readiness and liveness probes and the
-preStop hook still authenticate as `default`, so it needs `PING`, `INFO`,
-`CLUSTER INFO`, `CLUSTER NODES` and `CLUSTER FAILOVER`.
+the operator owns, and the ACL file the nodes start from, `users.acl` in the
+same Secret, gives them only their SHA-256. A client's password therefore
+grants none of what the cluster runs on. The ACL file defines the `default`
+user, the internal users and the [ACL users](users.md). The operator reloads
+it on every node when it changes, so users changed by hand with
+`ACL SETUSER` don't last. The readiness and liveness probes and the preStop
+hook authenticate as `default`.
 
 A cluster created before the internal users gets them live: the operator adds
 them to every running node, moves replication to `_replication`, and only then

@@ -3,10 +3,12 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -75,7 +77,8 @@ func watchServicePasswords(b *builder.Builder, mgr ctrl.Manager, namespaces []st
 }
 
 // valkeysUsingPassword is a reconcile request for each Valkey whose
-// spec.servicePassword names the Secret s.
+// spec.servicePassword names the Secret s, or one of whose ValkeyUsers keeps
+// its password in s.
 func valkeysUsingPassword(ctx context.Context, c client.Reader, s client.Object) []reconcile.Request {
 	valkeys := &hyperv1.ValkeyList{}
 	if err := c.List(ctx, valkeys, client.InNamespace(s.GetNamespace()),
@@ -87,6 +90,22 @@ func valkeysUsingPassword(ctx context.Context, c client.Reader, s client.Object)
 	reqs := make([]reconcile.Request, 0, len(valkeys.Items))
 	for i := range valkeys.Items {
 		reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&valkeys.Items[i])})
+	}
+	users := &hyperv1.ValkeyUserList{}
+	if err := c.List(ctx, users, client.InNamespace(s.GetNamespace())); err != nil {
+		log.FromContext(ctx).Error(err, "listing the ValkeyUsers that use a password Secret",
+			"Secret", klog.KObj(s))
+		return reqs
+	}
+	for i := range users.Items {
+		u := &users.Items[i]
+		if name, _, _ := userPasswordRef(u); name != s.GetName() {
+			continue
+		}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: u.Namespace, Name: u.Spec.ValkeyRef.Name}}
+		if !slices.Contains(reqs, req) {
+			reqs = append(reqs, req)
+		}
 	}
 	return reqs
 }

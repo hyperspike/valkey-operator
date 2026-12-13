@@ -41,6 +41,11 @@ spec:
       kind: ValkeyScheduledBackup
       name: valkeyscheduledbackups.hyperspike.io
       version: v1
+    - description: A Valkey ACL user, with its password and the keys, channels and commands it may use.
+      displayName: Valkey User
+      kind: ValkeyUser
+      name: valkeyusers.hyperspike.io
+      version: v1
   description: |
     The Valkey Operator runs [Valkey](https://valkey.io) on Kubernetes.
 
@@ -52,6 +57,9 @@ spec:
     * **Stream consumer groups**: a `ValkeyStreamGroup` creates a consumer group
       and reaps consumers that have gone idle, claiming or dropping their pending
       entries.
+    * **ACL users**: a `ValkeyUser` declares a Valkey ACL user, with a
+      generated or existing password and the keys, channels and commands it may
+      use. The operator writes every user into an ACL file the nodes load.
 
     The operator watches all namespaces. Under OLM it leaves CRD management to
     OLM (`--install-crds=false`).

@@ -321,9 +321,15 @@ func (r *ValkeyReconciler) appliedAnnotations(valkey *hyperv1.Valkey) map[string
 
 // inputsChanged reports whether the parts of a pod template that come from
 // other objects than the Valkey, and that every operator writes the same way,
-// differ between two templates: the password rotation auth.conf is at, and
-// what the Valkey's Global puts in. Such a difference is not the operator's.
+// differ between two templates: the password rotation auth.conf is at, the
+// ACL file a ValkeyUser needs, and what the Valkey's Global puts in. Such a
+// difference is not the operator's.
 func inputsChanged(live, desired *corev1.PodTemplateSpec) bool {
+	if _, had := live.Annotations[resources.ACLFileAnnotation]; !had {
+		if _, want := desired.Annotations[resources.ACLFileAnnotation]; want {
+			return true
+		}
+	}
 	if was := live.Annotations[resources.PasswordRevisionAnnotation]; was != "" &&
 		was != desired.Annotations[resources.PasswordRevisionAnnotation] {
 		return true

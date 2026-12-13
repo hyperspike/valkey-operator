@@ -104,6 +104,13 @@ func valkeyCLI(pod, password, stdin string, args ...string) (string, error) {
 	return string(out), err
 }
 
+// valkeyCLIAs runs valkey-cli in a pod as an ACL user.
+func valkeyCLIAs(pod, user, password string, args ...string) (string, error) { // nolint:unparam // for any user
+	full := append([]string{"exec", pod, "-c", "valkey", "--", "valkey-cli", "-c", "--user", user, "--pass", password, "--no-auth-warning"}, args...)
+	out, err := exec.Command("kubectl", full...).CombinedOutput() // #nosec G204
+	return string(out), err
+}
+
 func scaleTo(shards int) {
 	By(fmt.Sprintf("scaling the cluster to %d shards", shards))
 	_, err := kubectl("patch", "valkey", clusterName, "--type", "merge",
@@ -1639,6 +1646,149 @@ spec:
 		for i, v := range got {
 			Expect(v).To(Equal(strconv.Itoa(i+1)), "rot:%d", i+1)
 		}
+		cond, err := kubectl("get", "valkey", name, "-o",
+			`jsonpath={.status.conditions[?(@.type=="Ready")].status} {.status.conditions[?(@.type=="Degraded")].status}`)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cond).To(Equal("True False"))
+	})
+
+	It("runs a ValkeyUser on every node, through rotations, restarts and deletion", Label("pr"), func() {
+		const name = "e2e-users"
+		Expect(apply(fmt.Sprintf(`apiVersion: hyperspike.io/v1
+kind: Valkey
+metadata:
+  name: %s
+  namespace: default
+spec:
+  nodes: 3
+  replicas: 1
+  volumePermissions: true
+`, name))).To(Succeed())
+		DeferCleanup(func() {
+			_, _ = kubectl("delete", "valkeyuser", "orders", "--ignore-not-found", "--wait=true", "--timeout=2m")
+			// Without the operator (the suite's cleanup may have removed it)
+			// nothing takes the finalizer off.
+			_, _ = kubectl("patch", "valkeyuser", "orders", "--type", "merge", "-p", `{"metadata":{"finalizers":null}}`)
+			_, _ = kubectl("delete", "valkey", name, "--ignore-not-found", "--wait=true")
+			_, _ = kubectl("delete", "pvc", "-l", "app.kubernetes.io/instance="+name, "--ignore-not-found")
+		})
+		waitForReady(name, 6)
+		adminPw := crPassword(name)
+		pods := make([]string, 6)
+		for i := range pods {
+			pods[i] = fmt.Sprintf("%s-%d", name, i)
+		}
+
+		By("starting every pod of a new Valkey from the ACL file")
+		for _, pod := range pods {
+			out, err := valkeyCLI(pod, adminPw, "", "config", "get", "aclfile")
+			Expect(err).NotTo(HaveOccurred(), out)
+			Expect(out).To(ContainSubstring("/valkey/auth/users.acl"), pod)
+		}
+
+		By("creating a ValkeyUser with a generated password")
+		user := func(commands string) string {
+			return fmt.Sprintf(`apiVersion: hyperspike.io/v1
+kind: ValkeyUser
+metadata:
+  name: orders
+  namespace: default
+spec:
+  valkeyRef:
+    name: %s
+  rotationGracePeriod: 20s
+  keys: ["orders:*"]
+  commands: [%s]
+`, name, commands)
+		}
+		Expect(apply(user(`"+@connection", "+@read", "+@write", "-@dangerous"`))).To(Succeed())
+		ready := func(g Gomega) {
+			out, err := kubectl("get", "valkeyuser", "orders", "-o",
+				`jsonpath={.status.conditions[?(@.type=="Ready")].status}`)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(out).To(Equal("True"))
+		}
+		Eventually(ready, 3*time.Minute, 2*time.Second).Should(Succeed())
+		secretKey := func(key string) string {
+			out, err := kubectl("get", "secret", "orders-valkey-user", "-o", "jsonpath={.data."+key+"}")
+			Expect(err).NotTo(HaveOccurred())
+			b, err := base64.StdEncoding.DecodeString(out)
+			Expect(err).NotTo(HaveOccurred())
+			return string(b)
+		}
+		pw := secretKey("password")
+		Expect(pw).To(HaveLen(32))
+		Expect(secretKey("uri")).To(Equal(fmt.Sprintf("redis://orders:%s@%s.default.svc:6379", pw, name)))
+
+		By("logging in as the user on every primary and replica")
+		for _, pod := range pods {
+			out, err := valkeyCLIAs(pod, "orders", pw, "ping")
+			Expect(err).NotTo(HaveOccurred(), out)
+			Expect(out).To(ContainSubstring("PONG"), pod)
+		}
+		out, err := valkeyCLIAs(pods[0], "orders", pw, "set", "orders:1", "one")
+		Expect(err).NotTo(HaveOccurred(), out)
+		Expect(out).To(ContainSubstring("OK"))
+		out, _ = valkeyCLIAs(pods[0], "orders", pw, "set", "billing:1", "one")
+		Expect(out).To(ContainSubstring("NOPERM"))
+		out, _ = valkeyCLIAs(pods[0], "orders", pw, "flushall")
+		Expect(out).To(ContainSubstring("NOPERM"))
+
+		By("keeping the user as it was when Valkey refuses its rules")
+		Expect(apply(user(`"+@connection", "+@read", "+nosuchcommand"`))).To(Succeed())
+		Eventually(func(g Gomega) {
+			out, err := kubectl("get", "valkeyuser", "orders", "-o",
+				`jsonpath={.status.conditions[?(@.type=="Accepted")].reason}`)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(out).To(Equal("InvalidRules"))
+		}, 2*time.Minute, 2*time.Second).Should(Succeed())
+		out, err = valkeyCLIAs(pods[0], "orders", pw, "set", "orders:2", "two")
+		Expect(err).NotTo(HaveOccurred(), out)
+		Expect(out).To(ContainSubstring("OK"), "the user lost its accepted rules")
+		Expect(apply(user(`"+@connection", "+@read", "+@write", "-@dangerous"`))).To(Succeed())
+		Eventually(ready, 2*time.Minute, 2*time.Second).Should(Succeed())
+
+		By("rotating the password with a grace period")
+		newPw := "orders-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+		_, err = kubectl("patch", "secret", "orders-valkey-user", "--type", "merge",
+			"-p", fmt.Sprintf(`{"stringData":{"password":%q}}`, newPw))
+		Expect(err).NotTo(HaveOccurred())
+		for _, pod := range pods {
+			Eventually(func(g Gomega) {
+				out, err := valkeyCLIAs(pod, "orders", newPw, "ping")
+				g.Expect(err).NotTo(HaveOccurred(), out)
+				g.Expect(out).To(ContainSubstring("PONG"), pod)
+			}, 3*time.Minute, 2*time.Second).Should(Succeed())
+		}
+		Eventually(func(g Gomega) {
+			for _, pod := range pods {
+				out, _ := valkeyCLIAs(pod, "orders", pw, "ping")
+				g.Expect(out).NotTo(ContainSubstring("PONG"), "%s still takes the old password", pod)
+			}
+		}, 3*time.Minute, 5*time.Second).Should(Succeed())
+
+		By("bringing a restarted pod back with the user")
+		_, err = kubectl("delete", "pod", pods[1], "--wait=true")
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func(g Gomega) {
+			out, err := valkeyCLIAs(pods[1], "orders", newPw, "ping")
+			g.Expect(err).NotTo(HaveOccurred(), out)
+			g.Expect(out).To(ContainSubstring("PONG"))
+		}, 3*time.Minute, 2*time.Second).Should(Succeed())
+		waitForReady(name, 6)
+
+		By("removing the user from every node when the ValkeyUser is deleted")
+		_, err = kubectl("delete", "valkeyuser", "orders", "--wait=true", "--timeout=2m")
+		Expect(err).NotTo(HaveOccurred())
+		for _, pod := range pods {
+			out, err := valkeyCLI(pod, adminPw, "", "acl", "users")
+			Expect(err).NotTo(HaveOccurred(), out)
+			Expect(out).NotTo(ContainSubstring("orders"), pod)
+		}
+		Eventually(func() error {
+			_, err := kubectl("get", "secret", "orders-valkey-user")
+			return err
+		}, time.Minute, 2*time.Second).Should(HaveOccurred(), "the generated Secret outlived its ValkeyUser")
 		cond, err := kubectl("get", "valkey", name, "-o",
 			`jsonpath={.status.conditions[?(@.type=="Ready")].status} {.status.conditions[?(@.type=="Degraded")].status}`)
 		Expect(err).NotTo(HaveOccurred())

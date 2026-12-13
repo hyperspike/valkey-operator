@@ -80,6 +80,7 @@ func (r *ValkeyReconciler) phases() []phase {
 		{"rollout", r.rolloutPhase},
 		{"persistence", r.persistencePhase},
 		{"liveConfig", r.liveConfigPhase},
+		{"users", r.aclPhase},
 		{"shutdown", r.shutdownPhase},
 	}
 }
