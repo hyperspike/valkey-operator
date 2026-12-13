@@ -89,14 +89,17 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	} else if err != nil {
 		return err
 	}
+	if err := foreignStatefulSet(existing, valkey); err != nil {
+		return err
+	}
 	if err := r.checkStorageSpec(ctx, valkey, existing); err != nil {
 		return err
 	}
 	keepImmutable(existing, sts)
 	keepLiveConfigHash(valkey, existing, sts)
-	if holdReplicas && existing.Spec.Replicas != nil && *existing.Spec.Replicas > *sts.Spec.Replicas {
+	if holdReplicas {
 		// Keep the pods until their slots have moved; apply everything else.
-		sts.Spec.Replicas = ptr.To(*existing.Spec.Replicas)
+		sts.Spec.Replicas = ptr.To(heldReplicas(existing, *sts.Spec.Replicas))
 	}
 	sts.Spec.UpdateStrategy = liveStrategy(valkey, existing)
 
@@ -114,11 +117,11 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	wait, applied := "", false
 	if equality.Semantic.DeepEqual(stored.Spec.Template, existing.Spec.Template) {
 		sts = quiet
-		if sts.Annotations, err = r.settledAnnotations(ctx, valkey, existing); err != nil {
+		if sts.Annotations, err = r.settledAnnotations(ctx, valkey, liveStatefulSet(existing)); err != nil {
 			return err
 		}
 	} else {
-		if sts.Annotations, wait, err = r.admitTemplate(ctx, valkey, existing, &quiet.Spec.Template); err != nil {
+		if sts.Annotations, wait, err = r.admitTemplate(ctx, valkey, liveStatefulSet(existing), &quiet.Spec.Template); err != nil {
 			return err
 		}
 		if sts.Annotations[upgradingAnnotation] != "" && existing.Annotations[upgradingAnnotation] == "" {
@@ -159,6 +162,9 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		return err
 	}
 	applied = true
+	if err := r.clearHibernatedReplicas(ctx, existing, ptr.Deref(sts.Spec.Replicas, 1)); err != nil {
+		return err
+	}
 	r.setModuleImageCondition(valkey, true)
 	// Only now is it what the pods are made from.
 	r.setUpgradePending(valkey, wait)
@@ -248,6 +254,27 @@ func setUserConfigShape(sts *appsv1.StatefulSet, shape string) {
 		sts.Annotations = map[string]string{}
 	}
 	sts.Annotations[resources.UserConfigShapeAnnotation] = shape
+}
+
+// heldReplicas is the replica count of a shrink that waits for its slots to
+// move: the pods there are, or, woken from hibernation, as many as it had.
+func heldReplicas(existing *appsv1.StatefulSet, desired int32) int32 {
+	return max(desired, ptr.Deref(existing.Spec.Replicas, 1), hibernatedReplicas(existing))
+}
+
+// clearHibernatedReplicas takes the size hibernation recorded off a
+// StatefulSet woken to replicas: its replica count says it now. hibernate
+// wrote it with a patch, so an apply doesn't remove it.
+func (r *ValkeyReconciler) clearHibernatedReplicas(ctx context.Context, sts *appsv1.StatefulSet, replicas int32) error {
+	if _, ok := sts.Annotations[hibernatedReplicasAnnotation]; !ok || replicas == 0 {
+		return nil
+	}
+	patch := client.MergeFrom(sts.DeepCopy())
+	delete(sts.Annotations, hibernatedReplicasAnnotation)
+	if err := r.Patch(ctx, sts, patch); client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("clearing the hibernated size: %w", err)
+	}
+	return nil
 }
 
 // rollingAnnotations are the pod template annotations whose change is a
@@ -460,7 +487,7 @@ func (r *ValkeyReconciler) checkStorageSpec(ctx context.Context, valkey *hyperv1
 	// ones (copied onto the desired StatefulSet) and carry on, so the rest of
 	// the spec and cluster initialization still go through; report the
 	// difference in a status condition instead of failing the reconcile.
-	r.setStorageCondition(ctx, valkey, currentPVCSpec, definedPVCSpec)
+	r.setStorageCondition(ctx, valkey, currentPVCSpec, definedPVCSpec, templateTarget(valkey))
 	return nil
 }
 
@@ -525,34 +552,55 @@ func (r *ValkeyReconciler) setRetentionPolicyCondition(valkey *hyperv1.Valkey, a
 }
 
 // ConditionStorageSynced reports whether spec.storage matches the
-// StatefulSet's volume claim template.
+// StatefulSet's volume claim template, or in the PerNode model the nodes'
+// data claims.
 const ConditionStorageSynced = "StorageSynced"
 
-// setStorageCondition records whether spec.storage matches the StatefulSet's
-// (immutable) volume claim template. The event and log line are emitted only
-// when the condition changes, not on every reconcile.
-func (r *ValkeyReconciler) setStorageCondition(ctx context.Context, valkey *hyperv1.Valkey, current, defined corev1.PersistentVolumeClaimSpec) {
+// storageTarget is what spec.storage is compared with, as setStorageCondition
+// words it.
+type storageTarget struct {
+	// matches is the condition's message when spec.storage matches.
+	matches string
+	// reason is the condition's reason when it doesn't.
+	reason string
+	// differs is the condition's message when it doesn't, and event the
+	// Warning event's.
+	differs, event string
+}
+
+// templateTarget is the shared StatefulSet's volume claim template.
+func templateTarget(valkey *hyperv1.Valkey) storageTarget {
+	return storageTarget{
+		matches: "spec.storage matches the StatefulSet's volume claim template",
+		reason:  "VolumeClaimTemplateImmutable",
+		differs: "spec.storage differs from the StatefulSet's volume claim template, which cannot be changed; the existing storage is kept",
+		event: fmt.Sprintf("spec.storage differs from StatefulSet %s/%s; volume claim templates are immutable, so the existing storage is kept (see operator logs for the diff)",
+			valkey.Namespace, valkey.Name),
+	}
+}
+
+// setStorageCondition records whether spec.storage matches target, which
+// isn't changed. The event and log line are emitted only when the condition
+// changes, not on every reconcile.
+func (r *ValkeyReconciler) setStorageCondition(ctx context.Context, valkey *hyperv1.Valkey, current, defined corev1.PersistentVolumeClaimSpec, target storageTarget) {
 	cond := metav1.Condition{
 		Type:               ConditionStorageSynced,
 		Status:             metav1.ConditionTrue,
 		Reason:             "Matches",
-		Message:            "spec.storage matches the StatefulSet's volume claim template",
+		Message:            target.matches,
 		ObservedGeneration: valkey.Generation,
 	}
 	inSync := cmp.Equal(current, defined)
 	if !inSync {
 		cond.Status = metav1.ConditionFalse
-		cond.Reason = "VolumeClaimTemplateImmutable"
-		cond.Message = "spec.storage differs from the StatefulSet's volume claim template, which cannot be changed; the existing storage is kept"
+		cond.Reason = target.reason
+		cond.Message = target.differs
 	}
 	if !meta.SetStatusCondition(&valkey.Status.Conditions, cond) {
 		return
 	}
 	if !inSync {
-		log.FromContext(ctx).Info("storage spec differs from the statefulset's volume claim template, which cannot be changed; keeping the existing storage",
-			"diff", cmp.Diff(current, defined))
-		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "StorageSpecChanged", "Reconcile", "%s",
-			fmt.Sprintf("spec.storage differs from StatefulSet %s/%s; volume claim templates are immutable, so the existing storage is kept (see operator logs for the diff)",
-				valkey.Namespace, valkey.Name))
+		log.FromContext(ctx).Info(target.differs, "diff", cmp.Diff(current, defined))
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "StorageSpecChanged", "Reconcile", "%s", target.event)
 	}
 }

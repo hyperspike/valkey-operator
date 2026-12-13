@@ -39,21 +39,24 @@ import (
 // upgrade waits: it may be the repair of a broken cluster. It takes the
 // operator's change along.
 //
-// Everything this needs to know is in annotations on the StatefulSets, so it
-// survives the restart that an upgrade is.
+// Everything this needs to know is in annotations, so it survives the
+// restart that an upgrade is: on the StatefulSet of a Valkey that runs its
+// nodes in one, and on the Valkey itself in the PerNode model, where there
+// is a StatefulSet per node.
 const (
 	// operatorAnnotation is the operator (see operatorID) the pod template
 	// is from.
-	operatorAnnotation = "hyperspike.io/operator"
+	operatorAnnotation = resources.OperatorAnnotation
 	// pendingUpgradeAnnotation is the operator and the hash of the pod
 	// template that waits for a place. A template with another hash is one
 	// the user changed since.
-	pendingUpgradeAnnotation = "hyperspike.io/pending-upgrade"
-	// upgradingAnnotation marks a StatefulSet that holds a place.
-	upgradingAnnotation = "hyperspike.io/upgrading"
+	pendingUpgradeAnnotation = resources.PendingUpgradeAnnotation
+	// upgradingAnnotation marks a workload that holds a place: its
+	// StatefulSet, or a PerNode Valkey.
+	upgradingAnnotation = resources.UpgradingAnnotation
 	// appliedGenerationAnnotation is the Valkey generation the pod template
 	// was last applied for. A Valkey at another one was edited since.
-	appliedGenerationAnnotation = "hyperspike.io/applied-generation"
+	appliedGenerationAnnotation = resources.AppliedGenerationAnnotation
 )
 
 // ConditionUpgradePending is True while a change of the operator's own to the
@@ -121,28 +124,69 @@ func operatorVersion(id string) string {
 	return id[:max(i, 0)]
 }
 
-// gatesTemplate reports whether a change to the existing StatefulSet's pod
-// template goes through admitTemplate's count of places.
-func (r *ValkeyReconciler) gatesTemplate(existing *appsv1.StatefulSet) bool {
-	return r.GlobalConfig.MaxConcurrentUpgrades >= 1 && existing.Annotations[operatorAnnotation] != r.operatorID()
+// gatesTemplate reports whether a change to the live pod template goes
+// through admitTemplate's count of places, given the upgrade annotations.
+func (r *ValkeyReconciler) gatesTemplate(annotations map[string]string) bool {
+	return r.GlobalConfig.MaxConcurrentUpgrades >= 1 && annotations[operatorAnnotation] != r.operatorID()
+}
+
+// liveWorkload is what admitTemplate and settledAnnotations read of the
+// workload as it is.
+type liveWorkload struct {
+	// annotations hold the upgrade's state (see the top).
+	annotations map[string]string
+	// template is the live pod template.
+	template *corev1.PodTemplateSpec
+	// stopped: no pod runs, and none is to (hibernation).
+	stopped bool
+	// replacing: its pods are being replaced as it is.
+	replacing bool
+	rollout   rolloutState
+}
+
+// rolloutState is how far the workload's own rollout is.
+type rolloutState struct {
+	// held: a rollout holds nodes back; rolling: pods still have to move to
+	// the latest template.
+	held, rolling bool
+	// ready of size pods are Ready.
+	ready, size int32
+}
+
+// liveStatefulSet is the liveWorkload of a shared StatefulSet.
+func liveStatefulSet(sts *appsv1.StatefulSet) liveWorkload {
+	return liveWorkload{
+		annotations: sts.Annotations,
+		template:    &sts.Spec.Template,
+		stopped:     ptr.Deref(sts.Spec.Replicas, 1) == 0 && sts.Status.Replicas == 0,
+		// A scale replaces none, so statefulSetRolling would say too much.
+		replacing: rolloutHeld(sts) || sts.Status.UpdateRevision != sts.Status.CurrentRevision,
+		rollout:   statefulSetRollout(sts),
+	}
+}
+
+// statefulSetRollout is the rolloutState of a shared StatefulSet.
+func statefulSetRollout(sts *appsv1.StatefulSet) rolloutState {
+	return rolloutState{held: rolloutHeld(sts), rolling: statefulSetRolling(sts),
+		ready: sts.Status.ReadyReplicas, size: ptr.Deref(sts.Spec.Replicas, 1)}
 }
 
 // admitTemplate decides whether the new pod template may be applied now. It
-// returns the annotations to apply with the StatefulSet either way, and, if
+// returns the annotations to apply with the workload either way, and, if
 // the template has to wait, why.
 //
 // A place it gives is claimed in r.places (see placeClaims): the caller
-// releases it if the StatefulSet isn't applied.
-func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Valkey, existing *appsv1.StatefulSet, desired *corev1.PodTemplateSpec) (annotations map[string]string, wait string, err error) {
+// releases it if the workload isn't applied.
+func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Valkey, existing liveWorkload, desired *corev1.PodTemplateSpec) (annotations map[string]string, wait string, err error) {
 	id := r.operatorID()
 	now := r.appliedAnnotations(valkey)
-	if place := existing.Annotations[upgradingAnnotation]; place != "" {
+	if place := existing.annotations[upgradingAnnotation]; place != "" {
 		// A change of the user's doesn't give the place back: it may not
 		// repair what the upgrade broke. settledAnnotations does, once the
 		// cluster is healthy on it.
 		now[upgradingAnnotation] = place
 	}
-	if !r.gatesTemplate(existing) {
+	if !r.gatesTemplate(existing.annotations) {
 		return now, "", nil
 	}
 	b, err := json.Marshal(desired)
@@ -154,11 +198,11 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 	// since it began to wait: an edit of the user's, a password rotation, a
 	// change of the Global it is in.
 	var edited bool
-	if last, ok := strings.CutPrefix(existing.Annotations[pendingUpgradeAnnotation], id+"/"); ok {
+	if last, ok := strings.CutPrefix(existing.annotations[pendingUpgradeAnnotation], id+"/"); ok {
 		edited = last != shortHash(b)
-	} else if applied := existing.Annotations[appliedGenerationAnnotation]; applied != "" {
+	} else if applied := existing.annotations[appliedGenerationAnnotation]; applied != "" {
 		// Edited while no operator ran, or the inputs changed (see below).
-		edited = applied != strconv.FormatInt(valkey.Generation, 10) || inputsChanged(&existing.Spec.Template, desired)
+		edited = applied != strconv.FormatInt(valkey.Generation, 10) || inputsChanged(existing.template, desired)
 	} else if seen := valkey.Status.ObservedGeneration; seen != 0 && seen != valkey.Generation {
 		// Edited while no operator ran, as far as an operator that didn't
 		// record the generation it applied tells. A generation it failed to
@@ -167,9 +211,9 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 	} else {
 		// A password rotation or a change of the Global bumps no generation:
 		// one that came while no operator ran shows only in the template.
-		edited = inputsChanged(&existing.Spec.Template, desired)
+		edited = inputsChanged(existing.template, desired)
 	}
-	if ptr.Deref(existing.Spec.Replicas, 1) == 0 && existing.Status.Replicas == 0 {
+	if existing.stopped {
 		// Waking from hibernation: no pod is replaced. On the old template
 		// they would start only to be rolled, or not start at all if its
 		// image is gone.
@@ -188,7 +232,7 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 		return now, "", nil
 	}
 
-	place := existing.Annotations[upgradingAnnotation]
+	place := existing.annotations[upgradingAnnotation]
 	// It waits only if not edited, so what it applies is all this generation
 	// asks for but the operator's change: a scale, say. Recording the
 	// generation keeps an operator that comes next, whose pending prefix
@@ -197,7 +241,7 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 		pendingUpgradeAnnotation:    pending,
 		appliedGenerationAnnotation: now[appliedGenerationAnnotation],
 	}
-	if v, ok := existing.Annotations[operatorAnnotation]; ok {
+	if v, ok := existing.annotations[operatorAnnotation]; ok {
 		later[operatorAnnotation] = v
 	}
 	if place != "" {
@@ -214,11 +258,10 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 		// operator's template too: it takes a place if one is free, so that
 		// the others wait for it.
 		anyway = true
-	case rolloutHeld(existing) || existing.Status.UpdateRevision != existing.Status.CurrentRevision:
-		// Its pods are being replaced as it is. (A scale replaces none, so
-		// statefulSetRolling would say too much here.)
+	case existing.replacing:
+		// Its pods are being replaced as it is.
 		anyway = true
-	case pullSecretTwice(&existing.Spec.Template):
+	case pullSecretTwice(existing.template):
 		// The template it has can't be applied again as it is.
 		anyway = true
 	case place != "":
@@ -267,8 +310,8 @@ func (r *ValkeyReconciler) admitTemplate(ctx context.Context, valkey *hyperv1.Va
 	return later, "waiting for " + strings.Join(busy, ", "), nil
 }
 
-// appliedAnnotations are the annotations of a StatefulSet whose pod template
-// this operator applies for the Valkey as it is.
+// appliedAnnotations are the upgrade annotations of a workload whose pod
+// template this operator applies for the Valkey as it is.
 func (r *ValkeyReconciler) appliedAnnotations(valkey *hyperv1.Valkey) map[string]string {
 	return map[string]string{
 		operatorAnnotation:          r.operatorID(),
@@ -423,7 +466,7 @@ func (r *ValkeyReconciler) upgrading(ctx context.Context, self *hyperv1.Valkey) 
 			// phase does that, and a reconcile that halts before it (a
 			// member waiting for its ValkeyGlobal, a Service for its
 			// address) or a paused one never gets there.
-			if done, err := r.placeFreed(ctx, other, sts); err != nil {
+			if done, err := r.placeFreed(ctx, other, statefulSetRollout(sts)); err != nil {
 				return nil, err
 			} else if done {
 				continue
@@ -434,8 +477,67 @@ func (r *ValkeyReconciler) upgrading(ctx context.Context, self *hyperv1.Valkey) 
 			}
 			out.held[key] = name
 		}
+		if err := r.perNodeUpgrading(ctx, ns, self, out); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
+}
+
+// perNodeUpgrading adds to out the PerNode Valkeys of the namespace that
+// hold a place, as upgrading does for the others: their upgrade annotations
+// are on the Valkey.
+func (r *ValkeyReconciler) perNodeUpgrading(ctx context.Context, ns string, self *hyperv1.Valkey, out *listedPlaces) error {
+	valkeys := &hyperv1.ValkeyList{}
+	// Every waiting Valkey lists them every upgradePoll, mostly to find none
+	// PerNode: the cache's own objects, not copies of them all. Nothing here
+	// writes to them.
+	if err := r.List(ctx, valkeys, client.InNamespace(ns), client.UnsafeDisableDeepCopy); err != nil {
+		return fmt.Errorf("listing the Valkeys that are being upgraded: %w", err)
+	}
+	id := r.operatorID()
+	for i := range valkeys.Items {
+		other := &valkeys.Items[i]
+		if !resources.PerNode(other) {
+			continue
+		}
+		key := client.ObjectKeyFromObject(other)
+		if other.Annotations[operatorAnnotation] == id {
+			out.applied[key] = true
+		}
+		if other.Annotations[upgradingAnnotation] == "" || key == client.ObjectKeyFromObject(self) ||
+			other.DeletionTimestamp != nil || specInvalid(other) {
+			continue
+		}
+		list := &appsv1.StatefulSetList{}
+		if err := r.statefulSets().List(ctx, list, client.InNamespace(ns),
+			client.MatchingLabels(resources.SelectorLabels(other)), client.HasLabels{resources.NodeLabel}); err != nil {
+			return fmt.Errorf("listing the StatefulSets that are being upgraded: %w", err)
+		}
+		sets := make([]*appsv1.StatefulSet, 0, len(list.Items))
+		scaled := false
+		for j := range list.Items {
+			if metav1.IsControlledBy(&list.Items[j], other) {
+				sets = append(sets, &list.Items[j])
+				scaled = scaled || ptr.Deref(list.Items[j].Spec.Replicas, 1) > 0
+			}
+		}
+		if !scaled {
+			// Hibernating, or nothing made yet.
+			continue
+		}
+		if done, err := r.placeFreed(ctx, other, perNodeState(sets, nil, resources.PodCount(other)).rollout()); err != nil {
+			return err
+		} else if done {
+			continue
+		}
+		name := key.String()
+		if paused(other) {
+			name += pausedSuffix
+		}
+		out.held[key] = name
+	}
+	return nil
 }
 
 // statefulSets is where upgrading lists the StatefulSets.
@@ -488,47 +590,46 @@ func specInvalid(valkey *hyperv1.Valkey) bool {
 		c.ObservedGeneration == valkey.Generation
 }
 
-// settledAnnotations are the annotations of a StatefulSet whose pod template
-// needs no change. It keeps its place until its rollout is done.
-func (r *ValkeyReconciler) settledAnnotations(ctx context.Context, valkey *hyperv1.Valkey, existing *appsv1.StatefulSet) (map[string]string, error) {
+// settledAnnotations are the upgrade annotations of a workload whose pod
+// template needs no change. It keeps its place until its rollout is done.
+func (r *ValkeyReconciler) settledAnnotations(ctx context.Context, valkey *hyperv1.Valkey, existing liveWorkload) (map[string]string, error) {
 	out := r.appliedAnnotations(valkey)
-	if existing.Annotations[upgradingAnnotation] == "" {
+	if existing.annotations[upgradingAnnotation] == "" {
 		return out, nil
 	}
-	done, err := r.upgradeDone(ctx, valkey, existing)
+	done, err := r.upgradeDone(ctx, valkey, existing.rollout)
 	if err != nil {
 		return nil, err
 	}
 	if !done {
-		out[upgradingAnnotation] = existing.Annotations[upgradingAnnotation]
+		out[upgradingAnnotation] = existing.annotations[upgradingAnnotation]
 	}
 	return out, nil
 }
 
-// upgradeDone reports whether the Valkey runs on its StatefulSet's template
+// upgradeDone reports whether the Valkey runs on its workload's template
 // alone, and is healthy on it.
-func (r *ValkeyReconciler) upgradeDone(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet) (bool, error) {
+func (r *ValkeyReconciler) upgradeDone(ctx context.Context, valkey *hyperv1.Valkey, roll rolloutState) (bool, error) {
 	if !valkey.Status.Ready {
 		return false, nil
 	}
-	return r.rolloutDone(ctx, valkey, sts)
+	return r.rolloutDone(ctx, valkey, roll)
 }
 
 // placeFreed is upgradeDone for another Valkey's place, as upgrading sees
 // it: a Valkey whose reconcile halts before the workload phase is not Ready,
 // but if it serves on its new pods the upgrade didn't break it.
-func (r *ValkeyReconciler) placeFreed(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet) (bool, error) {
+func (r *ValkeyReconciler) placeFreed(ctx context.Context, valkey *hyperv1.Valkey, roll rolloutState) (bool, error) {
 	if !valkey.Status.Ready && !meta.IsStatusConditionTrue(valkey.Status.Conditions, hyperv1.ValkeyConditionAvailable) {
 		return false, nil
 	}
-	return r.rolloutDone(ctx, valkey, sts)
+	return r.rolloutDone(ctx, valkey, roll)
 }
 
-// rolloutDone reports whether the Valkey runs on its StatefulSet's template
+// rolloutDone reports whether the Valkey runs on its workload's template
 // alone, with every pod Ready.
-func (r *ValkeyReconciler) rolloutDone(ctx context.Context, valkey *hyperv1.Valkey, sts *appsv1.StatefulSet) (bool, error) {
-	if rolloutHeld(sts) || statefulSetRolling(sts) ||
-		sts.Status.ReadyReplicas < ptr.Deref(sts.Spec.Replicas, 1) {
+func (r *ValkeyReconciler) rolloutDone(ctx context.Context, valkey *hyperv1.Valkey, roll rolloutState) (bool, error) {
+	if roll.held || roll.rolling || roll.ready < roll.size {
 		return false, nil
 	}
 	if valkey.Spec.Standalone {

@@ -183,35 +183,35 @@ func TestSurgeSuperseded(t *testing.T) {
 		{"running", "old", node(true, all), node(true, nil), false},
 		{"holds the shard", "old", node(true, nil), node(false, nil), false},
 	} {
-		surge := resources.SurgeStatefulSet(vk, sts, 1)
+		surge := resources.SurgeStatefulSet(vk, &sts.Spec.Template, 1)
 		if tc.from != "" {
 			surge.Annotations = map[string]string{surgeRevisionAnnotation: tc.from}
 		}
-		if got := surgeSuperseded(vk, sts, surge, tc.main, tc.surge, true); got != tc.want {
+		if got := surgeSuperseded(vk, sharedState(sts, nil), surge, tc.main, tc.surge, true); got != tc.want {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 		}
 	}
 	// A surge pod that only missed a probe (restarting, or syncing) is kept.
-	notStuck := resources.SurgeStatefulSet(vk, sts, 1)
+	notStuck := resources.SurgeStatefulSet(vk, &sts.Spec.Template, 1)
 	notStuck.Annotations = map[string]string{surgeRevisionAnnotation: "old"}
-	if surgeSuperseded(vk, sts, notStuck, node(true, all), node(false, nil), false) {
+	if surgeSuperseded(vk, sharedState(sts, nil), notStuck, node(true, all), node(false, nil), false) {
 		t.Error("surge pods that aren't stuck are removed")
 	}
 	// v0.4.0 left no annotation.
-	old := resources.SurgeStatefulSet(vk, template("valkey:bad"), 1)
-	if !surgeSuperseded(vk, sts, old, node(true, all), node(false, nil), true) {
+	old := resources.SurgeStatefulSet(vk, &template("valkey:bad").Spec.Template, 1)
+	if !surgeSuperseded(vk, sharedState(sts, nil), old, node(true, all), node(false, nil), true) {
 		t.Error("surge pods on an older template without an annotation are kept")
 	}
-	if surgeSuperseded(vk, sts, old, node(true, nil), node(false, nil), true) {
+	if surgeSuperseded(vk, sharedState(sts, nil), old, node(true, nil), node(false, nil), true) {
 		t.Error("surge pods are removed while the main pods don't own every slot")
 	}
 	// As the API server stores it, with its defaults.
-	stored := resources.SurgeStatefulSet(vk, sts, 1)
+	stored := resources.SurgeStatefulSet(vk, &sts.Spec.Template, 1)
 	stored.Spec.Template.Spec.RestartPolicy = corev1.RestartPolicyAlways
 	stored.Spec.Template.Spec.TerminationGracePeriodSeconds = ptr.To(int64(30))
 	stored.Spec.Template.Spec.Containers[0].TerminationMessagePath = corev1.TerminationMessagePathDefault
 	stored.Spec.Template.Spec.Containers[0].ImagePullPolicy = corev1.PullIfNotPresent
-	if surgeSuperseded(vk, sts, stored, node(true, all), node(false, nil), true) {
+	if surgeSuperseded(vk, sharedState(sts, nil), stored, node(true, all), node(false, nil), true) {
 		t.Error("surge pods without an annotation are removed for the API server's defaults")
 	}
 }
@@ -249,7 +249,7 @@ func TestSurgeReportsAnOutage(t *testing.T) {
 	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"}}
 	sts.Spec.Replicas = ptr.To(int32(2))
 	sts.Spec.UpdateStrategy = partitioned(2)
-	for _, o := range []*appsv1.StatefulSet{sts, resources.SurgeStatefulSet(f.vk, sts, 2)} {
+	for _, o := range []*appsv1.StatefulSet{sts, resources.SurgeStatefulSet(f.vk, &sts.Spec.Template, 2)} {
 		if err := f.c.Create(ctx, o); err != nil {
 			t.Fatal(err)
 		}
@@ -374,7 +374,11 @@ func TestRepairRolloutLeavesAnUnreplicatedPrimaryToTheSurge(t *testing.T) {
 	}
 	blocked := func() string {
 		t.Helper()
-		reason, err := f.r.rolloutBlocked(ctx, f.vk, sts, 2)
+		st, err := f.r.loadWorkload(ctx, f.vk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reason, err := f.r.rolloutBlocked(ctx, f.vk, st)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -152,7 +152,7 @@ func objects(t *testing.T, vk *hyperv1.Valkey, c goldenCase) []any {
 		out = append(out, ProxySecret(vk, "new-pw", "old-pw"), ProxyService(vk), ProxyDeployment(vk))
 	}
 	if c.surge {
-		out = append(out, SurgeService(vk), SurgeStatefulSet(vk, sts, 3))
+		out = append(out, SurgeService(vk), SurgeStatefulSet(vk, &sts.Spec.Template, 3))
 	}
 	return out
 }

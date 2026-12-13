@@ -90,6 +90,14 @@ func TestRestoreInitContainer(t *testing.T) {
 	for _, e := range ic[0].Env {
 		t.Fatalf("env from the template: %+v", e)
 	}
+	// PerNode: the shard comes from the node label, alike on every node.
+	v.Spec.WorkloadModel = hyperv1.WorkloadPerNode
+	env := StatefulSet(v, StatefulSetOptions{Config: cfg}).Spec.Template.Spec.InitContainers[0].Env
+	if len(env) != 1 || env[0].Name != backup.EnvRestoreNode || env[0].ValueFrom == nil ||
+		env[0].ValueFrom.FieldRef.FieldPath != "metadata.labels['"+NodeLabel+"']" {
+		t.Fatalf("PerNode restore env %+v", env)
+	}
+	v.Spec.WorkloadModel = ""
 
 	b := &hyperv1.ValkeyBackup{}
 	b.Name = "nightly"

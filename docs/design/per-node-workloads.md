@@ -1,7 +1,7 @@
 # Design: per-node StatefulSets
 
 Issue: [#437](https://github.com/hyperspike/valkey-operator/issues/437)
-Status: draft, nothing implemented.
+Status: phases 1 and 2 implemented.
 
 ## Decision
 
@@ -77,7 +77,7 @@ For a Valkey `cache` with node index `i` (0 to `nodes × (1 + replicas) − 1`):
 | Feature | Shared StatefulSet (today) | PerNode |
 |---|---|---|
 | Template rollout | partition held at the top, stepped down; primaries handed off before their turn | the operator updates one node's StatefulSet at a time, in the order it chooses: replicas first, then each primary after `handOffPrimary`. The partition code is not used. |
-| Upgrade gating (`admitTemplate`) | one template annotation | the same annotations, compared per StatefulSet; a node counts as done when its pod runs its StatefulSet's update revision |
+| Upgrade gating (`admitTemplate`) | annotations on the StatefulSet | the same annotations, on the Valkey (see below); a node counts as done when its pod runs its StatefulSet's update revision |
 | Surge rollout | a second StatefulSet `cache-surge` | surge nodes are extra per-node StatefulSets (`cache-surge-j`); planning (`planSurge`) is unchanged |
 | Repair of pods that can't start (`repairRollout`) | delete pods below the partition | delete the pod of a node whose StatefulSet is on the new revision |
 | Scale up | raise `replicas` | create StatefulSets `cache-N…` and their claims |
@@ -89,6 +89,15 @@ For a Valkey `cache` with node index `i` (0 to `nodes × (1 + replicas) − 1`):
 | Operator down | kubelet and StatefulSet controller recreate pods | the same, per StatefulSet |
 | Pod stuck Terminating on a dead node | blocks that ordinal | blocks that node only, as today |
 | `takeover-and-forget.md` rules | "stale" = a node ID no current pod reports | unchanged: node IDs live in `nodes.conf` on the claim |
+
+**Upgrade annotations go on the Valkey.** `admitTemplate` keeps its state
+in annotations (`hyperspike.io/operator`, `pending-upgrade`, `upgrading`,
+`applied-generation`), today on the one StatefulSet. With a StatefulSet per
+node there is no single object for them, so in the PerNode model they move
+to the Valkey's own metadata: one place per Valkey, as the count of places
+is. `upgrading()` then lists the Valkeys, not the StatefulSets. Annotations
+bump no generation, so writing them is not taken for a user's edit. The
+shared model keeps them on its StatefulSet.
 
 Code that reads "the StatefulSet" (`statefulset.go`, `rollout.go`,
 `repair.go`, `upgrade.go`, `hibernation.go`, `status.go`, `surge.go`) goes
@@ -154,9 +163,34 @@ notes and `docs/` must say so.
 ## Phases
 
 1. Add the interface over today's StatefulSet code, with no change in
-   behaviour.
+   behaviour. The `workload` interface (`internal/controller/workload.go`)
+   is in: rollout, repair, surge, hibernation, scale-down, restore and the
+   persistence check read the nodes through `load` and release them through
+   `release`. Still on the StatefulSet directly, for phase 2: building and
+   applying it (`statefulset.go`), the upgrade annotations and place
+   counting (`upgrade.go`), the surge StatefulSet itself, and node indexes
+   taken from pod names (`cluster.PodIndex`, which reads `cache-3-0` as 0).
 2. PerNode for new Valkeys: creation, rollout, scaling, hibernation and
-   surge. The field is immutable at first.
+   surge. The field is immutable at first. Done (`internal/controller/pernode.go`),
+   with these differences from the plan above:
+   - Nodes are held and released from the top, as in the shared model, so
+     the held nodes are always 0 to partition-1 and `rolloutBlocked`,
+     `repairRollout` and the surge planner read both models alike. Choosing
+     the order (replicas first) is left for later; nothing else assumes it.
+   - Surge pods stay in one `<name>-surge` StatefulSet made from the node
+     template, without the node label, rather than one per surge node. They
+     are temporary and on emptyDir, so nothing is gained by splitting them.
+   - Claims are created but never changed: a `spec.storage` change is
+     reported in `StorageSynced`, as for the shared StatefulSet, until the
+     resize of phase 4.
+   - `status.workloadModel` comes with the migration (phase 3); until then
+     the spec can't change, so it would only repeat it.
+   - Node indexes come from the `hyperspike.io/node` label
+     (`cluster.Pod.Index`), not from the pod name.
+   - A PerNode Valkey `cache` and a StatefulSet-model Valkey `cache-1` in
+     the same namespace would both want StatefulSet `cache-1`. The second
+     to be created fails to apply it (it is owned by the other Valkey);
+     nothing is overwritten.
 3. Migration in both directions; the field becomes mutable.
 4. Claim resize and per-node scheduling (primaries on separate hosts and
    zones).

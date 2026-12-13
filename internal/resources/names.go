@@ -113,15 +113,37 @@ func Labels(valkey *hyperv1.Valkey) map[string]string {
 	return l
 }
 
+// The annotations the operator keeps its upgrade state in (see
+// internal/controller/upgrade.go): on the StatefulSet in the shared model,
+// and on the Valkey itself in the PerNode one.
+const (
+	OperatorAnnotation          = "hyperspike.io/operator"
+	PendingUpgradeAnnotation    = "hyperspike.io/pending-upgrade"
+	UpgradingAnnotation         = "hyperspike.io/upgrading"
+	AppliedGenerationAnnotation = "hyperspike.io/applied-generation"
+)
+
+// upgradeState reports whether k is one of the operator's upgrade
+// annotations, which describe the workload and not the pods.
+func upgradeState(k string) bool {
+	switch k {
+	case OperatorAnnotation, PendingUpgradeAnnotation, UpgradingAnnotation, AppliedGenerationAnnotation:
+		return true
+	}
+	return false
+}
+
 // annotations returns the Valkey CR's annotations, filtering out
-// applyset.kubernetes.io/* entries for the same reason as Labels.
+// applyset.kubernetes.io/* entries for the same reason as Labels, and the
+// upgrade state a PerNode Valkey carries: copied into the pod templates, it
+// would make the templates of nodes created at different times differ.
 func annotations(valkey *hyperv1.Valkey) map[string]string {
 	if len(valkey.Annotations) == 0 {
 		return nil
 	}
 	a := make(map[string]string, len(valkey.Annotations))
 	for k, v := range valkey.Annotations {
-		if strings.HasPrefix(k, "applyset.kubernetes.io/") {
+		if strings.HasPrefix(k, "applyset.kubernetes.io/") || upgradeState(k) {
 			continue
 		}
 		a[k] = v

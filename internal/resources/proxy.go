@@ -54,7 +54,7 @@ func ProxySecret(valkey *hyperv1.Valkey, password, upstream string) *corev1.Secr
 func envoyConfig(valkey *hyperv1.Valkey, password, upstream string) string {
 	endpoints := []string{}
 	for i := 0; i < int(ShardCount(valkey)); i++ {
-		host := fmt.Sprintf("%s-%d.%s-headless.%s.svc", valkey.Name, i, valkey.Name, valkey.Namespace)
+		host := fmt.Sprintf("%s.%s-headless.%s.svc", PodName(valkey, i), valkey.Name, valkey.Namespace)
 		endpoints = append(endpoints, `        - endpoint:
             address:
               socket_address:

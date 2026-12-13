@@ -54,6 +54,24 @@ func TestProxyEnvoyConfig(t *testing.T) {
 	}
 }
 
+// TestProxyEnvoyEndpoints checks the proxy reaches each shard's pod by its
+// name, in either workload model.
+func TestProxyEnvoyEndpoints(t *testing.T) {
+	for model, want := range map[hyperv1.WorkloadModel][]string{
+		"":                      {"vk-0.vk-headless.default.svc", "vk-2.vk-headless.default.svc"},
+		hyperv1.WorkloadPerNode: {"vk-0-0.vk-headless.default.svc", "vk-2-0.vk-headless.default.svc"},
+	} {
+		vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"},
+			Spec: hyperv1.ValkeySpec{Shards: 3, WorkloadModel: model}}
+		cfg := envoyConfig(vk, "pw", "pw")
+		for _, host := range want {
+			if !strings.Contains(cfg, "address: "+host+"\n") {
+				t.Errorf("model %q: no endpoint %s in\n%s", model, host, cfg)
+			}
+		}
+	}
+}
+
 // checkProxyTLS checks the proxy's certificates are loaded so Envoy can both
 // start and pick up renewals.
 func checkProxyTLS(t *testing.T, tls bool, cfg string, parsed map[string]any, data map[string][]byte) {

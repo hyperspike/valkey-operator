@@ -11,13 +11,10 @@ import (
 	"time"
 
 	valkeyClient "github.com/valkey-io/valkey-go"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
@@ -461,10 +458,9 @@ func (r *ValkeyReconciler) initPersistenceStatus(ctx context.Context, valkey *hy
 		return nil
 	}
 	desired := normalizePersistence(valkey.Spec.Persistence)
-	sts := &appsv1.StatefulSet{}
-	err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: valkey.Name}, sts)
+	st, err := r.loadWorkload(ctx, valkey)
 	switch {
-	case apierrors.IsNotFound(err):
+	case err == nil && st == nil:
 		recorded, found, err := r.persistenceFromVolumes(ctx, valkey)
 		if err != nil {
 			return err
@@ -563,6 +559,18 @@ func (r *ValkeyReconciler) persistenceFromVolumes(ctx context.Context, valkey *h
 		recorded = p
 	}
 	return recorded, true, nil
+}
+
+// volumePersistence is the record persistenceAnnotation holds for a data
+// volume a node starts on now: status.persistence, which valkey.conf
+// follows, or the valkey.conf defaults it stands for when there is none.
+func volumePersistence(valkey *hyperv1.Valkey) (string, error) {
+	p := valkey.Status.Persistence
+	if p == nil {
+		p = specFromLive(persistenceConfigFor(nil))
+	}
+	b, err := json.Marshal(p)
+	return string(b), err
 }
 
 // recordPersistenceOnVolumes records status.persistence on every data

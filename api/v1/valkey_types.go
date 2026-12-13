@@ -41,6 +41,8 @@ import (
 // +kubebuilder:validation:XValidation:rule="!has(self.restore) || !has(self.global)",message="restore does not apply to a member of a global Valkey, which syncs from the others"
 // +kubebuilder:validation:XValidation:rule="!has(self.tlsClientAuth) || !has(self.global)",message="tlsClientAuth does not apply to a member of a global Valkey"
 // +kubebuilder:validation:XValidation:rule="!has(self.tlsClientAuth) || self.tlsClientAuth.mode != 'Required' || !has(self.externalAccess) || !has(self.externalAccess.enabled) || !self.externalAccess.enabled || self.externalAccess.type != 'Proxy'",message="tlsClientAuth mode Required does not work behind the external access proxy, which presents no client certificate; use Optional"
+// +kubebuilder:validation:XValidation:rule="(has(self.workloadModel) ? self.workloadModel : 'StatefulSet') == (has(oldSelf.workloadModel) ? oldSelf.workloadModel : 'StatefulSet')",message="workloadModel cannot be changed after creation yet"
+// +kubebuilder:validation:XValidation:rule="!has(self.global) || !has(self.workloadModel) || self.workloadModel != 'PerNode'",message="workloadModel PerNode does not apply to a member of a global Valkey yet"
 type ValkeySpec struct {
 	// Image to use
 	// +optional
@@ -247,6 +249,15 @@ type ValkeySpec struct {
 	// Rollout configures how pod template changes are rolled out.
 	// +optional
 	Rollout *RolloutSpec `json:"rollout,omitempty"`
+
+	// WorkloadModel is how the nodes are run. StatefulSet, the default, runs
+	// them all in one StatefulSet named after the Valkey. PerNode runs each
+	// node in a StatefulSet of its own, <name>-<i>, whose pod is
+	// <name>-<i>-0, on a volume claim the operator creates,
+	// valkey-data-<name>-<i>. It can only be set at creation for now, and
+	// not on a member of a global Valkey.
+	// +optional
+	WorkloadModel WorkloadModel `json:"workloadModel,omitempty"`
 
 	// Global makes this Valkey a member of the ValkeyGlobal with the same
 	// name: one Valkey Cluster spanning several Kubernetes clusters. Its
@@ -900,6 +911,11 @@ type PersistenceSnapshotStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:shortName=vk
+// The StatefulSet controller labels a StatefulSet's revisions and pods with
+// <statefulset>-<hash>, a label value of at most 63 characters, so a
+// StatefulSet's name has at most 52. A PerNode node's is <name>-<i>: 47
+// leaves room for 9999 nodes.
+// +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.workloadModel) || self.spec.workloadModel != 'PerNode' || size(self.metadata.name) <= 47",message="the name of a PerNode Valkey can have at most 47 characters: its nodes' StatefulSets are <name>-<i>"
 
 // Valkey is the Schema for the valkeys API
 // +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=`.status.conditions[?(@.type=="Ready")].status`
@@ -928,3 +944,14 @@ type ValkeyList struct {
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []Valkey `json:"items"`
 }
+
+// WorkloadModel is how a Valkey's nodes are run.
+// +kubebuilder:validation:Enum=StatefulSet;PerNode
+type WorkloadModel string
+
+const (
+	// WorkloadStatefulSet runs every node in one StatefulSet.
+	WorkloadStatefulSet WorkloadModel = "StatefulSet"
+	// WorkloadPerNode runs each node in a StatefulSet of its own.
+	WorkloadPerNode WorkloadModel = "PerNode"
+)

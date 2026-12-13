@@ -141,7 +141,7 @@ type zoneEntry struct {
 	expires time.Time
 }
 
-// +kubebuilder:rbac:groups=hyperspike.io,resources=valkeys,verbs=get;list;watch
+// +kubebuilder:rbac:groups=hyperspike.io,resources=valkeys,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=hyperspike.io,resources=valkeys/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=hyperspike.io,resources=valkeys/finalizers,verbs=update
 // +kubebuilder:rbac:groups=cert-manager.io,resources=clusterissuers;issuers,verbs=get;list;watch
@@ -152,7 +152,7 @@ type zoneEntry struct {
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get
-// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;patch
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="apps",resources=statefulsets;deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
@@ -196,13 +196,21 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 // isShrinking reports whether the desired pod count is below the current one.
 func (r *ValkeyReconciler) isShrinking(ctx context.Context, valkey *hyperv1.Valkey) (bool, error) {
-	sts := &appsv1.StatefulSet{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: valkey.Name}, sts); err != nil {
-		return false, client.IgnoreNotFound(err)
+	st, err := r.loadWorkload(ctx, valkey)
+	if err != nil || st == nil {
+		return false, err
 	}
-	desired := resources.PodCount(valkey)
-	return sts.Spec.Replicas != nil && *sts.Spec.Replicas > desired, nil
+	size := st.size
+	if st.sts != nil {
+		// Hibernated: the size it wakes at (see hibernatedReplicasAnnotation).
+		size = max(size, hibernatedReplicas(st.sts))
+	}
+	return size > resources.PodCount(valkey), nil
 }
+
+// maxStatefulSetName is the longest name a StatefulSet can have for its
+// controller-revision-hash label, <name>-<hash>, to fit 63 characters.
+const maxStatefulSetName = 52
 
 func (r *ValkeyReconciler) validateValkeySpec(valkey *hyperv1.Valkey) error {
 	// The Valkey's Service and pods carry its name, so it must be a DNS-1123
@@ -219,6 +227,16 @@ func (r *ValkeyReconciler) validateValkeySpec(valkey *hyperv1.Valkey) error {
 		valkey.Spec.Shards = r.GlobalConfig.Nodes
 		if valkey.Spec.Shards < 1 {
 			return fmt.Errorf("shards must be at least 1, got %d", valkey.Spec.Shards)
+		}
+	}
+
+	if resources.PerNode(valkey) {
+		// The StatefulSet controller labels a StatefulSet's revisions and
+		// pods with <statefulset>-<hash>, at most 63 characters: the top
+		// node's StatefulSet, <name>-<i>, can have at most 52.
+		top := resources.NodeName(valkey, int(resources.PodCount(valkey))-1)
+		if len(top) > maxStatefulSetName {
+			return fmt.Errorf("StatefulSet %s of the top node is longer than %d characters: shorten the name", top, maxStatefulSetName)
 		}
 	}
 
@@ -544,7 +562,8 @@ func externalIPs(valkey *hyperv1.Valkey, svcs []corev1.Service) (map[string]stri
 		if !ok || index == "" {
 			continue
 		}
-		if _, err := strconv.Atoi(index); err != nil {
+		i, err := strconv.Atoi(index)
+		if err != nil {
 			continue
 		}
 		ingress := svc.Status.LoadBalancer.Ingress
@@ -554,7 +573,7 @@ func externalIPs(valkey *hyperv1.Valkey, svcs []corev1.Service) (map[string]stri
 		if ingress[0].IP == "" {
 			continue
 		}
-		ips[valkey.Name+"-"+index] = ingress[0].IP
+		ips[resources.PodName(valkey, i)] = ingress[0].IP
 	}
 	return ips, ""
 }

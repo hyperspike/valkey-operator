@@ -18,6 +18,7 @@ The `Hibernated` condition reports progress, and `status.ready` is false while
 hibernating. Hibernation is refused (the cluster keeps running, with a
 `HibernationRefused` event) when stopping the pods would lose the data: with
 `emptyDir` storage, with `persistentVolumeClaimRetentionPolicy.whenScaled:
-Delete`, or with persistence mode `none`.
+Delete` (except with `workloadModel: PerNode`, where scaling a node's
+StatefulSet to 0 leaves its claim), or with persistence mode `none`.
 A surge rollout under way finishes first, so no shard is left on a surge
 pod's emptyDir.

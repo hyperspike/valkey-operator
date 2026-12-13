@@ -307,7 +307,7 @@ func (r *ValkeyReconciler) servicesPhase(ctx context.Context, s *scope) (ctrl.Re
 	return ctrl.Result{}, nil
 }
 
-// workloadPhase writes the StatefulSet, and first moves the data off the pods
+// workloadPhase writes the workload, and first moves the data off the pods
 // that this takes away.
 func (r *ValkeyReconciler) workloadPhase(ctx context.Context, s *scope) (ctrl.Result, error) {
 	if err := r.upsertPodDisruptionBudget(ctx, s.valkey); err != nil {
@@ -334,7 +334,7 @@ func (r *ValkeyReconciler) workloadPhase(ctx context.Context, s *scope) (ctrl.Re
 		log.FromContext(ctx).Info("waiting to restore", "reason", wait)
 		return ctrl.Result{RequeueAfter: restoreWait}, nil
 	}
-	if err := r.upsertStatefulSet(ctx, s.valkey); err != nil {
+	if err := r.workload(s.valkey).apply(ctx, false); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := r.repairRollout(ctx, s.valkey); err != nil {
@@ -353,7 +353,7 @@ func (r *ValkeyReconciler) workloadPhase(ctx context.Context, s *scope) (ctrl.Re
 // Template changes still apply (the partition holds them); a shrink waits
 // until the rollout is done.
 func (r *ValkeyReconciler) surge(ctx context.Context, valkey *hyperv1.Valkey) (ctrl.Result, error) {
-	if err := r.reconcileStatefulSet(ctx, valkey, true); err != nil {
+	if err := r.workload(valkey).apply(ctx, true); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := r.repairRollout(ctx, valkey); err != nil {
@@ -376,7 +376,7 @@ func (r *ValkeyReconciler) surge(ctx context.Context, valkey *hyperv1.Valkey) (c
 }
 
 // drainRemovedPods moves every slot (and its keys) off the pods that a
-// smaller cluster no longer has, before the StatefulSet deletes them.
+// smaller cluster no longer has, before the workload deletes them.
 func (r *ValkeyReconciler) drainRemovedPods(ctx context.Context, valkey *hyperv1.Valkey) error {
 	shrinking, err := r.isShrinking(ctx, valkey)
 	if err != nil || !shrinking {
@@ -388,8 +388,8 @@ func (r *ValkeyReconciler) drainRemovedPods(ctx context.Context, valkey *hyperv1
 	}
 	// Still roll out unrelated changes (an image fix, say) while the drain
 	// waits, or a broken pod could block its own repair.
-	if uerr := r.reconcileStatefulSet(ctx, valkey, true); uerr != nil {
-		return fmt.Errorf("updating the StatefulSet while its pods are drained: %w", uerr)
+	if uerr := r.workload(valkey).apply(ctx, true); uerr != nil {
+		return fmt.Errorf("updating the workload while its pods are drained: %w", uerr)
 	}
 	if rerr := r.repairRollout(ctx, valkey); rerr != nil {
 		return fmt.Errorf("replacing broken pods while others are drained: %w", rerr)

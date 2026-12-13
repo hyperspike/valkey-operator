@@ -302,7 +302,7 @@ func stopWriter(cluster, pw string) (total, failed int, lost []int) {
 			acked = append(acked, i)
 		}
 	}
-	out, err := valkeyCLI(cluster+"-0", pw, b.String())
+	out, err := valkeyCLI(readyPod(cluster), pw, b.String())
 	Expect(err).NotTo(HaveOccurred(), out)
 	got := replies(out)
 	Expect(got).To(HaveLen(len(acked)), "one reply per read")
@@ -314,6 +314,46 @@ func stopWriter(cluster, pw string) (total, failed int, lost []int) {
 	GinkgoWriter.Printf("writes: %d, failed: %d, lost: %d\n%s\n", total, failed, len(lost), logs)
 	_, _ = kubectl("delete", "pod", writerPod, "--ignore-not-found", "--wait=false")
 	return total, failed, lost
+}
+
+// readyPod is one of the cluster's pods that is Ready and not going away:
+// <cluster>-0, or <cluster>-0-0 with one StatefulSet per node, or any other.
+// Right after a rollout or a scale down, the first listed may be neither.
+func readyPod(cluster string) string {
+	var name string
+	Eventually(func(g Gomega) {
+		out, err := kubectl("get", "pods", "-l", "app.kubernetes.io/instance="+cluster+",app.kubernetes.io/component=valkey",
+			"-o", "json")
+		g.Expect(err).NotTo(HaveOccurred(), out)
+		var list struct {
+			Items []struct {
+				Metadata struct {
+					Name              string  `json:"name"`
+					DeletionTimestamp *string `json:"deletionTimestamp"`
+				} `json:"metadata"`
+				Status struct {
+					Conditions []struct {
+						Type   string `json:"type"`
+						Status string `json:"status"`
+					} `json:"conditions"`
+				} `json:"status"`
+			} `json:"items"`
+		}
+		g.Expect(json.Unmarshal([]byte(out), &list)).To(Succeed())
+		for _, p := range list.Items {
+			if p.Metadata.DeletionTimestamp != nil {
+				continue
+			}
+			for _, c := range p.Status.Conditions {
+				if c.Type == "Ready" && c.Status == "True" {
+					name = p.Metadata.Name
+					return
+				}
+			}
+		}
+		g.Expect(name).NotTo(BeEmpty(), "a Ready pod of %s", cluster)
+	}, 2*time.Minute, 2*time.Second).Should(Succeed())
+	return name
 }
 
 // replies are the lines valkey-cli -c printed, without the ones that report a
@@ -400,12 +440,17 @@ func password() string {
 
 // writeKeys writes the dataset expectKeys reads back to the named CR.
 func writeKeys(name, pw string) {
+	writeKeysVia(name+"-0", pw)
+}
+
+// writeKeysVia is writeKeys through the named pod.
+func writeKeysVia(pod, pw string) {
 	By(fmt.Sprintf("writing %d keys across all shards", keyCount))
 	var b strings.Builder
 	for i := 1; i <= keyCount; i++ {
 		fmt.Fprintf(&b, "SET key:%d val:%d\n", i, i)
 	}
-	out, err := valkeyCLI(name+"-0", pw, b.String())
+	out, err := valkeyCLI(pod, pw, b.String())
 	Expect(err).NotTo(HaveOccurred(), out)
 }
 
@@ -416,12 +461,17 @@ func expectAllKeys(pw string) {
 // expectKeys checks that the named CR serves every key writeKeys wrote, and
 // every slot.
 func expectKeys(name, pw string) {
+	expectKeysVia(name+"-0", pw)
+}
+
+// expectKeysVia is expectKeys through the named pod.
+func expectKeysVia(pod, pw string) {
 	By(fmt.Sprintf("checking all %d keys are still readable", keyCount))
 	var b strings.Builder
 	for i := 1; i <= keyCount; i++ {
 		fmt.Fprintf(&b, "GET key:%d\n", i)
 	}
-	out, err := valkeyCLI(name+"-0", pw, b.String())
+	out, err := valkeyCLI(pod, pw, b.String())
 	Expect(err).NotTo(HaveOccurred(), out)
 	lines := replies(out)
 	head := out
@@ -433,7 +483,7 @@ func expectKeys(name, pw string) {
 		Expect(v).To(Equal(fmt.Sprintf("val:%d", i+1)), "key:%d", i+1)
 	}
 
-	info, err := valkeyCLI(name+"-0", pw, "", "cluster", "info")
+	info, err := valkeyCLI(pod, pw, "", "cluster", "info")
 	Expect(err).NotTo(HaveOccurred())
 	Expect(info).To(ContainSubstring("cluster_state:ok"))
 	Expect(info).To(ContainSubstring("cluster_slots_assigned:16384"))
@@ -1780,6 +1830,131 @@ spec:
 		}, 4*time.Minute, 5*time.Second).Should(Succeed())
 		_, err = kubectl("delete", "valkeyscheduledbackup", backupSchedule, "--wait=true")
 		Expect(err).NotTo(HaveOccurred())
+	})
+
+	// docs/design/per-node-workloads.md: one StatefulSet per node.
+	It("runs, rolls, scales and hibernates a PerNode cluster", Label("pr"), func() {
+		const name = "e2e-pernode"
+		Expect(apply(fmt.Sprintf(`apiVersion: hyperspike.io/v1
+kind: Valkey
+metadata:
+  name: %s
+  namespace: default
+spec:
+  nodes: 3
+  replicas: 1
+  workloadModel: PerNode
+  volumePermissions: true
+  persistentVolumeClaimRetentionPolicy:
+    whenScaled: Delete
+    whenDeleted: Delete
+`, name))).To(Succeed())
+		DeferCleanup(func() {
+			_, _ = kubectl("delete", "valkey", name, "--ignore-not-found", "--wait=true")
+		})
+		pod := func(i int) string { return fmt.Sprintf("%s-%d-0", name, i) }
+		nodeSets := func(g Gomega) []string {
+			out, err := kubectl("get", "sts", "-l", "app.kubernetes.io/instance="+name+",hyperspike.io/node", "-o", "name")
+			g.Expect(err).NotTo(HaveOccurred())
+			return utils.GetNonEmptyLines(out)
+		}
+		// waitNodes waits for the CR to be Ready on n nodes, each on its own
+		// StatefulSet with its rollout done.
+		waitNodes := func(n int) {
+			time.Sleep(5 * time.Second)
+			Eventually(func(g Gomega) {
+				ready, err := kubectl("get", "valkey", name, "-o", "jsonpath={.status.ready}")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(ready).To(Equal("true"))
+				g.Expect(nodeSets(g)).To(HaveLen(n))
+				for i := 0; i < n; i++ {
+					out, err := kubectl("get", "sts", fmt.Sprintf("%s-%d", name, i), "-o",
+						"jsonpath={.status.readyReplicas} {.status.currentRevision} {.status.updateRevision} {.spec.updateStrategy.rollingUpdate.partition}")
+					g.Expect(err).NotTo(HaveOccurred())
+					f := strings.Fields(out)
+					g.Expect(f).To(HaveLen(4), out)
+					g.Expect(f[0]).To(Equal("1"), "node %d: %s", i, out)
+					g.Expect(f[1]).To(Equal(f[2]), "node %d is still rolling", i)
+					g.Expect(f[3]).To(Equal("0"), "node %d is still held", i)
+				}
+				names, err := kubectl("get", "pods", "-l", "app.kubernetes.io/instance="+name+",app.kubernetes.io/component=valkey", "-o", "name")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(utils.GetNonEmptyLines(names)).To(HaveLen(n))
+			}, 10*time.Minute, 5*time.Second).Should(Succeed())
+		}
+
+		waitNodes(6)
+		expectNodeStatus(name, 3, 3, false)
+		for i := 0; i < 6; i++ {
+			_, err := kubectl("get", "pvc", fmt.Sprintf("valkey-data-%s-%d", name, i))
+			Expect(err).NotTo(HaveOccurred(), "node %d has no claim", i)
+		}
+		_, err := kubectl("get", "sts", name)
+		Expect(err).To(HaveOccurred(), "a shared StatefulSet was made")
+		pw := crPassword(name)
+		writeKeysVia(pod(0), pw)
+		expectClusterNodesVia := func(n int) {
+			Eventually(func(g Gomega) {
+				for i := 0; i < n; i++ {
+					nodes, err := valkeyCLI(pod(i), pw, "", "cluster", "nodes")
+					g.Expect(err).NotTo(HaveOccurred(), nodes)
+					lines := utils.GetNonEmptyLines(nodes)
+					g.Expect(lines).To(HaveLen(n), nodes)
+					for _, l := range lines {
+						g.Expect(l).NotTo(MatchRegexp(`\b(fail\??|noaddr|handshake)\b`), nodes)
+					}
+				}
+			}, 3*time.Minute, 5*time.Second).Should(Succeed())
+		}
+		expectClusterNodesVia(6)
+
+		By("rolling every node, one StatefulSet at a time")
+		startWriter(name, pw)
+		_, err = kubectl("patch", "valkey", name, "--type", "merge",
+			"-p", `{"spec":{"extraConfig":"# e2e pernode rollout\n"}}`)
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func(g Gomega) {
+			out, err := kubectl("get", "sts", "-l", "app.kubernetes.io/instance="+name+",hyperspike.io/node",
+				"-o", "jsonpath={.items[*].spec.updateStrategy.rollingUpdate.partition}")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(out).To(ContainSubstring("1"), "the new template is not held")
+		}, 2*time.Minute, time.Second).Should(Succeed())
+		waitNodes(6)
+		checkWrites(name, pw)
+		expectKeysVia(pod(0), pw)
+		expectClusterNodesVia(6)
+		expectNodeStatus(name, 3, 3, false)
+
+		By("scaling down, which removes the top nodes and their claims")
+		_, err = kubectl("patch", "valkey", name, "--type", "merge", "-p", `{"spec":{"nodes":2}}`)
+		Expect(err).NotTo(HaveOccurred())
+		waitNodes(4)
+		Eventually(func(g Gomega) {
+			for i := 4; i < 6; i++ {
+				_, err := kubectl("get", "pvc", fmt.Sprintf("valkey-data-%s-%d", name, i))
+				g.Expect(err).To(HaveOccurred(), "claim %d is kept", i)
+			}
+		}, 3*time.Minute, 5*time.Second).Should(Succeed())
+		expectKeysVia(pod(0), pw)
+		expectClusterNodesVia(4)
+
+		By("hibernating, which stops every node and keeps the claims")
+		_, err = kubectl("annotate", "valkey", name, "hyperspike.io/hibernation=on", "--overwrite")
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func(g Gomega) {
+			names, err := kubectl("get", "pods", "-l", "app.kubernetes.io/instance="+name+",app.kubernetes.io/component=valkey", "-o", "name")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(utils.GetNonEmptyLines(names)).To(BeEmpty())
+			cond, err := kubectl("get", "valkey", name, "-o", `jsonpath={.status.conditions[?(@.type=="Hibernated")].status}`)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(cond).To(Equal("True"))
+		}, 5*time.Minute, 5*time.Second).Should(Succeed())
+		_, err = kubectl("annotate", "valkey", name, "hyperspike.io/hibernation-")
+		Expect(err).NotTo(HaveOccurred())
+		waitNodes(4)
+		expectKeysVia(pod(0), pw)
+		expectClusterNodesVia(4)
+		Expect(eventReasons(name)).NotTo(ContainSubstring("FailoverTimeout"))
 	})
 
 	It("never panics", Label("pr"), func() {

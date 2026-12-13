@@ -282,11 +282,20 @@ func restoreInitContainer(valkey *hyperv1.Valkey, cfg *globalcfg.Config) corev1.
 		sc.RunAsNonRoot = nil
 	}
 	ref := corev1.LocalObjectReference{Name: RestoreName(valkey)}
+	var env []corev1.EnvVar
+	if PerNode(valkey) {
+		// Every node's pod is <name>-i-0: its shard comes from its node label,
+		// read through the downward API so that each node's template is alike.
+		env = []corev1.EnvVar{{Name: backup.EnvRestoreNode, ValueFrom: &corev1.EnvVarSource{
+			FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.labels['" + NodeLabel + "']"},
+		}}}
+	}
 	return corev1.Container{
 		Name:            "restore",
 		Image:           sidecarImage(valkey, cfg),
 		ImagePullPolicy: corev1.PullIfNotPresent,
 		Args:            []string{"restore", "--dir", dataMountPath},
+		Env:             env,
 		EnvFrom: []corev1.EnvFromSource{
 			{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: ref, Optional: ptr.To(true)}},
 			{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: ref, Optional: ptr.To(true)}},

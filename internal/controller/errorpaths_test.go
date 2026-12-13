@@ -340,7 +340,7 @@ func TestUpgradeForbiddenList(t *testing.T) {
 			return forbidden("StatefulSet", "")
 		},
 	})
-	if _, _, err := r.admitTemplate(ctx, v, sts, &sts.Spec.Template); !apierrors.IsForbidden(err) {
+	if _, _, err := r.admitTemplate(ctx, v, liveStatefulSet(sts), &sts.Spec.Template); !apierrors.IsForbidden(err) {
 		t.Errorf("err = %v, want Forbidden", err)
 	}
 }

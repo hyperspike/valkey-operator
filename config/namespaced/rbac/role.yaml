@@ -25,6 +25,8 @@ rules:
   resources:
   - persistentvolumeclaims
   verbs:
+  - create
+  - delete
   - get
   - list
   - patch
@@ -129,10 +131,18 @@ rules:
   - hyperspike.io
   resources:
   - valkeyglobals
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - hyperspike.io
+  resources:
   - valkeys
   verbs:
   - get
   - list
+  - patch
   - watch
 - apiGroups:
   - hyperspike.io

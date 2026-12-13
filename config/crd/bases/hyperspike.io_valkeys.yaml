@@ -2799,6 +2799,18 @@ spec:
                   Pod Security Standard. Most volumes don't need it: the pods set fsGroup,
                   which makes the volume writable for the valkey user.
                 type: boolean
+              workloadModel:
+                description: |-
+                  WorkloadModel is how the nodes are run. StatefulSet, the default, runs
+                  them all in one StatefulSet named after the Valkey. PerNode runs each
+                  node in a StatefulSet of its own, <name>-<i>, whose pod is
+                  <name>-<i>-0, on a volume claim the operator creates,
+                  valkey-data-<name>-<i>. It can only be set at creation for now, and
+                  not on a member of a global Valkey.
+                enum:
+                - StatefulSet
+                - PerNode
+                type: string
             type: object
             x-kubernetes-validations:
             - message: extraConfig must not set save, appendonly or appendfsync when
@@ -2840,6 +2852,13 @@ spec:
               rule: '!has(self.tlsClientAuth) || self.tlsClientAuth.mode != ''Required''
                 || !has(self.externalAccess) || !has(self.externalAccess.enabled)
                 || !self.externalAccess.enabled || self.externalAccess.type != ''Proxy'''
+            - message: workloadModel cannot be changed after creation yet
+              rule: '(has(self.workloadModel) ? self.workloadModel : ''StatefulSet'')
+                == (has(oldSelf.workloadModel) ? oldSelf.workloadModel : ''StatefulSet'')'
+            - message: workloadModel PerNode does not apply to a member of a global
+                Valkey yet
+              rule: '!has(self.global) || !has(self.workloadModel) || self.workloadModel
+                != ''PerNode'''
           status:
             description: ValkeyStatus defines the observed state of Valkey
             properties:
@@ -3200,6 +3219,11 @@ spec:
                 type: object
             type: object
         type: object
+        x-kubernetes-validations:
+        - message: 'the name of a PerNode Valkey can have at most 47 characters: its
+            nodes'' StatefulSets are <name>-<i>'
+          rule: '!has(self.spec) || !has(self.spec.workloadModel) || self.spec.workloadModel
+            != ''PerNode'' || size(self.metadata.name) <= 47'
     served: true
     storage: true
     subresources:

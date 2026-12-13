@@ -29,7 +29,10 @@ import (
 // Pod is a pod to observe.
 type Pod struct {
 	Name, IP, Host, Zone string
-	Terminating          bool
+	// Index is the node's index in its Valkey: the StatefulSet ordinal, or
+	// the node label of a PerNode pod.
+	Index       int
+	Terminating bool
 }
 
 // Dialer returns a connection to the server at addr.
@@ -47,16 +50,11 @@ type Snapshot struct {
 }
 
 // Observe asks every pod, all at once, what it knows. A pod that has no
-// address yet or doesn't answer is in the snapshot unconnected; the only
-// error is a pod that isn't a StatefulSet's.
+// address yet or doesn't answer is in the snapshot unconnected.
 func Observe(ctx context.Context, pods []Pod, port int, standalone bool, dial Dialer) (*Snapshot, error) {
 	s := &Snapshot{Standalone: standalone, Nodes: make([]*Node, 0, len(pods))}
 	for _, p := range pods {
-		idx, err := PodIndex(p.Name)
-		if err != nil {
-			return nil, err
-		}
-		s.Nodes = append(s.Nodes, &Node{Name: p.Name, Index: idx, IP: p.IP, Port: port,
+		s.Nodes = append(s.Nodes, &Node{Name: p.Name, Index: p.Index, IP: p.IP, Port: port,
 			Host: p.Host, Zone: p.Zone, Terminating: p.Terminating})
 	}
 	slices.SortFunc(s.Nodes, func(a, b *Node) int { return cmp.Compare(a.Index, b.Index) })
