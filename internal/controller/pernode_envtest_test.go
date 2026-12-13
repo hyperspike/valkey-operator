@@ -278,6 +278,59 @@ var _ = Describe("The PerNode workload", func() {
 			"the shape of the live template, not of the spec")
 	})
 
+	It("rolls podMetadata onto the nodes, and keeps its upgrade state off them", func() {
+		valkey := create("vk-pernode-meta", hyperspikeiov1.ValkeySpec{Shards: 1, AnonymousAuth: true,
+			WorkloadModel: hyperspikeiov1.WorkloadPerNode})
+		w := r().workload(valkey)
+		Expect(w.apply(ctx, false)).To(Succeed())
+		// The upgrade state is on the Valkey, and so in what its pod
+		// templates are made from.
+		Expect(valkey.Annotations).To(HaveKey(operatorAnnotation))
+
+		// The new labels and annotations are applied with the rollout they
+		// cause: a mesh reads them when the pod is made.
+		valkey.Spec.PodMetadata = &hyperspikeiov1.PodMetadata{
+			Labels:      map[string]string{"mesh": "on"},
+			Annotations: map[string]string{"sidecar.istio.io/inject": "true"}}
+		Expect(w.apply(ctx, false)).To(Succeed())
+		sts := node(valkey, 0)
+		Expect(sts.Spec.Template.Labels).To(HaveKeyWithValue("mesh", "on"))
+		Expect(sts.Spec.Template.Annotations).To(HaveKeyWithValue("sidecar.istio.io/inject", "true"))
+		Expect(sts.Spec.Template.Annotations).To(HaveKey(resources.PodMetadataHashAnnotation))
+		for _, k := range upgradeAnnotations {
+			Expect(sts.Spec.Template.Annotations).NotTo(HaveKey(k))
+		}
+
+		// A label of the Valkey's own is no reason to restart the pod: it
+		// goes on the StatefulSet, and waits for a rollout to reach the pod.
+		valkey.Labels = map[string]string{"team": "a"}
+		Expect(w.apply(ctx, false)).To(Succeed())
+		after := node(valkey, 0)
+		Expect(after.Labels).To(HaveKeyWithValue("team", "a"))
+		Expect(after.Spec.Template).To(Equal(sts.Spec.Template))
+	})
+
+	It("records on the claims it makes the persistence their pods start in", func() {
+		valkey := create("vk-pernode-record", hyperspikeiov1.ValkeySpec{Shards: 1,
+			WorkloadModel: hyperspikeiov1.WorkloadPerNode})
+		Expect(r().workload(valkey).apply(ctx, false)).To(Succeed())
+		pvc := &corev1.PersistentVolumeClaim{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: "default", Name: "valkey-data-vk-pernode-record-0"}, pvc)).To(Succeed())
+		Expect(pvc.Annotations).To(HaveKey(persistenceAnnotation))
+
+		// With no StatefulSet left (a create that failed after the claims),
+		// spec.persistence finds the mode they were made in, the default.
+		Expect(k8sClient.Delete(ctx, node(valkey, 0))).To(Succeed())
+		Eventually(func() *workloadState {
+			st, err := r().loadWorkload(ctx, valkey)
+			Expect(err).NotTo(HaveOccurred())
+			return st
+		}).Should(BeNil())
+		valkey.Spec.Persistence = &hyperspikeiov1.PersistenceSpec{Mode: hyperspikeiov1.PersistenceAOF}
+		Expect(r().initPersistenceStatus(ctx, valkey)).To(Succeed())
+		Expect(valkey.Status.Persistence).To(Equal(normalizePersistence(&hyperspikeiov1.PersistenceSpec{Mode: hyperspikeiov1.PersistenceRDB})))
+	})
+
 	It("makes no claims on emptyDir", func() {
 		valkey := create("vk-pernode-empty", hyperspikeiov1.ValkeySpec{Shards: 1,
 			WorkloadModel: hyperspikeiov1.WorkloadPerNode, EmptyDir: &corev1.EmptyDirVolumeSource{}})

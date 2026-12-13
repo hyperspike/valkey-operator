@@ -561,6 +561,18 @@ func (r *ValkeyReconciler) persistenceFromVolumes(ctx context.Context, valkey *h
 	return recorded, true, nil
 }
 
+// volumePersistence is the record persistenceAnnotation holds for a data
+// volume a node starts on now: status.persistence, which valkey.conf
+// follows, or the valkey.conf defaults it stands for when there is none.
+func volumePersistence(valkey *hyperv1.Valkey) (string, error) {
+	p := valkey.Status.Persistence
+	if p == nil {
+		p = specFromLive(persistenceConfigFor(nil))
+	}
+	b, err := json.Marshal(p)
+	return string(b), err
+}
+
 // recordPersistenceOnVolumes records status.persistence on every data
 // volume.
 func (r *ValkeyReconciler) recordPersistenceOnVolumes(ctx context.Context, valkey *hyperv1.Valkey) error {

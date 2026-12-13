@@ -460,7 +460,7 @@ func (r *ValkeyReconciler) checkStorageSpec(ctx context.Context, valkey *hyperv1
 	// ones (copied onto the desired StatefulSet) and carry on, so the rest of
 	// the spec and cluster initialization still go through; report the
 	// difference in a status condition instead of failing the reconcile.
-	r.setStorageCondition(ctx, valkey, currentPVCSpec, definedPVCSpec)
+	r.setStorageCondition(ctx, valkey, currentPVCSpec, definedPVCSpec, templateTarget(valkey))
 	return nil
 }
 
@@ -525,34 +525,55 @@ func (r *ValkeyReconciler) setRetentionPolicyCondition(valkey *hyperv1.Valkey, a
 }
 
 // ConditionStorageSynced reports whether spec.storage matches the
-// StatefulSet's volume claim template.
+// StatefulSet's volume claim template, or in the PerNode model the nodes'
+// data claims.
 const ConditionStorageSynced = "StorageSynced"
 
-// setStorageCondition records whether spec.storage matches the StatefulSet's
-// (immutable) volume claim template. The event and log line are emitted only
-// when the condition changes, not on every reconcile.
-func (r *ValkeyReconciler) setStorageCondition(ctx context.Context, valkey *hyperv1.Valkey, current, defined corev1.PersistentVolumeClaimSpec) {
+// storageTarget is what spec.storage is compared with, as setStorageCondition
+// words it.
+type storageTarget struct {
+	// matches is the condition's message when spec.storage matches.
+	matches string
+	// reason is the condition's reason when it doesn't.
+	reason string
+	// differs is the condition's message when it doesn't, and event the
+	// Warning event's.
+	differs, event string
+}
+
+// templateTarget is the shared StatefulSet's volume claim template.
+func templateTarget(valkey *hyperv1.Valkey) storageTarget {
+	return storageTarget{
+		matches: "spec.storage matches the StatefulSet's volume claim template",
+		reason:  "VolumeClaimTemplateImmutable",
+		differs: "spec.storage differs from the StatefulSet's volume claim template, which cannot be changed; the existing storage is kept",
+		event: fmt.Sprintf("spec.storage differs from StatefulSet %s/%s; volume claim templates are immutable, so the existing storage is kept (see operator logs for the diff)",
+			valkey.Namespace, valkey.Name),
+	}
+}
+
+// setStorageCondition records whether spec.storage matches target, which
+// isn't changed. The event and log line are emitted only when the condition
+// changes, not on every reconcile.
+func (r *ValkeyReconciler) setStorageCondition(ctx context.Context, valkey *hyperv1.Valkey, current, defined corev1.PersistentVolumeClaimSpec, target storageTarget) {
 	cond := metav1.Condition{
 		Type:               ConditionStorageSynced,
 		Status:             metav1.ConditionTrue,
 		Reason:             "Matches",
-		Message:            "spec.storage matches the StatefulSet's volume claim template",
+		Message:            target.matches,
 		ObservedGeneration: valkey.Generation,
 	}
 	inSync := cmp.Equal(current, defined)
 	if !inSync {
 		cond.Status = metav1.ConditionFalse
-		cond.Reason = "VolumeClaimTemplateImmutable"
-		cond.Message = "spec.storage differs from the StatefulSet's volume claim template, which cannot be changed; the existing storage is kept"
+		cond.Reason = target.reason
+		cond.Message = target.differs
 	}
 	if !meta.SetStatusCondition(&valkey.Status.Conditions, cond) {
 		return
 	}
 	if !inSync {
-		log.FromContext(ctx).Info("storage spec differs from the statefulset's volume claim template, which cannot be changed; keeping the existing storage",
-			"diff", cmp.Diff(current, defined))
-		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "StorageSpecChanged", "Reconcile", "%s",
-			fmt.Sprintf("spec.storage differs from StatefulSet %s/%s; volume claim templates are immutable, so the existing storage is kept (see operator logs for the diff)",
-				valkey.Namespace, valkey.Name))
+		log.FromContext(ctx).Info(target.differs, "diff", cmp.Diff(current, defined))
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "StorageSpecChanged", "Reconcile", "%s", target.event)
 	}
 }

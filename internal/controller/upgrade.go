@@ -46,16 +46,16 @@ import (
 const (
 	// operatorAnnotation is the operator (see operatorID) the pod template
 	// is from.
-	operatorAnnotation = "hyperspike.io/operator"
+	operatorAnnotation = resources.OperatorAnnotation
 	// pendingUpgradeAnnotation is the operator and the hash of the pod
 	// template that waits for a place. A template with another hash is one
 	// the user changed since.
-	pendingUpgradeAnnotation = "hyperspike.io/pending-upgrade"
+	pendingUpgradeAnnotation = resources.PendingUpgradeAnnotation
 	// upgradingAnnotation marks a StatefulSet that holds a place.
-	upgradingAnnotation = "hyperspike.io/upgrading"
+	upgradingAnnotation = resources.UpgradingAnnotation
 	// appliedGenerationAnnotation is the Valkey generation the pod template
 	// was last applied for. A Valkey at another one was edited since.
-	appliedGenerationAnnotation = "hyperspike.io/applied-generation"
+	appliedGenerationAnnotation = resources.AppliedGenerationAnnotation
 )
 
 // ConditionUpgradePending is True while a change of the operator's own to the

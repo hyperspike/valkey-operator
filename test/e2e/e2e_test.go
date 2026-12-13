@@ -302,12 +302,7 @@ func stopWriter(cluster, pw string) (total, failed int, lost []int) {
 			acked = append(acked, i)
 		}
 	}
-	// Through any of its pods: <cluster>-0, or <cluster>-0-0 with one
-	// StatefulSet per node.
-	pod, err := kubectl("get", "pods", "-l", "app.kubernetes.io/instance="+cluster+",app.kubernetes.io/component=valkey",
-		"-o", "jsonpath={.items[0].metadata.name}")
-	Expect(err).NotTo(HaveOccurred(), pod)
-	out, err := valkeyCLI(strings.TrimSpace(pod), pw, b.String())
+	out, err := valkeyCLI(readyPod(cluster), pw, b.String())
 	Expect(err).NotTo(HaveOccurred(), out)
 	got := replies(out)
 	Expect(got).To(HaveLen(len(acked)), "one reply per read")
@@ -319,6 +314,46 @@ func stopWriter(cluster, pw string) (total, failed int, lost []int) {
 	GinkgoWriter.Printf("writes: %d, failed: %d, lost: %d\n%s\n", total, failed, len(lost), logs)
 	_, _ = kubectl("delete", "pod", writerPod, "--ignore-not-found", "--wait=false")
 	return total, failed, lost
+}
+
+// readyPod is one of the cluster's pods that is Ready and not going away:
+// <cluster>-0, or <cluster>-0-0 with one StatefulSet per node, or any other.
+// Right after a rollout or a scale down, the first listed may be neither.
+func readyPod(cluster string) string {
+	var name string
+	Eventually(func(g Gomega) {
+		out, err := kubectl("get", "pods", "-l", "app.kubernetes.io/instance="+cluster+",app.kubernetes.io/component=valkey",
+			"-o", "json")
+		g.Expect(err).NotTo(HaveOccurred(), out)
+		var list struct {
+			Items []struct {
+				Metadata struct {
+					Name              string  `json:"name"`
+					DeletionTimestamp *string `json:"deletionTimestamp"`
+				} `json:"metadata"`
+				Status struct {
+					Conditions []struct {
+						Type   string `json:"type"`
+						Status string `json:"status"`
+					} `json:"conditions"`
+				} `json:"status"`
+			} `json:"items"`
+		}
+		g.Expect(json.Unmarshal([]byte(out), &list)).To(Succeed())
+		for _, p := range list.Items {
+			if p.Metadata.DeletionTimestamp != nil {
+				continue
+			}
+			for _, c := range p.Status.Conditions {
+				if c.Type == "Ready" && c.Status == "True" {
+					name = p.Metadata.Name
+					return
+				}
+			}
+		}
+		g.Expect(name).NotTo(BeEmpty(), "a Ready pod of %s", cluster)
+	}, 2*time.Minute, 2*time.Second).Should(Succeed())
+	return name
 }
 
 // replies are the lines valkey-cli -c printed, without the ones that report a

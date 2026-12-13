@@ -254,8 +254,12 @@ type nodePlan struct {
 	idx      int
 	existing *appsv1.StatefulSet
 	desired  *appsv1.StatefulSet
-	// stored is desired as the API server would store it, with its defaults:
-	// what to compare existing with.
+	// quiet is the desired pod template without what restarts no pod (see
+	// quietTemplate): what admitTemplate hashes, as for the shared
+	// StatefulSet.
+	quiet *corev1.PodTemplateSpec
+	// stored is the quiet StatefulSet as the API server would store it, with
+	// its defaults: what to compare existing with.
 	stored *appsv1.StatefulSet
 	// changes is true when the desired pod template restarts the pod.
 	changes bool
@@ -350,7 +354,7 @@ func (w *perNodeWorkload) admit(ctx context.Context, st *workloadState, plans []
 	case slices.ContainsFunc(plans, func(p *nodePlan) bool { return p.changes }):
 		// Node 0's template, whichever nodes have a StatefulSet: the pending
 		// upgrade's hash must not change because one is missing for a while.
-		desired := retarget(valkey, &plans[0].desired.Spec.Template, 0)
+		desired := retarget(valkey, plans[0].quiet, 0)
 		ann, wait, err := r.admitTemplate(ctx, valkey, w.live(st), &desired)
 		took := err == nil && ann[upgradingAnnotation] != "" && valkey.Annotations[upgradingAnnotation] == ""
 		return ann, wait, took, err
@@ -524,17 +528,26 @@ func (w *perNodeWorkload) plan(ctx context.Context, shared, existing *appsv1.Sta
 	sts.Spec.Selector = existing.Spec.Selector
 	keepLiveConfigHash(valkey, existing, sts)
 	setUserConfigShape(sts, resources.UserConfigShape(valkey))
-	sts.Spec.Template = *quietTemplate(valkey, &existing.Spec.Template, &sts.Spec.Template)
 	sts.Spec.UpdateStrategy = liveStrategy(valkey, existing)
-	stored, err := r.dryRunApply(ctx, existing, sts)
+	// As reconcileStatefulSet: what is already there, as far as restarting
+	// the pod goes. Anything left that the dry run changes in the template
+	// is a reason to, and then the whole new template is applied, with the
+	// labels and annotations that wait for a rollout.
+	quiet := sts.DeepCopy()
+	quiet.Spec.Template = *quietTemplate(valkey, &existing.Spec.Template, &sts.Spec.Template)
+	stored, err := r.dryRunApply(ctx, existing, quiet)
 	if err != nil {
 		return nil, err
 	}
 	if err := r.checkModuleVolumes(valkey, &stored.Spec.Template.Spec); err != nil {
 		return nil, err
 	}
-	return &nodePlan{idx: idx, existing: existing, desired: sts, stored: stored,
-		changes: !equality.Semantic.DeepEqual(stored.Spec.Template, existing.Spec.Template)}, nil
+	p := &nodePlan{idx: idx, existing: existing, desired: quiet, quiet: &quiet.Spec.Template, stored: stored,
+		changes: !equality.Semantic.DeepEqual(stored.Spec.Template, existing.Spec.Template)}
+	if p.changes {
+		p.desired = sts
+	}
+	return p, nil
 }
 
 // applyClaims makes the data claims of nodes 0 to want-1 that don't exist,
@@ -546,6 +559,10 @@ func (w *perNodeWorkload) applyClaims(ctx context.Context, want int) error {
 		return nil
 	}
 	owned := w.claimsOwned()
+	record, err := volumePersistence(valkey)
+	if err != nil {
+		return err
+	}
 	for i := 0; i < want; i++ {
 		pvc := resources.NodeClaim(valkey, i)
 		live := &corev1.PersistentVolumeClaim{}
@@ -567,6 +584,14 @@ func (w *perNodeWorkload) applyClaims(ctx context.Context, want int) error {
 				return err
 			}
 		}
+		// The mode its pod starts in, as recordPersistenceOnVolumes would
+		// write it: without one, initPersistenceStatus would take a claim
+		// made before any StatefulSet (one whose create failed) for data an
+		// operator without the record wrote.
+		if pvc.Annotations == nil {
+			pvc.Annotations = map[string]string{}
+		}
+		pvc.Annotations[persistenceAnnotation] = record
 		if err := r.Create(ctx, pvc); err != nil && !apierrors.IsAlreadyExists(err) {
 			return fmt.Errorf("creating claim %s: %w", pvc.Name, err)
 		}
@@ -688,6 +713,7 @@ func (w *perNodeWorkload) checkClaims(ctx context.Context, want int) {
 		return
 	}
 	var cur, def corev1.PersistentVolumeClaimSpec
+	var name string
 	found := false
 	for i := 0; i < want; i++ {
 		live := &corev1.PersistentVolumeClaim{}
@@ -701,14 +727,20 @@ func (w *perNodeWorkload) checkClaims(ctx context.Context, want int) {
 			d.StorageClassName = c.StorageClassName
 		}
 		if !found || !equality.Semantic.DeepEqual(c, d) {
-			cur, def, found = c, d, true
+			cur, def, name, found = c, d, live.Name, true
 		}
 		if !equality.Semantic.DeepEqual(c, d) {
 			break
 		}
 	}
 	if found {
-		r.setStorageCondition(ctx, valkey, cur, def)
+		r.setStorageCondition(ctx, valkey, cur, def, storageTarget{
+			matches: "spec.storage matches the nodes' data claims",
+			reason:  "ClaimNotResized",
+			differs: fmt.Sprintf("spec.storage differs from data claim %s, which is not resized yet; the existing storage is kept", name),
+			event: fmt.Sprintf("spec.storage differs from data claim %s/%s; node claims are not resized yet, so the existing storage is kept (see operator logs for the diff)",
+				valkey.Namespace, name),
+		})
 	}
 }
 
