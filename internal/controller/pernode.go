@@ -30,8 +30,10 @@ import (
 // template back from a node with that StatefulSet's partition, and releases
 // it by lowering the partition to 0: the same mechanism as the shared
 // StatefulSet's, one node at a time. Nodes are held and released from the
-// top, as in the shared model, so the held ones are always nodes 0 to
-// partition-1 and the rollout code reads both models alike.
+// top, as in the shared model, so the held ones are nodes 0 to partition-1
+// and the rollout code reads both models alike. Each node's released is still
+// that of its own StatefulSet: one remade during a rollout (see createNodes)
+// may be released below a held one.
 //
 // The operator makes each node's data claim, and deletes it on a scale-down
 // when spec.persistentVolumeClaimRetentionPolicy.whenScaled is Delete. With
@@ -99,7 +101,7 @@ func perNodeState(sets []*appsv1.StatefulSet, pods []corev1.Pod) *workloadState 
 			continue
 		}
 		top = i
-		if p := ptr.Deref(set.Spec.UpdateStrategy.RollingUpdate, appsv1.RollingUpdateStatefulSetStrategy{}).Partition; ptr.Deref(p, 0) > 0 {
+		if rolloutHeld(set) {
 			st.partition = i + 1
 		}
 		st.settling = st.settling || set.Status.ObservedGeneration < set.Generation
@@ -119,7 +121,9 @@ func perNodeState(sets []*appsv1.StatefulSet, pods []corev1.Pod) *workloadState 
 		}
 	}
 	for i := range st.nodes {
-		st.nodes[i].released = i >= st.partition
+		// A node without a StatefulSet is made released (createNodes), unless
+		// a rollout holds the nodes above it.
+		st.nodes[i].released = nodeReleased(st.nodes[i].set, i, st.partition)
 	}
 	for i := range pods {
 		pod := &pods[i]
@@ -132,7 +136,7 @@ func perNodeState(sets []*appsv1.StatefulSet, pods []corev1.Pod) *workloadState 
 		if idx < len(st.nodes) {
 			set = st.nodes[idx].set
 		}
-		node := workloadNode{index: idx, pod: pod, set: set, released: idx >= st.partition}
+		node := workloadNode{index: idx, pod: pod, set: set, released: nodeReleased(set, idx, st.partition)}
 		if set != nil {
 			node.updated = set.Status.UpdateRevision != "" && podRevision(pod) == set.Status.UpdateRevision
 			node.current = podRevision(pod) == set.Status.CurrentRevision
@@ -145,6 +149,16 @@ func perNodeState(sets []*appsv1.StatefulSet, pods []corev1.Pod) *workloadState 
 	}
 	st.stopped = st.scale == 0 && st.running == 0
 	return st
+}
+
+// nodeReleased reports whether a pod made for node idx gets the latest
+// template: as its StatefulSet's partition says, or, without one, as
+// createNodes would make it.
+func nodeReleased(set *appsv1.StatefulSet, idx, partition int) bool {
+	if set == nil {
+		return idx >= partition
+	}
+	return !rolloutHeld(set)
 }
 
 // topSet is the StatefulSet of the highest node that has one, whose pod
@@ -297,7 +311,7 @@ func (w *perNodeWorkload) apply(ctx context.Context, holdReplicas bool) error {
 	}
 	r.setModuleImageCondition(valkey, true)
 	r.setUpgradePending(valkey, wait)
-	w.checkClaims(ctx)
+	w.checkClaims(ctx, want)
 	w.record(ctx, shared, st, plans, ann, wait, created > 0, want)
 	return nil
 }
@@ -334,7 +348,10 @@ func (w *perNodeWorkload) admit(ctx context.Context, st *workloadState, plans []
 		// Nothing runs yet: every node is made on this operator's template.
 		return r.appliedAnnotations(valkey), "", false, nil
 	case slices.ContainsFunc(plans, func(p *nodePlan) bool { return p.changes }):
-		ann, wait, err := r.admitTemplate(ctx, valkey, w.live(st), &plans[0].desired.Spec.Template)
+		// Node 0's template, whichever nodes have a StatefulSet: the pending
+		// upgrade's hash must not change because one is missing for a while.
+		desired := retarget(valkey, &plans[0].desired.Spec.Template, 0)
+		ann, wait, err := r.admitTemplate(ctx, valkey, w.live(st), &desired)
 		took := err == nil && ann[upgradingAnnotation] != "" && valkey.Annotations[upgradingAnnotation] == ""
 		return ann, wait, took, err
 	default:
@@ -416,8 +433,12 @@ func setStoredPartition(stored *appsv1.StatefulSet, s appsv1.StatefulSetUpdateSt
 }
 
 // createNodes makes the StatefulSets of the nodes below want that have
-// none, released: on the latest template, or the live one while an upgrade
-// waits. It returns how many it made.
+// none: on the latest template, or the live one while an upgrade waits. One
+// below a held rollout's partition is made held too, so the rollout still
+// hands its shard over before it releases the node: a pod the StatefulSet
+// adopts (one orphaned when its StatefulSet went) is kept as it is, and a new
+// one starts on the latest template, as the old one isn't at hand. Others are
+// made released. It returns how many it made.
 func (w *perNodeWorkload) createNodes(ctx context.Context, shared *appsv1.StatefulSet, st *workloadState, want int, wait string) (int, error) {
 	r, valkey := w.r, w.valkey
 	created := 0
@@ -436,6 +457,9 @@ func (w *perNodeWorkload) createNodes(ctx context.Context, shared *appsv1.Statef
 			setUserConfigShape(sts, resources.UserConfigShape(valkey))
 		}
 		sts.Spec.UpdateStrategy = partitioned(0)
+		if st != nil && i < st.partition && gatedRollout(valkey) {
+			sts.Spec.UpdateStrategy = partitioned(1)
+		}
 		if resources.HasModuleImage(valkey) {
 			// Ask first whether the server keeps the module image volumes:
 			// once the StatefulSet is there, its pod is on its way.
@@ -478,7 +502,8 @@ func (w *perNodeWorkload) record(ctx context.Context, shared *appsv1.StatefulSet
 	t.upgrading = ann[upgradingAnnotation] != ""
 	roll := int32(0)
 	for _, p := range plans {
-		if p.idx < want && (p.changes && wait == "" || !st.nodes[p.idx].updated) {
+		// As podsToRoll: the pods there are, not the nodes still without one.
+		if p.idx < want && st.nodes[p.idx].pod != nil && (p.changes && wait == "" || !st.nodes[p.idx].updated) {
 			roll++
 		}
 	}
@@ -523,7 +548,14 @@ func (w *perNodeWorkload) applyClaims(ctx context.Context, want int) error {
 	owned := w.claimsOwned()
 	for i := 0; i < want; i++ {
 		pvc := resources.NodeClaim(valkey, i)
-		err := r.Get(ctx, client.ObjectKeyFromObject(pvc), &corev1.PersistentVolumeClaim{})
+		live := &corev1.PersistentVolumeClaim{}
+		err := r.Get(ctx, client.ObjectKeyFromObject(pvc), live)
+		if err == nil && live.DeletionTimestamp != nil {
+			// A scale down's, whose pod is still going. The node's new pod
+			// can't start on it: it is made anew once it is gone.
+			log.FromContext(ctx).Info("data claim is still being deleted", "claim", pvc.Name)
+			continue
+		}
 		if err == nil {
 			continue
 		}
@@ -611,36 +643,73 @@ func (w *perNodeWorkload) removeNodes(ctx context.Context, st *workloadState, wa
 		sessionFrom(ctx).changed()
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Removed", "ScaleDown", "%s",
 			fmt.Sprintf("StatefulSet %s/%s is removed", valkey.Namespace, node.set.Name))
-		if p := resources.RetentionPolicy(valkey); p == nil || p.WhenScaled != appsv1.DeletePersistentVolumeClaimRetentionPolicyType {
+	}
+	return w.removeClaims(ctx, want)
+}
+
+// removeClaims deletes, with whenScaled Delete, the claims of nodes want and
+// above. It looks for them all, not only for those of the StatefulSets
+// removeNodes deleted this time: a claim whose delete failed after its
+// StatefulSet's would otherwise stay, and a later scale up would mount its
+// old data. The pod of one still running keeps it until it is gone.
+func (w *perNodeWorkload) removeClaims(ctx context.Context, want int) error {
+	r, valkey := w.r, w.valkey
+	if p := resources.RetentionPolicy(valkey); valkey.Spec.EmptyDir != nil || p == nil ||
+		p.WhenScaled != appsv1.DeletePersistentVolumeClaimRetentionPolicyType {
+		return nil
+	}
+	claims := &corev1.PersistentVolumeClaimList{}
+	if err := r.List(ctx, claims, client.InNamespace(valkey.Namespace),
+		client.MatchingLabels(resources.SelectorLabels(valkey)), client.HasLabels{resources.NodeLabel}); err != nil {
+		return fmt.Errorf("listing the data claims: %w", err)
+	}
+	for i := range claims.Items {
+		pvc := &claims.Items[i]
+		idx, err := strconv.Atoi(pvc.Labels[resources.NodeLabel])
+		if err != nil || idx < want || pvc.Name != resources.DataClaimName(valkey, idx) || pvc.DeletionTimestamp != nil {
 			continue
 		}
-		pvc := resources.NodeClaim(valkey, node.index)
-		if err := r.Delete(ctx, pvc); client.IgnoreNotFound(err) != nil {
+		if err := r.Delete(ctx, pvc, client.Preconditions{UID: &pvc.UID}); client.IgnoreNotFound(err) != nil {
 			return fmt.Errorf("removing claim %s: %w", pvc.Name, err)
 		}
+		log.FromContext(ctx).Info("removed data claim", "claim", pvc.Name)
 	}
 	return nil
 }
 
-// checkClaims reports in StorageSynced whether node 0's claim is what
-// spec.storage asks for. A claim is never changed yet: a resize comes later
+// checkClaims reports in StorageSynced whether the claims of nodes 0 to
+// want-1 are what spec.storage asks for: the first that isn't, if any. They
+// can differ, as one made after spec.storage changed is made as it says. A
+// claim is never changed yet: a resize comes later
 // (docs/design/per-node-workloads.md).
-func (w *perNodeWorkload) checkClaims(ctx context.Context) {
+func (w *perNodeWorkload) checkClaims(ctx context.Context, want int) {
 	r, valkey := w.r, w.valkey
 	if valkey.Spec.EmptyDir != nil {
 		return
 	}
-	live := &corev1.PersistentVolumeClaim{}
-	want := resources.NodeClaim(valkey, 0)
-	if err := r.Get(ctx, client.ObjectKeyFromObject(want), live); err != nil {
-		return
+	var cur, def corev1.PersistentVolumeClaimSpec
+	found := false
+	for i := 0; i < want; i++ {
+		live := &corev1.PersistentVolumeClaim{}
+		desired := resources.NodeClaim(valkey, i)
+		if err := r.Get(ctx, client.ObjectKeyFromObject(desired), live); err != nil {
+			continue
+		}
+		c, d := claimShape(&live.Spec), claimShape(&desired.Spec)
+		if d.StorageClassName == nil {
+			// The API server fills in the default class.
+			d.StorageClassName = c.StorageClassName
+		}
+		if !found || !equality.Semantic.DeepEqual(c, d) {
+			cur, def, found = c, d, true
+		}
+		if !equality.Semantic.DeepEqual(c, d) {
+			break
+		}
 	}
-	cur, def := claimShape(&live.Spec), claimShape(&want.Spec)
-	if def.StorageClassName == nil {
-		// The API server fills in the default class.
-		def.StorageClassName = cur.StorageClassName
+	if found {
+		r.setStorageCondition(ctx, valkey, cur, def)
 	}
-	r.setStorageCondition(ctx, valkey, cur, def)
 }
 
 // claimShape is the part of a claim's spec that spec.storage sets.

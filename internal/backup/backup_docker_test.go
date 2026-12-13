@@ -135,14 +135,14 @@ func TestBackupRestoreDocker(t *testing.T) { // nolint:gocyclo
 					t.Fatal(err)
 				}
 				pod := "restored-0"
-				msg, err := Restore(ctx, store, `["`+key+`"]`, pod, dir)
+				msg, err := Restore(ctx, store, `["`+key+`"]`, pod, "", dir)
 				if err != nil || !strings.HasPrefix(msg, "restored shard 0") {
 					t.Fatalf("restore: %q, %v", msg, err)
 				}
-				if msg, _ := Restore(ctx, store, `["`+key+`"]`, pod, dir); !strings.Contains(msg, "already has") {
+				if msg, _ := Restore(ctx, store, `["`+key+`"]`, pod, "", dir); !strings.Contains(msg, "already has") {
 					t.Fatalf("restored over existing data: %q", msg)
 				}
-				if msg, _ := Restore(ctx, store, `["`+key+`"]`, "restored-1", t.TempDir()); !strings.Contains(msg, "starts empty") {
+				if msg, _ := Restore(ctx, store, `["`+key+`"]`, "restored-1", "", t.TempDir()); !strings.Contains(msg, "starts empty") {
 					t.Fatalf("pod 1 of 1 shard restored: %q", msg)
 				}
 				_ = exec.Command("chmod", "-R", "a+rwX", dir).Run()

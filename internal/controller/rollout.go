@@ -211,7 +211,7 @@ func (r *ValkeyReconciler) handOffPrimary(ctx context.Context, valkey *hyperv1.V
 		}
 	}
 	if target == nil || !target.Connected {
-		return fmt.Sprintf("%s-%d is not reachable", valkey.Name, idx), nil
+		return resources.PodName(valkey, idx) + " is not reachable", nil
 	}
 	if !target.OwnsSlots() {
 		r.failovers.clear(valkey)

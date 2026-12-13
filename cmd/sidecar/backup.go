@@ -59,7 +59,7 @@ directory already holds data. Run by the operator as an init container.`,
 		}
 		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 		defer cancel()
-		msg, err := backup.Restore(ctx, store, keys, pod, dir)
+		msg, err := backup.Restore(ctx, store, keys, pod, os.Getenv(backup.EnvRestoreNode), dir)
 		if err != nil {
 			return err
 		}

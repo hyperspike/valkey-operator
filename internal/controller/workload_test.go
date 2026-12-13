@@ -210,3 +210,19 @@ func TestPerNodeState(t *testing.T) {
 		t.Errorf("hibernated: %+v", st)
 	}
 }
+
+func TestPerNodeStateGap(t *testing.T) {
+	// Node 1 was remade during the rollout, released below the held node 2;
+	// node 0's StatefulSet is missing. Each node is as its own StatefulSet
+	// says, and one to be made below the partition is held.
+	st := perNodeState([]*appsv1.StatefulSet{nodeSet(1, 0, "b1", "b1", 1), nodeSet(2, 1, "a2", "b2", 1), nodeSet(3, 0, "b3", "b3", 1)},
+		[]corev1.Pod{nodePod(1, "b1"), nodePod(2, "a2"), nodePod(3, "b3")})
+	if st.partition != 3 {
+		t.Errorf("partition %d, want 3", st.partition)
+	}
+	for i, want := range []bool{false, true, false, true} {
+		if st.nodes[i].released != want {
+			t.Errorf("with a gap, node %d released %v, want %v", i, st.nodes[i].released, want)
+		}
+	}
+}

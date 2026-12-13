@@ -131,6 +131,16 @@ var _ = Describe("The PerNode workload", func() {
 		Expect(partition(node(valkey, 3))).To(BeZero())
 		Expect(partition(node(valkey, 2))).To(Equal(int32(1)))
 
+		// A node below the partition whose StatefulSet went is made held: the
+		// rollout still hands its shard over before releasing it.
+		Expect(k8sClient.Delete(ctx, node(valkey, 1))).To(Succeed())
+		Expect(w.apply(ctx, false)).To(Succeed())
+		Expect(partition(node(valkey, 1))).To(Equal(int32(1)))
+		st, err = w.load(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(st.partition).To(Equal(3))
+		Expect(st.nodes[1].released).To(BeFalse())
+
 		// A shrink keeps the nodes until their slots have moved.
 		valkey.Spec.Shards = 1
 		Expect(w.apply(ctx, true)).To(Succeed())
@@ -153,6 +163,14 @@ var _ = Describe("The PerNode workload", func() {
 		st, err = w.load(ctx)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(st.size).To(Equal(int32(2)))
+
+		// A claim left by a scale down whose delete failed after its
+		// StatefulSet's goes on the next apply: a scale up would mount it.
+		Expect(k8sClient.Create(ctx, resources.NodeClaim(valkey, 5))).To(Succeed())
+		Expect(w.apply(ctx, false)).To(Succeed())
+		pvc := &corev1.PersistentVolumeClaim{}
+		err = k8sClient.Get(ctx, client.ObjectKey{Namespace: "default", Name: "valkey-data-vk-pernode-5"}, pvc)
+		Expect(apierrors.IsNotFound(err) || pvc.DeletionTimestamp != nil).To(BeTrue(), "leftover claim")
 
 		// Hibernating stops every node and keeps the claims.
 		Expect(w.hibernate(ctx, st)).To(Succeed())
