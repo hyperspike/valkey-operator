@@ -6,6 +6,8 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -219,6 +221,35 @@ var _ = Describe("The PerNode workload", func() {
 		}
 	})
 
+	It("labels a claim left by an earlier Valkey of its name, so the retention policy applies to it", func() {
+		// As the shared model leaves them: no node label.
+		for i := range 2 {
+			left := resources.NodeClaim(&hyperspikeiov1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk-pernode-left", Namespace: "default"}}, i)
+			delete(left.Labels, resources.NodeLabel)
+			Expect(k8sClient.Create(ctx, left)).To(Succeed())
+		}
+		valkey := create("vk-pernode-left", hyperspikeiov1.ValkeySpec{Shards: 2,
+			WorkloadModel: hyperspikeiov1.WorkloadPerNode,
+			PersistentVolumeClaimRetentionPolicy: &hyperspikeiov1.PVCRetentionPolicy{
+				WhenDeleted: appsv1.DeletePersistentVolumeClaimRetentionPolicyType,
+				WhenScaled:  appsv1.DeletePersistentVolumeClaimRetentionPolicyType}})
+		Expect(r().workload(valkey).apply(ctx, false)).To(Succeed())
+		pvc := &corev1.PersistentVolumeClaim{}
+		for i, name := range []string{"valkey-data-vk-pernode-left-0", "valkey-data-vk-pernode-left-1"} {
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: "default", Name: name}, pvc)).To(Succeed())
+			Expect(pvc.Labels).To(HaveKeyWithValue(resources.NodeLabel, strconv.Itoa(i)), name)
+			Expect(metav1.IsControlledBy(pvc, valkey)).To(BeTrue(), name)
+		}
+
+		// Scaled down, node 1's claim goes with it.
+		valkey.Spec.Shards = 1
+		Expect(r().workload(valkey).apply(ctx, false)).To(Succeed())
+		Eventually(func() bool {
+			err := k8sClient.Get(ctx, client.ObjectKey{Namespace: "default", Name: "valkey-data-vk-pernode-left-1"}, pvc)
+			return apierrors.IsNotFound(err) || err == nil && pvc.DeletionTimestamp != nil
+		}).Should(BeTrue())
+	})
+
 	It("keeps its place in an operator upgrade when a node's write fails", func() {
 		operator := func(version, image string, c client.Client) *ValkeyReconciler {
 			rec := r()
@@ -362,6 +393,13 @@ var _ = Describe("The PerNode workload", func() {
 			Spec: hyperspikeiov1.ValkeySpec{Shards: 1, WorkloadModel: hyperspikeiov1.WorkloadPerNode,
 				Global: &hyperspikeiov1.GlobalMembership{Member: "a"}}}
 		Expect(k8sClient.Create(ctx, global)).To(MatchError(ContainSubstring("PerNode does not apply to a member of a global Valkey")))
+
+		long := &hyperspikeiov1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: strings.Repeat("a", 48), Namespace: "default"},
+			Spec: hyperspikeiov1.ValkeySpec{Shards: 1, WorkloadModel: hyperspikeiov1.WorkloadPerNode}}
+		Expect(k8sClient.Create(ctx, long)).To(MatchError(ContainSubstring("at most 47 characters")))
+		long.Spec.WorkloadModel = ""
+		Expect(k8sClient.Create(ctx, long)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, long)).To(Succeed())
 	})
 })
 

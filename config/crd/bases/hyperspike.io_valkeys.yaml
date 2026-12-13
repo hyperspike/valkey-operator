@@ -3219,6 +3219,11 @@ spec:
                 type: object
             type: object
         type: object
+        x-kubernetes-validations:
+        - message: 'the name of a PerNode Valkey can have at most 47 characters: its
+            nodes'' StatefulSets are <name>-<i>'
+          rule: '!has(self.spec) || !has(self.spec.workloadModel) || self.spec.workloadModel
+            != ''PerNode'' || size(self.metadata.name) <= 47'
     served: true
     storage: true
     subresources:

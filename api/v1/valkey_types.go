@@ -911,6 +911,11 @@ type PersistenceSnapshotStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:shortName=vk
+// The StatefulSet controller labels a StatefulSet's revisions and pods with
+// <statefulset>-<hash>, a label value of at most 63 characters, so a
+// StatefulSet's name has at most 52. A PerNode node's is <name>-<i>: 47
+// leaves room for 9999 nodes.
+// +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.workloadModel) || self.spec.workloadModel != 'PerNode' || size(self.metadata.name) <= 47",message="the name of a PerNode Valkey can have at most 47 characters: its nodes' StatefulSets are <name>-<i>"
 
 // Valkey is the Schema for the valkeys API
 // +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=`.status.conditions[?(@.type=="Ready")].status`

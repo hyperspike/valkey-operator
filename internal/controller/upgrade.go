@@ -488,7 +488,10 @@ func (r *ValkeyReconciler) upgrading(ctx context.Context, self *hyperv1.Valkey) 
 // are on the Valkey.
 func (r *ValkeyReconciler) perNodeUpgrading(ctx context.Context, ns string, self *hyperv1.Valkey, out *listedPlaces) error {
 	valkeys := &hyperv1.ValkeyList{}
-	if err := r.List(ctx, valkeys, client.InNamespace(ns)); err != nil {
+	// Every waiting Valkey lists them every upgradePoll, mostly to find none
+	// PerNode: the cache's own objects, not copies of them all. Nothing here
+	// writes to them.
+	if err := r.List(ctx, valkeys, client.InNamespace(ns), client.UnsafeDisableDeepCopy); err != nil {
 		return fmt.Errorf("listing the Valkeys that are being upgraded: %w", err)
 	}
 	id := r.operatorID()

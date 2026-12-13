@@ -287,3 +287,70 @@ func TestPerNodeRefreshUpgradeAnnotations(t *testing.T) {
 		t.Errorf("annotations %v, want %v", cached.Annotations, want)
 	}
 }
+
+// A shared Valkey named as a PerNode Valkey's node (cache-1, node 1 of
+// cache) must not take that node's StatefulSet for its own.
+func TestSharedWorkloadForeign(t *testing.T) {
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "cache-1", Namespace: "default", UID: "shared"}}
+	ctx := context.Background()
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "cache-1", Namespace: "default",
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: hyperv1.GroupVersion.String(), Kind: "Valkey",
+			Name: "cache", UID: "pernode", Controller: ptr.To(true)}}}}
+	sts.Spec.Replicas = ptr.To(int32(1))
+	r, _ := hibernationFixture(t, vk.DeepCopy(), sts)
+	if st, err := r.workload(vk).load(ctx); err == nil {
+		t.Fatalf("load of another Valkey's StatefulSet: %v, no error", st)
+	}
+
+	// One without a controller is adopted, as before.
+	sts.OwnerReferences = nil
+	r, _ = hibernationFixture(t, vk.DeepCopy(), sts)
+	if st, err := r.workload(vk).load(ctx); err != nil || st == nil {
+		t.Fatalf("load of an unowned StatefulSet: %v, %v", st, err)
+	}
+}
+
+func TestHeldNodes(t *testing.T) {
+	vk := &hyperv1.Valkey{}
+	plan := func(i int, changes bool, replicas int32) *nodePlan {
+		sts := nodeSet(i, 0, "a", "a", 1)
+		sts.Spec.Replicas = ptr.To(replicas)
+		return &nodePlan{idx: i, existing: sts, changes: changes}
+	}
+	// Node 2 is missing: a new template held on 0, 1 and 3 holds it too.
+	plans := []*nodePlan{plan(0, true, 1), plan(1, true, 1), plan(3, true, 1)}
+	if got := heldNodes(vk, &workloadState{}, plans, ""); got != 4 {
+		t.Errorf("new template: held %d, want 4", got)
+	}
+	if got := heldNodes(vk, &workloadState{}, plans, "waiting"); got != 0 {
+		t.Errorf("waiting upgrade: held %d, want 0", got)
+	}
+	if got := heldNodes(vk, &workloadState{partition: 2}, []*nodePlan{plan(0, false, 1)}, ""); got != 2 {
+		t.Errorf("no change: held %d, want the loaded 2", got)
+	}
+	if got := heldNodes(vk, nil, []*nodePlan{plan(0, true, 0)}, ""); got != 0 {
+		t.Errorf("hibernated node: held %d, want 0", got)
+	}
+	standalone := &hyperv1.Valkey{Spec: hyperv1.ValkeySpec{Standalone: true}}
+	if got := heldNodes(standalone, nil, plans, ""); got != 0 {
+		t.Errorf("ungated: held %d, want 0", got)
+	}
+}
+
+func TestValidatePerNodeNameLength(t *testing.T) {
+	r := &ValkeyReconciler{GlobalConfig: &globalcfg.Config{ValkeyImage: "valkey:test"}}
+	name := "a2345678901234567890123456789012345678901234567890" // 50
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Spec: hyperv1.ValkeySpec{Shards: 3, WorkloadModel: hyperv1.WorkloadPerNode}}
+	if err := r.validateValkeySpec(vk.DeepCopy()); err != nil {
+		t.Errorf("%s-2 fits: %v", name, err)
+	}
+	vk.Spec.Shards = 11
+	if err := r.validateValkeySpec(vk.DeepCopy()); err == nil {
+		t.Errorf("%s-10 is longer than 52 characters, but no error", name)
+	}
+	vk.Spec.WorkloadModel = ""
+	if err := r.validateValkeySpec(vk.DeepCopy()); err != nil {
+		t.Errorf("shared model: %v", err)
+	}
+}

@@ -89,6 +89,9 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	} else if err != nil {
 		return err
 	}
+	if err := foreignStatefulSet(existing, valkey); err != nil {
+		return err
+	}
 	if err := r.checkStorageSpec(ctx, valkey, existing); err != nil {
 		return err
 	}

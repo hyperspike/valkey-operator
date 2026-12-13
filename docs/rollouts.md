@@ -69,10 +69,15 @@ node's claim and deletes it according to
 `spec.persistentVolumeClaimRetentionPolicy`. `whenScaled: Delete` deletes a
 claim only when its node is removed, so such a Valkey can still hibernate. `kubectl get sts` lists one
 StatefulSet per node. Anything that addresses a pod by name must use the
-`-0` suffix.
+`-0` suffix. An existing claim of a node's name, such as one kept from an
+earlier Valkey of the same name, is used and labelled as the node's, and the
+retention policy then applies to it too.
 
 The model can only be set when the Valkey is created, and not on a member of
-a global Valkey. Moving an existing Valkey between models is planned
+a global Valkey. A PerNode Valkey's name can be at most 47 characters long,
+as its node StatefulSets are named `<name>-<i>`. A Valkey of the default model
+named like another's node StatefulSet (`cache-1` beside a PerNode `cache`)
+leaves that StatefulSet alone and reports an error. Moving an existing Valkey between models is planned
 ([#437](https://github.com/hyperspike/valkey-operator/issues/437)).
 
 ## Operator upgrades

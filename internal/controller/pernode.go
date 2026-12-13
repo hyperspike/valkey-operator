@@ -324,7 +324,7 @@ func (w *perNodeWorkload) apply(ctx context.Context, holdReplicas bool) error {
 	if err := w.updateNodes(ctx, plans, wait); err != nil {
 		return err
 	}
-	created, err := w.createNodes(ctx, shared, st, plans, want)
+	created, err := w.createNodes(ctx, shared, heldNodes(valkey, st, plans, wait), plans, want)
 	if err != nil {
 		return err
 	}
@@ -478,11 +478,15 @@ func setStoredPartition(stored *appsv1.StatefulSet, s appsv1.StatefulSetUpdateSt
 // adopts (one orphaned when its StatefulSet went) is kept as it is, and a new
 // one starts on the latest template, as the old one isn't at hand. Others are
 // made released. It returns how many it made.
-func (w *perNodeWorkload) createNodes(ctx context.Context, shared *appsv1.StatefulSet, st *workloadState, plans []*nodePlan, want int) (int, error) {
+func (w *perNodeWorkload) createNodes(ctx context.Context, shared *appsv1.StatefulSet, held int, plans []*nodePlan, want int) (int, error) {
 	r, valkey := w.r, w.valkey
+	exists := map[int]bool{}
+	for _, p := range plans {
+		exists[p.idx] = true
+	}
 	created := 0
 	for i := 0; i < want; i++ {
-		if st != nil && i < len(st.nodes) && st.nodes[i].set != nil {
+		if exists[i] {
 			continue
 		}
 		sts := resources.NodeStatefulSet(valkey, shared, i)
@@ -497,7 +501,7 @@ func (w *perNodeWorkload) createNodes(ctx context.Context, shared *appsv1.Statef
 			setUserConfigShape(sts, resources.UserConfigShape(valkey))
 		}
 		sts.Spec.UpdateStrategy = partitioned(0)
-		if st != nil && i < st.partition && gatedRollout(valkey) {
+		if i < held && gatedRollout(valkey) {
 			sts.Spec.UpdateStrategy = partitioned(1)
 		}
 		if resources.HasModuleImage(valkey) {
@@ -521,6 +525,27 @@ func (w *perNodeWorkload) createNodes(ctx context.Context, shared *appsv1.Statef
 		created++
 	}
 	return created, nil
+}
+
+// heldNodes is the partition of the rollout once updateNodes has applied the
+// plans: how many nodes, from index 0, it holds. Read before them, st's
+// misses a rollout this apply starts, which holds every node it changes
+// (holdAll): a node made in the same apply would be made released, and a pod
+// it adopts replaced without its shard being handed over.
+func heldNodes(valkey *hyperv1.Valkey, st *workloadState, plans []*nodePlan, wait string) int {
+	held := 0
+	if st != nil {
+		held = st.partition
+	}
+	if wait != "" || !gatedRollout(valkey) {
+		return held
+	}
+	for _, p := range plans {
+		if p.changes && ptr.Deref(p.existing.Spec.Replicas, 0) > 0 {
+			held = max(held, p.idx+1)
+		}
+	}
+	return held
 }
 
 // record puts what the pods are made from into the status, and the rollout
@@ -610,6 +635,9 @@ func (w *perNodeWorkload) applyClaims(ctx context.Context, want int) error {
 			continue
 		}
 		if err == nil {
+			if err := w.labelClaim(ctx, live, pvc.Labels); err != nil {
+				return err
+			}
 			continue
 		}
 		if !apierrors.IsNotFound(err) {
@@ -646,6 +674,32 @@ func (w *perNodeWorkload) applyClaims(ctx context.Context, want int) error {
 			return err
 		}
 	}
+	return nil
+}
+
+// labelClaim puts the node's labels on a claim of its name that lacks them:
+// one left by an earlier Valkey of this name (the shared model names its
+// claims alike, and keeps them by default), or made by hand. The node mounts
+// it all the same, and ownClaim and removeClaims find the claims by these
+// labels: without them, whenDeleted and whenScaled Delete would never apply
+// to it, and a scale down would leave its data for a later scale up.
+func (w *perNodeWorkload) labelClaim(ctx context.Context, pvc *corev1.PersistentVolumeClaim, labels map[string]string) error {
+	missing := false
+	for k, v := range labels {
+		if pvc.Labels[k] != v {
+			missing = true
+			break
+		}
+	}
+	if !missing {
+		return nil
+	}
+	patch := client.MergeFromWithOptions(pvc.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	pvc.Labels = resources.MergeLabels(pvc.Labels, labels)
+	if err := w.r.Patch(ctx, pvc, patch); client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("labelling claim %s: %w", pvc.Name, err)
+	}
+	log.FromContext(ctx).Info("labelled data claim", "claim", pvc.Name)
 	return nil
 }
 
@@ -812,10 +866,20 @@ func (r *ValkeyReconciler) setUpgradeAnnotations(ctx context.Context, valkey *hy
 	if err != nil {
 		return err
 	}
-	obj := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Name: valkey.Name, Namespace: valkey.Namespace}}
-	obj.SetGroupVersionKind(hyperv1.GroupVersion.WithKind("Valkey"))
+	obj := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: valkey.Name, Namespace: valkey.Namespace}}
 	if err := r.Patch(ctx, obj, client.RawPatch(types.MergePatchType, b)); err != nil {
 		return fmt.Errorf("recording the upgrade on the Valkey: %w", err)
+	}
+	// The status patch at the end of the reconcile is locked to the
+	// resourceVersion it read: this write would make it conflict, and read
+	// again, every time. Where nothing else changed the spec or the status
+	// since, it is locked to this write's instead, as patchStatus's retry
+	// would.
+	if t := trackerFrom(ctx); t != nil && obj.Generation == t.base.Generation &&
+		equality.Semantic.DeepEqual(obj.Status, t.base.Status) {
+		t.base.ResourceVersion = obj.ResourceVersion
+		t.base.Annotations = maps.Clone(obj.Annotations)
+		valkey.ResourceVersion = obj.ResourceVersion
 	}
 	if valkey.Annotations == nil {
 		valkey.Annotations = map[string]string{}

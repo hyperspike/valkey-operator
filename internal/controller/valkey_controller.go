@@ -208,6 +208,10 @@ func (r *ValkeyReconciler) isShrinking(ctx context.Context, valkey *hyperv1.Valk
 	return size > resources.PodCount(valkey), nil
 }
 
+// maxStatefulSetName is the longest name a StatefulSet can have for its
+// controller-revision-hash label, <name>-<hash>, to fit 63 characters.
+const maxStatefulSetName = 52
+
 func (r *ValkeyReconciler) validateValkeySpec(valkey *hyperv1.Valkey) error {
 	// The Valkey's Service and pods carry its name, so it must be a DNS-1123
 	// label: no dots, at most 63 characters. Checked first, before anything
@@ -223,6 +227,16 @@ func (r *ValkeyReconciler) validateValkeySpec(valkey *hyperv1.Valkey) error {
 		valkey.Spec.Shards = r.GlobalConfig.Nodes
 		if valkey.Spec.Shards < 1 {
 			return fmt.Errorf("shards must be at least 1, got %d", valkey.Spec.Shards)
+		}
+	}
+
+	if resources.PerNode(valkey) {
+		// The StatefulSet controller labels a StatefulSet's revisions and
+		// pods with <statefulset>-<hash>, at most 63 characters: the top
+		// node's StatefulSet, <name>-<i>, can have at most 52.
+		top := resources.NodeName(valkey, int(resources.PodCount(valkey))-1)
+		if len(top) > maxStatefulSetName {
+			return fmt.Errorf("StatefulSet %s of the top node is longer than %d characters: shorten the name", top, maxStatefulSetName)
 		}
 	}
 

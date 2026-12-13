@@ -2,12 +2,14 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strconv"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -176,11 +178,26 @@ func (w *sharedWorkload) load(ctx context.Context) (*workloadState, error) {
 	} else if err != nil {
 		return nil, err
 	}
+	if err := foreignStatefulSet(sts, w.valkey); err != nil {
+		return nil, err
+	}
 	pods := &corev1.PodList{}
 	if err := w.r.List(ctx, pods, client.InNamespace(w.valkey.Namespace), client.MatchingLabels(resources.SelectorLabels(w.valkey))); err != nil {
 		return nil, err
 	}
 	return sharedState(sts, pods.Items), nil
+}
+
+// foreignStatefulSet returns an error for a StatefulSet named as the
+// Valkey's shared one that another object controls: node i of a PerNode
+// Valkey <name> is StatefulSet <name>-i, which a shared Valkey named
+// <name>-i would otherwise take for its own, and roll, scale or hibernate.
+// One without a controller is adopted, as before.
+func foreignStatefulSet(sts *appsv1.StatefulSet, valkey *hyperv1.Valkey) error {
+	if owner := metav1.GetControllerOf(sts); owner != nil && !metav1.IsControlledBy(sts, valkey) {
+		return fmt.Errorf("StatefulSet %s/%s is controlled by %s %s, not by this Valkey", sts.Namespace, sts.Name, owner.Kind, owner.Name)
+	}
+	return nil
 }
 
 func (w *sharedWorkload) release(ctx context.Context, st *workloadState, idx int) error {
