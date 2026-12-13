@@ -562,7 +562,8 @@ func externalIPs(valkey *hyperv1.Valkey, svcs []corev1.Service) (map[string]stri
 		if !ok || index == "" {
 			continue
 		}
-		if _, err := strconv.Atoi(index); err != nil {
+		i, err := strconv.Atoi(index)
+		if err != nil {
 			continue
 		}
 		ingress := svc.Status.LoadBalancer.Ingress
@@ -572,7 +573,6 @@ func externalIPs(valkey *hyperv1.Valkey, svcs []corev1.Service) (map[string]stri
 		if ingress[0].IP == "" {
 			continue
 		}
-		i, _ := strconv.Atoi(index)
 		ips[resources.PodName(valkey, i)] = ingress[0].IP
 	}
 	return ips, ""

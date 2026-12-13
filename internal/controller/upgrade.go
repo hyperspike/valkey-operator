@@ -51,7 +51,8 @@ const (
 	// template that waits for a place. A template with another hash is one
 	// the user changed since.
 	pendingUpgradeAnnotation = resources.PendingUpgradeAnnotation
-	// upgradingAnnotation marks a StatefulSet that holds a place.
+	// upgradingAnnotation marks a workload that holds a place: its
+	// StatefulSet, or a PerNode Valkey.
 	upgradingAnnotation = resources.UpgradingAnnotation
 	// appliedGenerationAnnotation is the Valkey generation the pod template
 	// was last applied for. A Valkey at another one was edited since.
