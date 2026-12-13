@@ -87,11 +87,15 @@ func ValkeyUserRules(spec *hyperv1.ValkeyUserSpec) []string {
 		out = append(out, c)
 	}
 	out = append(out, spec.Commands...)
+	rules := make([]string, 0, len(spec.Rules))
 	for _, r := range spec.Rules {
 		// A selector's words are split on spaces when the file is read.
-		out = append(out, strings.Join(strings.Fields(r), " "))
+		rules = append(rules, strings.Fields(r)...)
 	}
-	return out
+	// Valkey joins a selector split over several items, "(~a:*" "+get)",
+	// both in ACL SETUSER and in the file, so ParseACLFile reads it back as
+	// one rule: so is it here.
+	return append(out, mergeSelectors(rules)...)
 }
 
 // RenderACLFile renders users.acl: the default user with the hashes of

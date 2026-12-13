@@ -20,6 +20,16 @@ func TestValkeyUserRules(t *testing.T) {
 	if got := ValkeyUserRules(spec); !slices.Equal(got, want) {
 		t.Errorf("ValkeyUserRules = %q, want %q", got, want)
 	}
+	// A selector split over items is one rule, as the file reads back.
+	split := &hyperv1.ValkeyUserSpec{Rules: []string{"+get", "(~a:*", "+set)", "()"}}
+	rules := ValkeyUserRules(split)
+	if want := []string{"+get", "(~a:* +set)", "()"}; !slices.Equal(rules, want) {
+		t.Errorf("ValkeyUserRules = %q, want %q", rules, want)
+	}
+	file, _ := RenderACLFile([]string{"pw"}, InternalPasswords{}, []ACLUser{{Name: "u", Rules: rules}})
+	if got := ParseACLFile(file)["u"].Rules; !slices.Equal(got, rules) {
+		t.Errorf("ParseACLFile read back %q, want %q", got, rules)
+	}
 }
 
 func TestACLFileRoundTrip(t *testing.T) {
