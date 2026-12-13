@@ -22,14 +22,15 @@
 # 9's shutdown-on-sigterm failover leaves the node a replica, so it starts at
 # once; one whose handover didn't finish starts at once too, when the preStop
 # hook's marker shows it saved a snapshot with writes paused. The
-# hold ends when a replica of this node reports itself primary of any of
-# this node's slots, or about three node timeouts (the longest of the
+# hold ends when a replica of this node, or another primary, reports a node
+# other than this one primary of any of this node's slots, or about three node timeouts (the longest of the
 # replicas' and the other primaries') after the script started; the node then
 # starts as before. From the first check on, HOLD
 # exists, which the liveness probe takes for alive, and SIGTERM ends the
 # script, as there is no server yet to shut down.
 
 # shellcheck disable=SC2086 # ${hp} is "host port", split on purpose.
+# shellcheck disable=SC2016 # owns takes awk patterns, not shell ones.
 
 HOLD=/tmp/valkey-holding
 NODES=/data/nodes.conf
@@ -121,10 +122,20 @@ myslots=$(echo "$me" | awk '{ for (i = 9; i <= NF; i++) if ($i !~ /^\[/) printf 
 [ -n "$myslots" ] || start "$@"
 
 # took HOST PORT succeeds when that node is a primary of any of this node's
-# slots. Ranges are compared slot by slot, as a migration since may have
-# split or merged them.
+# slots, and taken HOST PORT when that node knows of any primary other than
+# this node that is: one that took over need not be a replica nodes.conf
+# lists, as one may have joined the shard since it was written. Ranges are
+# compared slot by slot, as a migration since may have split or merged them.
 took() {
-  cli "$1" "$2" CLUSTER NODES | tr -d '\r' | awk -v mine="$myslots" '
+  owns "$1" "$2" '$3 ~ /myself/ && $3 ~ /master/'
+}
+taken() {
+  owns "$1" "$2" '$1 != id && $3 ~ /master/ && $3 !~ /(^|,)fail(,|$)/'
+}
+# owns HOST PORT MATCH succeeds when a CLUSTER NODES line of that node that
+# MATCH selects owns any of this node's slots.
+owns() {
+  cli "$1" "$2" CLUSTER NODES | tr -d '\r' | awk -v id="$myid" -v mine="$myslots" '
     function span(r, lohi) {
       if (split(r, lohi, "-") == 2) { lo = lohi[1] + 0; hi = lohi[2] + 0 } else { lo = r + 0; hi = lo }
     }
@@ -132,7 +143,7 @@ took() {
       n = split(mine, rs, " ")
       for (j = 1; j <= n; j++) { span(rs[j]); for (s = lo; s <= hi; s++) own[s] = 1 }
     }
-    $3 ~ /myself/ && $3 ~ /master/ {
+    '"$3"' {
       for (i = 9; i <= NF; i++) {
         if ($i ~ /^\[/) continue
         span($i)
@@ -256,16 +267,18 @@ limit=$(( timeout_ms * 3 / 1000 ))
 deadline=$(( began + limit ))
 echo "start.sh: this node was a primary and its replicas hold newer writes; waiting up to $(( deadline - $(date +%s) ))s more for one to take over"
 while [ "$(date +%s)" -lt "$deadline" ]; do
-  # Any of the replicas, as one ruled out above may still win.
+  # Any of the replicas, as one ruled out above may still win, and the
+  # other primaries, which see a winner nodes.conf doesn't list.
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     hp=$(node "$line")
-    if took ${hp}; then
-      echo "start.sh: $hp took the shard over; starting as its replica"
+    if taken ${hp}; then
+      echo "start.sh: $hp sees another node primary of this node's slots; starting as its replica"
       start "$@"
     fi
   done <<EOF
 $replicas
+$others
 EOF
   # In the background, so that a SIGTERM is handled at once.
   sleep 1 &

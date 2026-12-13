@@ -10,20 +10,22 @@
 # (no replica in sync, or it timed out) pauses writes, saves a snapshot and
 # then leaves SAVED, so that start.sh knows the snapshot holds every write and
 # starts it at once rather than holding it back for a replica. Only with save
-# rules (rdb) and without the append-only file: with none, a snapshot would
-# bring back data the mode promises to drop, and with the append-only file
-# start.sh starts at once anyway. Whether the append-only file is on comes
-# from valkey.conf, as start.sh reads it: during a persistence switch the
-# running server may already differ, and the next start runs with the file.
-# Having saved, it turns the save rules off, so that the shutdown doesn't
-# write the same snapshot again: the hook's SAVE takes the place of the
-# shutdown save in the grace period. Only when the container runs start.sh
+# rules (rdb): with none, a snapshot would bring back data the mode promises
+# to drop. With the append-only file on too, start.sh starts at once anyway,
+# and the marker does no harm; it isn't asked here, as neither this
+# container's valkey.conf (mounted with subPath, so from before any
+# persistence switch) nor the running server (which keeps the file on until a
+# switch away from it is over) says what the next start reads. A background
+# save already running would make SAVE fail: it waits for that, within the
+# grace period, and otherwise resumes writes and leaves the save to the
+# shutdown. Having saved, it turns the save rules off, so that the shutdown
+# doesn't write the same snapshot again: the hook's SAVE takes the place of
+# the shutdown save in the grace period. Only when the container runs start.sh
 # (STARTED): elsewhere nothing would remove SAVED, and a later crash of a
 # pod that does run it would take an old SAVED for a clean stop.
 
 SAVED=/data/.saved
 STARTED=/tmp/valkey-start-sh
-CONF=/valkey/etc/valkey.conf
 rm -f "$SAVED" 2>/dev/null
 
 if [ -n "$VALKEY_PASSWORD" ]; then export REDISCLI_AUTH="$VALKEY_PASSWORD"; fi
@@ -32,6 +34,10 @@ WAIT=${VALKEY_PRESTOP_FAILOVER_WAIT:-20}
 # may take up to 5s, and the rest of the grace period belongs to a save,
 # either save_all's or the shutdown's, never both.
 DEADLINE=$(($(date +%s) + WAIT))
+# The grace period is at least twice WAIT: save_all may wait for a background
+# save until half of what is left after the handover, so that its own SAVE
+# keeps the other half.
+SAVE_BY=$((DEADLINE + WAIT / 2))
 
 # cli HOST PORT ARGS... runs one valkey-cli command, bounded to 5 seconds.
 cli() {
@@ -67,22 +73,31 @@ save_all() {
   # Without any replica, start.sh starts at once: there is nothing to save
   # for, and the shutdown saves anyway.
   [ -n "$(cli localhost "$PORT" CLUSTER REPLICAS "$(cli localhost "$PORT" CLUSTER MYID | tr -d '\r')" | tr -d '\r')" ] || exit 0
-  aof=$(awk '$1 == "appendonly" { v = $2 } END { gsub(/^"|"$/, "", v); print (v == "" ? "no" : v) }' "$CONF" 2>/dev/null)
-  [ "$aof" = no ] || exit 0
   rules=$(cli localhost "$PORT" CONFIG GET save | tr -d '\r' | sed -n 2p)
   [ -n "$rules" ] || exit 0
   cli localhost "$PORT" CLIENT PAUSE 3600000 WRITE | grep -q OK || exit 0
-  # SAVE may take longer than cli's 5 seconds; the grace period bounds it.
-  if [ "$VALKEY_TLS_ENABLED" = "yes" ]; then
-    out=$(valkey-cli -h localhost -p "$PORT" --tls --cacert "$VALKEY_TLS_CA_FILE" --cert "$VALKEY_TLS_CERT_FILE" --key "$VALKEY_TLS_KEY_FILE" SAVE)
-  else
-    out=$(valkey-cli -h localhost -p "$PORT" SAVE)
-  fi
+  while :; do
+    # SAVE may take longer than cli's 5 seconds; the grace period bounds it.
+    if [ "$VALKEY_TLS_ENABLED" = "yes" ]; then
+      out=$(valkey-cli -h localhost -p "$PORT" --tls --cacert "$VALKEY_TLS_CA_FILE" --cert "$VALKEY_TLS_CERT_FILE" --key "$VALKEY_TLS_KEY_FILE" SAVE 2>&1)
+    else
+      out=$(valkey-cli -h localhost -p "$PORT" SAVE 2>&1)
+    fi
+    # A save rule's or a replica's full sync's background save is running.
+    echo "$out" | grep -q 'in progress' || break
+    [ "$(date +%s)" -lt "$SAVE_BY" ] || break
+    sleep 1
+  done
   if echo "$out" | grep -q OK; then
     touch "$SAVED"
     # Writes stay paused until the server exits, so the snapshot is final.
     cli localhost "$PORT" CONFIG SET save "" >/dev/null
     echo "saved a snapshot with writes paused"
+  else
+    # The shutdown saves instead, and start.sh holds the node as after a
+    # crash: writes go on until then.
+    cli localhost "$PORT" CLIENT UNPAUSE >/dev/null
+    echo "SAVE failed, leaving the save to the shutdown: $out"
   fi
   exit 0
 }
