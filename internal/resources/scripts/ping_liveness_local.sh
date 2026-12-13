@@ -1,6 +1,8 @@
 #!/bin/sh
 # start.sh holds back a primary coming back from a crash: alive, not ready.
-if [ -e /tmp/valkey-holding ]; then exit 0; fi
+# Only while start.sh is there: without it, the container runs valkey-server
+# directly, and nothing removes a marker an earlier hold left.
+if [ -e /tmp/valkey-holding ] && [ -r /scripts/start.sh ]; then exit 0; fi
 set -e
 if [ ! -z "$VALKEY_PASSWORD" ]; then export REDISCLI_AUTH=$VALKEY_PASSWORD; fi;
 rc=0
