@@ -3,11 +3,13 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strconv"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
@@ -20,6 +22,25 @@ import (
 // starts the pods again on the same volumes: each node comes back with its
 // data and its cluster identity.
 const HibernationAnnotation = "hyperspike.io/hibernation"
+
+// hibernatedReplicasAnnotation, on a shared StatefulSet that hibernation
+// scaled to 0, is the replica count it had. A shrink of the spec while it
+// sleeps can only move the removed pods' slots once those pods run again:
+// it wakes at this size, and isShrinking still sees the shrink.
+const hibernatedReplicasAnnotation = "hyperspike.io/hibernated-replicas"
+
+// hibernatedReplicas is the replica count a shared StatefulSet had before
+// hibernation scaled it to 0; 0 if it isn't scaled to 0 or didn't say.
+func hibernatedReplicas(sts *appsv1.StatefulSet) int32 {
+	if ptr.Deref(sts.Spec.Replicas, 1) != 0 {
+		return 0
+	}
+	n, err := strconv.ParseInt(sts.Annotations[hibernatedReplicasAnnotation], 10, 32)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return int32(n)
+}
 
 // ConditionHibernated reports whether the Valkey's pods are stopped.
 const ConditionHibernated = "Hibernated"

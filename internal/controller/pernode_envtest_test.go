@@ -276,6 +276,8 @@ var _ = Describe("The PerNode workload", func() {
 		Expect(added.Spec.Template.Labels).To(HaveKeyWithValue(resources.NodeLabel, "1"))
 		Expect(added.Annotations).NotTo(HaveKey(resources.UserConfigShapeAnnotation),
 			"the shape of the live template, not of the spec")
+		Expect(node(valkey, 0).Annotations).NotTo(HaveKey(resources.UserConfigShapeAnnotation),
+			"the node that waits keeps the shape of its live template")
 	})
 
 	It("rolls podMetadata onto the nodes, and keeps its upgrade state off them", func() {

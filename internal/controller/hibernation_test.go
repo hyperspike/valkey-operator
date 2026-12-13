@@ -94,6 +94,9 @@ func TestReconcileHibernation(t *testing.T) {
 	if _, ok := got.Annotations[upgradingAnnotation]; ok {
 		t.Fatal("keeps its place in an operator upgrade while hibernating")
 	}
+	if n := got.Annotations[hibernatedReplicasAnnotation]; n != "6" {
+		t.Fatalf("hibernated size = %q, want 6", n)
+	}
 	if vk.Status.Ready {
 		t.Fatal("Ready still set while hibernating")
 	}
@@ -119,6 +122,16 @@ func TestReconcileHibernation(t *testing.T) {
 	cond = meta.FindStatusCondition(vk.Status.Conditions, ConditionHibernated)
 	if cond == nil || cond.Status != metav1.ConditionTrue {
 		t.Fatalf("condition = %+v, want True", cond)
+	}
+	// A shrink of the spec while it sleeps is still one: its pods wake at
+	// the size they had, so that their slots can move first.
+	vk.Spec.Shards = 2
+	if shrinking, err := r.isShrinking(ctx, vk); err != nil || !shrinking {
+		t.Fatalf("isShrinking while hibernated = %v, %v; want true", shrinking, err)
+	}
+	vk.Spec.Shards = 6
+	if shrinking, err := r.isShrinking(ctx, vk); err != nil || shrinking {
+		t.Fatalf("isShrinking while hibernated at its size = %v, %v; want false", shrinking, err)
 	}
 
 	// Removing the annotation lets the reconcile run, which scales back up.

@@ -522,7 +522,7 @@ func (r *ValkeyReconciler) perNodeUpgrading(ctx context.Context, ns string, self
 			// Hibernating, or nothing made yet.
 			continue
 		}
-		if done, err := r.placeFreed(ctx, other, perNodeState(sets, nil).rollout()); err != nil {
+		if done, err := r.placeFreed(ctx, other, perNodeState(sets, nil, resources.PodCount(other)).rollout()); err != nil {
 			return err
 		} else if done {
 			continue

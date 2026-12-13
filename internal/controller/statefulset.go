@@ -94,9 +94,9 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	}
 	keepImmutable(existing, sts)
 	keepLiveConfigHash(valkey, existing, sts)
-	if holdReplicas && existing.Spec.Replicas != nil && *existing.Spec.Replicas > *sts.Spec.Replicas {
+	if holdReplicas {
 		// Keep the pods until their slots have moved; apply everything else.
-		sts.Spec.Replicas = ptr.To(*existing.Spec.Replicas)
+		sts.Spec.Replicas = ptr.To(heldReplicas(existing, *sts.Spec.Replicas))
 	}
 	sts.Spec.UpdateStrategy = liveStrategy(valkey, existing)
 
@@ -159,6 +159,9 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 		return err
 	}
 	applied = true
+	if err := r.clearHibernatedReplicas(ctx, existing, ptr.Deref(sts.Spec.Replicas, 1)); err != nil {
+		return err
+	}
 	r.setModuleImageCondition(valkey, true)
 	// Only now is it what the pods are made from.
 	r.setUpgradePending(valkey, wait)
@@ -248,6 +251,27 @@ func setUserConfigShape(sts *appsv1.StatefulSet, shape string) {
 		sts.Annotations = map[string]string{}
 	}
 	sts.Annotations[resources.UserConfigShapeAnnotation] = shape
+}
+
+// heldReplicas is the replica count of a shrink that waits for its slots to
+// move: the pods there are, or, woken from hibernation, as many as it had.
+func heldReplicas(existing *appsv1.StatefulSet, desired int32) int32 {
+	return max(desired, ptr.Deref(existing.Spec.Replicas, 1), hibernatedReplicas(existing))
+}
+
+// clearHibernatedReplicas takes the size hibernation recorded off a
+// StatefulSet woken to replicas: its replica count says it now. hibernate
+// wrote it with a patch, so an apply doesn't remove it.
+func (r *ValkeyReconciler) clearHibernatedReplicas(ctx context.Context, sts *appsv1.StatefulSet, replicas int32) error {
+	if _, ok := sts.Annotations[hibernatedReplicasAnnotation]; !ok || replicas == 0 {
+		return nil
+	}
+	patch := client.MergeFrom(sts.DeepCopy())
+	delete(sts.Annotations, hibernatedReplicasAnnotation)
+	if err := r.Patch(ctx, sts, patch); client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("clearing the hibernated size: %w", err)
+	}
+	return nil
 }
 
 // rollingAnnotations are the pod template annotations whose change is a

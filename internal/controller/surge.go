@@ -505,7 +505,7 @@ func (r *ValkeyReconciler) runSurgeStep(ctx context.Context, valkey *hyperv1.Val
 		}
 		logger.Info("surge: forgot removed node", "id", step.id)
 	case surgeLower:
-		next := main.partition - 1
+		next := max(main.partition-1, 0)
 		if err := w.release(ctx, main, next); err != nil {
 			return ctrl.Result{}, err
 		}

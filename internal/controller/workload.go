@@ -194,6 +194,14 @@ func (w *sharedWorkload) hibernate(ctx context.Context, st *workloadState) error
 		return nil
 	}
 	patch := client.MergeFrom(sts.DeepCopy())
+	if n := ptr.Deref(sts.Spec.Replicas, 1); n > 0 {
+		// Woken with fewer nodes, it starts at this size first, so that the
+		// removed nodes' slots move before they go (see isShrinking).
+		if sts.Annotations == nil {
+			sts.Annotations = map[string]string{}
+		}
+		sts.Annotations[hibernatedReplicasAnnotation] = strconv.Itoa(int(n))
+	}
 	// Valkey saves its dataset on SIGTERM; the pods get their whole grace
 	// period to do it. All of them stop at once: there is no redundancy to
 	// keep.

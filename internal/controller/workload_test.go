@@ -3,16 +3,20 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strconv"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
+	globalcfg "hyperspike.io/valkey-operator/cfg"
 	"hyperspike.io/valkey-operator/internal/resources"
 )
 
@@ -169,7 +173,7 @@ func TestPerNodeState(t *testing.T) {
 	gone.DeletionTimestamp = &metav1.Time{}
 	sets := []*appsv1.StatefulSet{nodeSet(0, 1, "a0", "b0", 1), nodeSet(1, 1, "a1", "b1", 1), nodeSet(2, 0, "b2", "b2", 1), gone}
 	pods := []corev1.Pod{nodePod(0, "a0"), nodePod(1, "a1"), nodePod(2, "b2"), nodePod(3, "a3")}
-	st := perNodeState(sets, pods)
+	st := perNodeState(sets, pods, 0)
 	if st.size != 3 || st.scale != 3 || st.running != 4 || st.ready != 3 || st.partition != 2 || st.upToDate || !st.replacing || st.stopped {
 		t.Errorf("state: %+v", st)
 	}
@@ -198,7 +202,7 @@ func TestPerNodeState(t *testing.T) {
 	}
 
 	// A missing node is no pod, and keeps the rollout from being done.
-	st = perNodeState([]*appsv1.StatefulSet{nodeSet(1, 0, "a", "a", 1)}, nil)
+	st = perNodeState([]*appsv1.StatefulSet{nodeSet(1, 0, "a", "a", 1)}, nil, 0)
 	if st.size != 2 || st.nodes[0].set != nil || st.upToDate || st.pods() != 0 {
 		t.Errorf("with node 0 missing: %+v", st)
 	}
@@ -206,8 +210,22 @@ func TestPerNodeState(t *testing.T) {
 	// Hibernated: every node scaled to 0, no pod left.
 	h := nodeSet(0, 0, "a", "a", 0)
 	h.Spec.Replicas = ptr.To(int32(0))
-	if st := perNodeState([]*appsv1.StatefulSet{h}, nil); !st.stopped || st.scale != 0 || st.size != 1 {
+	if st := perNodeState([]*appsv1.StatefulSet{h}, nil, 0); !st.stopped || st.scale != 0 || st.size != 1 {
 		t.Errorf("hibernated: %+v", st)
+	}
+}
+
+func TestPerNodeStateSize(t *testing.T) {
+	// A missing top node keeps the rollout from being done too: the size is
+	// the spec's, not the highest
+	// StatefulSet's.
+	st := perNodeState([]*appsv1.StatefulSet{nodeSet(0, 0, "a", "a", 1)}, []corev1.Pod{nodePod(0, "a")}, 2)
+	if st.size != 2 || len(st.nodes) != 2 || st.nodes[1].set != nil || st.upToDate || st.pods() != 1 {
+		t.Errorf("with the top node missing: %+v", st)
+	}
+	// A shrink's nodes above the spec still count until they are removed.
+	if st := perNodeState([]*appsv1.StatefulSet{nodeSet(0, 0, "a", "a", 1), nodeSet(1, 0, "a", "a", 1)}, nil, 1); st.size != 2 {
+		t.Errorf("shrinking: size %d, want 2", st.size)
 	}
 }
 
@@ -216,7 +234,7 @@ func TestPerNodeStateGap(t *testing.T) {
 	// node 0's StatefulSet is missing. Each node is as its own StatefulSet
 	// says, and one to be made below the partition is held.
 	st := perNodeState([]*appsv1.StatefulSet{nodeSet(1, 0, "b1", "b1", 1), nodeSet(2, 1, "a2", "b2", 1), nodeSet(3, 0, "b3", "b3", 1)},
-		[]corev1.Pod{nodePod(1, "b1"), nodePod(2, "a2"), nodePod(3, "b3")})
+		[]corev1.Pod{nodePod(1, "b1"), nodePod(2, "a2"), nodePod(3, "b3")}, 0)
 	if st.partition != 3 {
 		t.Errorf("partition %d, want 3", st.partition)
 	}
@@ -224,5 +242,48 @@ func TestPerNodeStateGap(t *testing.T) {
 		if st.nodes[i].released != want {
 			t.Errorf("with a gap, node %d released %v, want %v", i, st.nodes[i].released, want)
 		}
+	}
+}
+
+func TestPerNodeAdmitKeepsPlaceWithoutNodes(t *testing.T) {
+	// Its node StatefulSets are gone while it holds a place: they are remade
+	// on the new template, still in that place.
+	r := &ValkeyReconciler{GlobalConfig: &globalcfg.Config{OperatorVersion: "v2"}}
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default",
+		Annotations: map[string]string{upgradingAnnotation: annotationTrue}}}
+	w := &perNodeWorkload{r: r, valkey: vk}
+	ann, wait, took, err := w.admit(context.Background(), &workloadState{}, nil)
+	if err != nil || wait != "" || took {
+		t.Fatalf("admit: wait %q, took %v, err %v", wait, took, err)
+	}
+	if ann[upgradingAnnotation] != annotationTrue {
+		t.Errorf("the place is given back: %v", ann)
+	}
+	// A new one has none to keep.
+	vk.Annotations = nil
+	if ann, _, _, _ := w.admit(context.Background(), nil, nil); ann[upgradingAnnotation] != "" {
+		t.Errorf("a new Valkey took a place: %v", ann)
+	}
+}
+
+func TestPerNodeRefreshUpgradeAnnotations(t *testing.T) {
+	// The cache hasn't seen the place the last reconcile took, nor that it
+	// dropped the pending upgrade: what the API server has counts.
+	s := runtime.NewScheme()
+	if err := hyperv1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	live := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default",
+		Annotations: map[string]string{upgradingAnnotation: annotationTrue, "other": "x"}}}
+	cached := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default",
+		Annotations: map[string]string{pendingUpgradeAnnotation: "v1/abc", "mine": "y"}}}
+	r := &ValkeyReconciler{APIReader: fake.NewClientBuilder().WithScheme(s).WithObjects(live).Build()}
+	w := &perNodeWorkload{r: r, valkey: cached}
+	if err := w.refreshUpgradeAnnotations(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{upgradingAnnotation: annotationTrue, "mine": "y"}
+	if !maps.Equal(cached.Annotations, want) {
+		t.Errorf("annotations %v, want %v", cached.Annotations, want)
 	}
 }

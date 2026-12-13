@@ -53,6 +53,31 @@ func (w *perNodeWorkload) load(ctx context.Context) (*workloadState, error) {
 	return w.r.loadPerNode(ctx, w.r.Client, w.valkey)
 }
 
+// refreshUpgradeAnnotations reads the Valkey's upgrade annotations from the
+// API server. The Valkey comes from the cache, which may not have seen the
+// last reconcile's write of them yet: admitTemplate would then decide again
+// from what was there before, take an edit of its own for the user's, or
+// drop a place halfway through a rollout. The shared model keeps them on
+// its StatefulSet, which is read live.
+func (w *perNodeWorkload) refreshUpgradeAnnotations(ctx context.Context) error {
+	live := &hyperv1.Valkey{}
+	if err := w.r.apiReader().Get(ctx, client.ObjectKeyFromObject(w.valkey), live); err != nil {
+		return fmt.Errorf("reading the upgrade annotations of the Valkey: %w", err)
+	}
+	for _, k := range upgradeAnnotations {
+		v, ok := live.Annotations[k]
+		if !ok {
+			delete(w.valkey.Annotations, k)
+			continue
+		}
+		if w.valkey.Annotations == nil {
+			w.valkey.Annotations = map[string]string{}
+		}
+		w.valkey.Annotations[k] = v
+	}
+	return nil
+}
+
 // loadPerNode reads a PerNode Valkey's workload through reader.
 func (r *ValkeyReconciler) loadPerNode(ctx context.Context, reader client.Reader, valkey *hyperv1.Valkey) (*workloadState, error) {
 	list := &appsv1.StatefulSetList{}
@@ -73,13 +98,16 @@ func (r *ValkeyReconciler) loadPerNode(ctx context.Context, reader client.Reader
 	if err := reader.List(ctx, pods, client.InNamespace(valkey.Namespace), client.MatchingLabels(resources.SelectorLabels(valkey))); err != nil {
 		return nil, err
 	}
-	return perNodeState(sets, pods.Items), nil
+	return perNodeState(sets, pods.Items, resources.PodCount(valkey)), nil
 }
 
 // perNodeState is the state of a PerNode workload: its node StatefulSets and
-// the Valkey's pods.
-func perNodeState(sets []*appsv1.StatefulSet, pods []corev1.Pod) *workloadState {
-	st := &workloadState{upToDate: true}
+// the Valkey's pods. Its size is want, the node count the spec asks for, or
+// more while a shrink still has nodes above it: a node below want whose
+// StatefulSet is missing (deleted, or not made yet) counts, so that the
+// rollout sees its pod is missing.
+func perNodeState(sets []*appsv1.StatefulSet, pods []corev1.Pod, want int32) *workloadState {
+	st := &workloadState{upToDate: true, size: want}
 	live := map[int]*appsv1.StatefulSet{}
 	for _, set := range sets {
 		idx, err := strconv.Atoi(set.Labels[resources.NodeLabel])
@@ -161,20 +189,6 @@ func nodeReleased(set *appsv1.StatefulSet, idx, partition int) bool {
 	return !rolloutHeld(set)
 }
 
-// topSet is the StatefulSet of the highest node that has one, whose pod
-// template is st.template; nil if there is none (or no st).
-func (st *workloadState) topSet() *appsv1.StatefulSet {
-	if st == nil {
-		return nil
-	}
-	for i := len(st.nodes) - 1; i >= 0; i-- {
-		if set := st.nodes[i].set; set != nil {
-			return set
-		}
-	}
-	return nil
-}
-
 // templateRevision names a node's pod template without what names the node,
 // so every node of a template has the same one.
 func templateRevision(t *corev1.PodTemplateSpec) string {
@@ -229,6 +243,9 @@ func (w *perNodeWorkload) hibernate(ctx context.Context, st *workloadState) erro
 		}
 	}
 	// Its place in an operator upgrade goes too (see sharedWorkload).
+	if err := w.refreshUpgradeAnnotations(ctx); err != nil {
+		return err
+	}
 	ann := maps.Clone(w.valkey.Annotations)
 	delete(ann, upgradingAnnotation)
 	return w.r.setUpgradeAnnotations(ctx, w.valkey, ann)
@@ -274,6 +291,9 @@ func (w *perNodeWorkload) apply(ctx context.Context, holdReplicas bool) error {
 	if err != nil {
 		return err
 	}
+	if err := w.refreshUpgradeAnnotations(ctx); err != nil {
+		return err
+	}
 	st, err := w.load(ctx)
 	if err != nil {
 		return err
@@ -304,7 +324,7 @@ func (w *perNodeWorkload) apply(ctx context.Context, holdReplicas bool) error {
 	if err := w.updateNodes(ctx, plans, wait); err != nil {
 		return err
 	}
-	created, err := w.createNodes(ctx, shared, st, want, wait)
+	created, err := w.createNodes(ctx, shared, st, plans, want)
 	if err != nil {
 		return err
 	}
@@ -350,7 +370,15 @@ func (w *perNodeWorkload) admit(ctx context.Context, st *workloadState, plans []
 	switch {
 	case len(plans) == 0:
 		// Nothing runs yet: every node is made on this operator's template.
-		return r.appliedAnnotations(valkey), "", false, nil
+		ann := r.appliedAnnotations(valkey)
+		if place := valkey.Annotations[upgradingAnnotation]; place != "" {
+			// Its nodes are gone (deleted by hand, say) and come back on the
+			// new template, still in the place it holds: given back, another
+			// Valkey would take it while these are remade. settledAnnotations
+			// gives it back once the cluster is healthy.
+			ann[upgradingAnnotation] = place
+		}
+		return ann, "", false, nil
 	case slices.ContainsFunc(plans, func(p *nodePlan) bool { return p.changes }):
 		// Node 0's template, whichever nodes have a StatefulSet: the pending
 		// upgrade's hash must not change because one is missing for a while.
@@ -384,7 +412,10 @@ func (w *perNodeWorkload) updateNodes(ctx context.Context, plans []*nodePlan, wa
 			sts.Spec.UpdateStrategy = partitioned(0)
 		}
 		if wait != "" {
-			// The template stays as it is, and with it what it was made from.
+			// The template stays as it is, and with it what it was made from:
+			// plan put the spec's shape on, which the live template may not
+			// have been made with.
+			delete(sts.Annotations, resources.UserConfigShapeAnnotation)
 			setUserConfigShape(sts, p.existing.Annotations[resources.UserConfigShapeAnnotation])
 		}
 		// Compared with the dry run's result, which has the API server's
@@ -437,13 +468,17 @@ func setStoredPartition(stored *appsv1.StatefulSet, s appsv1.StatefulSetUpdateSt
 }
 
 // createNodes makes the StatefulSets of the nodes below want that have
-// none: on the latest template, or the live one while an upgrade waits. One
+// none, on the pod template updateNodes applied to the others (plans): the
+// latest, the live one while an upgrade waits, or the live labels and
+// annotations where only those change. A new node on a template of its own
+// would change the workload's revision (see perNodeState), taken from the
+// top node. Without other nodes it is the latest template. One
 // below a held rollout's partition is made held too, so the rollout still
 // hands its shard over before it releases the node: a pod the StatefulSet
 // adopts (one orphaned when its StatefulSet went) is kept as it is, and a new
 // one starts on the latest template, as the old one isn't at hand. Others are
 // made released. It returns how many it made.
-func (w *perNodeWorkload) createNodes(ctx context.Context, shared *appsv1.StatefulSet, st *workloadState, want int, wait string) (int, error) {
+func (w *perNodeWorkload) createNodes(ctx context.Context, shared *appsv1.StatefulSet, st *workloadState, plans []*nodePlan, want int) (int, error) {
 	r, valkey := w.r, w.valkey
 	created := 0
 	for i := 0; i < want; i++ {
@@ -451,10 +486,11 @@ func (w *perNodeWorkload) createNodes(ctx context.Context, shared *appsv1.Statef
 			continue
 		}
 		sts := resources.NodeStatefulSet(valkey, shared, i)
-		if top := st.topSet(); wait != "" && top != nil {
-			// The live template, and with it what it was made from: the new
+		if len(plans) > 0 {
+			// With what it was made from: while an upgrade waits, the new
 			// shape would keep its config hash (keepLiveConfigHash) when the
 			// new template is applied, though it may need a restart.
+			top := plans[len(plans)-1].desired
 			sts.Spec.Template = retarget(valkey, &top.Spec.Template, i)
 			setUserConfigShape(sts, top.Annotations[resources.UserConfigShapeAnnotation])
 		} else {

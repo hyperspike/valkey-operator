@@ -200,7 +200,12 @@ func (r *ValkeyReconciler) isShrinking(ctx context.Context, valkey *hyperv1.Valk
 	if err != nil || st == nil {
 		return false, err
 	}
-	return st.size > resources.PodCount(valkey), nil
+	size := st.size
+	if st.sts != nil {
+		// Hibernated: the size it wakes at (see hibernatedReplicasAnnotation).
+		size = max(size, hibernatedReplicas(st.sts))
+	}
+	return size > resources.PodCount(valkey), nil
 }
 
 func (r *ValkeyReconciler) validateValkeySpec(valkey *hyperv1.Valkey) error {
