@@ -31,6 +31,11 @@ const (
 	// ACLRotationsKey holds, as JSON, until when each user whose password
 	// changed keeps its previous ones: {"orders": "2026-12-13T10:00:00Z"}.
 	ACLRotationsKey = "acl-rotations"
+	// ACLOwnersKey holds, as JSON, the UID of the ValkeyUser each user of
+	// the file belongs to: {"orders": "<uid>"}. A user that passes to another
+	// ValkeyUser (one with the same username, once the first is deleted)
+	// doesn't keep the first one's password or rules.
+	ACLOwnersKey = "acl-owners"
 	// ACLRevisionAnnotation is the revision of users.acl, on the auth.conf
 	// Secret.
 	ACLRevisionAnnotation = "hyperspike.io/acl-revision"
@@ -61,6 +66,8 @@ type ACL struct {
 	Users []ACLUser
 	// Rotations are until when users keep their previous passwords.
 	Rotations map[string]time.Time
+	// Owners are the UIDs of the ValkeyUsers the users belong to.
+	Owners map[string]string
 }
 
 // ValkeyUserRules are the ACL rules a ValkeyUser's spec grants, in order:
@@ -202,6 +209,24 @@ func UnmarshalRotations(b []byte) map[string]time.Time {
 		if t, err := time.Parse(time.RFC3339, v); err == nil {
 			out[k] = t
 		}
+	}
+	return out
+}
+
+// MarshalOwners encodes ACL.Owners for the auth.conf Secret; nil for none.
+func MarshalOwners(o map[string]string) []byte {
+	if len(o) == 0 {
+		return nil
+	}
+	b, _ := json.Marshal(o) // a map of strings always marshals
+	return b
+}
+
+// UnmarshalOwners decodes MarshalOwners; nil for what it can't read.
+func UnmarshalOwners(b []byte) map[string]string {
+	var out map[string]string
+	if len(b) == 0 || json.Unmarshal(b, &out) != nil {
+		return nil
 	}
 	return out
 }

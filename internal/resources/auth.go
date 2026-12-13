@@ -185,6 +185,9 @@ func AuthConfSecret(valkey *hyperv1.Valkey, password, previous, revision string,
 		if r := MarshalRotations(acl.Rotations); r != nil {
 			secret.Data[ACLRotationsKey] = r
 		}
+		if o := MarshalOwners(acl.Owners); o != nil {
+			secret.Data[ACLOwnersKey] = o
+		}
 		annotations[ACLRevisionAnnotation] = rev
 	}
 	if previous != "" {

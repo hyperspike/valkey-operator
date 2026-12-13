@@ -71,3 +71,12 @@ func TestRotationsRoundTrip(t *testing.T) {
 		t.Error("unreadable rotations aren't dropped")
 	}
 }
+
+func TestOwnersRoundTrip(t *testing.T) {
+	if MarshalOwners(nil) != nil || UnmarshalOwners(nil) != nil || UnmarshalOwners([]byte("{")) != nil {
+		t.Error("no owners isn't nil")
+	}
+	if got := UnmarshalOwners(MarshalOwners(map[string]string{"orders": "uid"})); got["orders"] != "uid" || len(got) != 1 {
+		t.Errorf("round trip = %v", got)
+	}
+}

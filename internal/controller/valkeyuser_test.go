@@ -141,16 +141,32 @@ func TestDesiredACL(t *testing.T) {
 	if err := controllerutil.SetControllerReference(off, offSecret, userScheme(t)); err != nil {
 		t.Fatal(err)
 	}
+	// Takes over gone's username: neither gone's password nor its rules.
+	heir := testUser("heir", 1, true)
+	heir.Spec.Username = "gone"
+	heir.Spec.PasswordSecret = &hyperv1.UserPasswordSecret{Name: "heir-pw", Key: "password"}
+	// Takes over a username, its rules not accepted yet: not in the file.
+	heir2 := testUser("heir2", 2, false)
+	heir2.Status.AcceptedGeneration = 1
+	heir2.Spec.Username = "pending2"
+	heir2.Spec.PasswordSecret = &hyperv1.UserPasswordSecret{Name: "pending-pw", Key: "password"}
 
 	file, _ := resources.RenderACLFile([]string{"pw"}, resources.InternalPasswords{}, []resources.ACLUser{
 		{Name: "own", Enabled: true, Hashes: []string{resources.PasswordHash("old")}, Rules: []string{"~own:*", "+@read"}},
 		{Name: "pending", Enabled: true, Hashes: []string{resources.PasswordHash("p")}, Rules: []string{"~old:*"}},
-		{Name: "gone", Enabled: true, Hashes: []string{resources.PasswordHash("g")}},
+		{Name: "gone", Enabled: true, Hashes: []string{resources.PasswordHash("g")}, Rules: []string{"+@all"}},
+		{Name: "pending2", Enabled: true, Hashes: []string{resources.PasswordHash("p2")}, Rules: []string{"+@all"}},
 	})
-	existing := &corev1.Secret{Data: map[string][]byte{resources.ACLFileKey: []byte(file)}}
+	existing := &corev1.Secret{Data: map[string][]byte{
+		resources.ACLFileKey: []byte(file),
+		resources.ACLOwnersKey: resources.MarshalOwners(map[string]string{
+			"own": string(own.UID), "pending": string(pending.UID), "gone": string(gone.UID), "pending2": "uid-deleted",
+		}),
+	}}
 
-	c := userFixture(t, vk, own, pending, fresh, stolen, gone, other, off, offSecret,
-		userSecret("own-pw", "new"), userSecret("pending-pw", "p"), userSecret(GeneratedUserSecretName(stolen), "s"))
+	c := userFixture(t, vk, own, pending, fresh, stolen, gone, other, off, offSecret, heir, heir2,
+		userSecret("own-pw", "new"), userSecret("pending-pw", "p"), userSecret(GeneratedUserSecretName(stolen), "s"),
+		userSecret("heir-pw", "h"))
 	r := &ValkeyReconciler{Client: c}
 	acl, err := r.desiredACL(context.Background(), vk, existing)
 	if err != nil {
@@ -162,7 +178,7 @@ func TestDesiredACL(t *testing.T) {
 		got[u.Name] = u
 		names = append(names, u.Name)
 	}
-	if want := []string{"off", "own", "pending"}; !slices.Equal(names, want) {
+	if want := []string{"gone", "off", "own", "pending"}; !slices.Equal(names, want) {
 		t.Fatalf("users = %v, want %v", names, want)
 	}
 	if u := got["own"]; !slices.Equal(u.Hashes, []string{resources.PasswordHash("new"), resources.PasswordHash("old")}) ||
@@ -174,6 +190,13 @@ func TestDesiredACL(t *testing.T) {
 	}
 	if u := got["off"]; u.Enabled || !slices.Equal(u.Hashes, []string{resources.PasswordHash("off-pw")}) {
 		t.Errorf("off = %+v", u)
+	}
+	if u := got["gone"]; !slices.Equal(u.Hashes, []string{resources.PasswordHash("h")}) ||
+		!slices.Equal(u.Rules, resources.ValkeyUserRules(&heir.Spec)) || !acl.Rotations["gone"].IsZero() {
+		t.Errorf("heir took over gone's password or rules: %+v, rotations %v", u, acl.Rotations)
+	}
+	if acl.Owners["gone"] != string(heir.UID) || acl.Owners["own"] != string(own.UID) || len(acl.Owners) != 4 {
+		t.Errorf("owners = %v", acl.Owners)
 	}
 }
 
@@ -431,5 +454,41 @@ func TestValkeyUserReleasedByHibernatingValkey(t *testing.T) {
 	}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(u), u); err == nil {
 		t.Error("a hibernating Valkey holds the user's deletion")
+	}
+}
+
+// A deleted user whose username another ValkeyUser takes over is held until
+// no node runs its own line.
+func TestValkeyUserTakenOver(t *testing.T) {
+	ctx := context.Background()
+	t0 := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	first := testUser("first", 1, true)
+	first.Spec.Username = "app"
+	first.CreationTimestamp = t0
+	first.Finalizers = []string{valkeyUserFinalizer}
+	second := testUser("second", 1, false)
+	second.Spec.Username = "app"
+	second.CreationTimestamp = metav1.NewTime(t0.Add(time.Hour))
+	r, c, vk := userReconcileFixture(t, first, second)
+	reconcileUser(t, r, c, "first") // its Secret
+	writeACL(t, c, vk, true)
+	if err := c.Delete(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	// second takes over, and is accepted, before the file drops first.
+	reconcileUser(t, r, c, "second")
+	if got := reconcileUser(t, r, c, "first"); userCondition(got, hyperv1.ValkeyUserReady).Reason != reasonUserDeleting {
+		t.Errorf("first released while the nodes run its line: %+v", got.Status)
+	}
+	writeACL(t, c, vk, false)
+	if got := reconcileUser(t, r, c, "first"); userCondition(got, hyperv1.ValkeyUserReady).Reason != reasonUserDeleting {
+		t.Errorf("first released before the nodes loaded the file without it: %+v", got.Status)
+	}
+	writeACL(t, c, vk, true)
+	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(first)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(first), first); err == nil {
+		t.Errorf("first outlived its line: %v", first.Finalizers)
 	}
 }

@@ -161,19 +161,26 @@ func userPassword(ctx context.Context, c client.Reader, u *hyperv1.ValkeyUser) (
 func (r *ValkeyReconciler) desiredACL(ctx context.Context, valkey *hyperv1.Valkey, existing *corev1.Secret) (resources.ACL, error) {
 	var current map[string]resources.ACLUser
 	var rotations map[string]time.Time
+	var owners map[string]string
 	if existing != nil {
 		current = resources.ParseACLFile(string(existing.Data[resources.ACLFileKey]))
 		rotations = resources.UnmarshalRotations(existing.Data[resources.ACLRotationsKey])
+		owners = resources.UnmarshalOwners(existing.Data[resources.ACLOwnersKey])
 	}
 	users, err := valkeyUsersOf(ctx, r.Client, valkey)
 	if err != nil {
 		return resources.ACL{}, err
 	}
 	now := aclNow()
-	acl := resources.ACL{Rotations: map[string]time.Time{}}
+	acl := resources.ACL{Rotations: map[string]time.Time{}, Owners: map[string]string{}}
 	for _, u := range usernameOwners(users) {
 		name := u.Username()
 		was, had := current[name]
+		if owners[name] != string(u.UID) {
+			// Another ValkeyUser's line, one deleted since: its rules and
+			// passwords are not this one's.
+			was, had = resources.ACLUser{}, false
+		}
 		au := resources.ACLUser{Name: name}
 		switch {
 		case userAccepted(u):
@@ -203,6 +210,7 @@ func (r *ValkeyReconciler) desiredACL(ctx context.Context, valkey *hyperv1.Valke
 		if !until.IsZero() {
 			acl.Rotations[name] = until
 		}
+		acl.Owners[name] = string(u.UID)
 		acl.Users = append(acl.Users, au)
 	}
 	return acl, nil

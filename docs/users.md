@@ -143,7 +143,9 @@ restart.
 - `Unsupported`: the Valkey allows anonymous access, or is a member of a
   [global Valkey](design/multi-cluster.md). Neither has ACL users.
 - `Conflict`: another `ValkeyUser` of the same Valkey defines the same
-  username. The oldest one wins.
+  username. The oldest one wins. Once it is deleted, the next takes the
+  username over with its own password and rules: nothing of the deleted
+  one's, not even through the rotation grace period.
 - `SecretMissing`: the password Secret or its key doesn't exist.
   `SecretConflict` on `SecretReady` means a Secret of the generated name
   exists that this `ValkeyUser` doesn't own. The operator leaves it alone.

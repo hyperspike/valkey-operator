@@ -411,19 +411,11 @@ func (r *ValkeyUserReconciler) finalize(ctx context.Context, u *hyperv1.ValkeyUs
 }
 
 // userGone reports whether no node runs the user any more, and if not, why.
-// A user another ValkeyUser now defines counts as gone.
+// A line of the file another ValkeyUser now owns (one with the same
+// username) is not this one's: it has neither its password nor its rules.
 func (r *ValkeyUserReconciler) userGone(ctx context.Context, u *hyperv1.ValkeyUser, valkey *hyperv1.Valkey) (bool, string, error) {
 	if valkey == nil || valkey.DeletionTimestamp != nil || !resources.InternalUsers(valkey) {
 		return true, "", nil
-	}
-	users, err := valkeyUsersOf(ctx, r.Client, valkey)
-	if err != nil {
-		return false, "", err
-	}
-	for _, o := range users {
-		if o.Username() == u.Username() {
-			return true, "", nil
-		}
 	}
 	// No pod runs, and the reconcile that wakes the Valkey rewrites the ACL
 	// file before it starts any.
@@ -434,7 +426,9 @@ func (r *ValkeyUserReconciler) userGone(ctx context.Context, u *hyperv1.ValkeyUs
 	if err != nil || secret == nil {
 		return secret == nil && err == nil, "", err
 	}
-	if _, ok := resources.ParseACLFile(string(secret.Data[resources.ACLFileKey]))[u.Username()]; ok {
+	owners := resources.UnmarshalOwners(secret.Data[resources.ACLOwnersKey])
+	if _, ok := resources.ParseACLFile(string(secret.Data[resources.ACLFileKey]))[u.Username()]; ok &&
+		owners[u.Username()] == string(u.UID) {
 		if paused(valkey) {
 			return false, fmt.Sprintf("Valkey %s is paused: the user is removed once it is resumed", valkey.Name), nil
 		}
