@@ -12,7 +12,9 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -90,10 +92,16 @@ var _ = Describe("The PerNode workload", func() {
 		Expect(live.Annotations).To(HaveKeyWithValue(operatorAnnotation, r().operatorID()))
 		Expect(live.Annotations).To(HaveKey(appliedGenerationAnnotation))
 
-		// Applying it again changes nothing.
+		// Applying it again changes nothing, and says so: no Updated event,
+		// though the live StatefulSets have the API server's defaults.
 		version := node(valkey, 0).ResourceVersion
+		recorder := w.(*perNodeWorkload).r.Recorder.(*events.FakeRecorder)
+		for len(recorder.Events) > 0 {
+			<-recorder.Events
+		}
 		Expect(w.apply(ctx, false)).To(Succeed())
 		Expect(node(valkey, 0).ResourceVersion).To(Equal(version))
+		Expect(recorder.Events).To(BeEmpty())
 
 		// A new template is held on every node.
 		valkey.Spec.Image = "valkey:next"
@@ -172,6 +180,84 @@ var _ = Describe("The PerNode workload", func() {
 		pvc := &corev1.PersistentVolumeClaim{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: "default", Name: "valkey-data-vk-pernode-owned-0"}, pvc)).To(Succeed())
 		Expect(metav1.IsControlledBy(pvc, valkey)).To(BeTrue())
+
+		// Switched to Retain, the claims are no longer the Valkey's: deleting
+		// it keeps them.
+		valkey.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted = appsv1.RetainPersistentVolumeClaimRetentionPolicyType
+		Expect(r().workload(valkey).apply(ctx, false)).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pvc), pvc)).To(Succeed())
+		Expect(pvc.OwnerReferences).To(BeEmpty())
+
+		// And back to Delete, they are again, as is a claim made for it
+		// beforehand (by a restore, say).
+		restored := resources.NodeClaim(valkey, 1)
+		Expect(k8sClient.Create(ctx, restored)).To(Succeed())
+		valkey.Spec.Shards = 2
+		valkey.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted = appsv1.DeletePersistentVolumeClaimRetentionPolicyType
+		Expect(r().workload(valkey).apply(ctx, false)).To(Succeed())
+		for _, name := range []string{"valkey-data-vk-pernode-owned-0", "valkey-data-vk-pernode-owned-1"} {
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: "default", Name: name}, pvc)).To(Succeed())
+			Expect(metav1.IsControlledBy(pvc, valkey)).To(BeTrue(), name)
+		}
+	})
+
+	It("keeps its place in an operator upgrade when a node's write fails", func() {
+		operator := func(version, image string, c client.Client) *ValkeyReconciler {
+			rec := r()
+			rec.Client = c
+			rec.GlobalConfig = &globalcfg.Config{OperatorVersion: version, ValkeyImage: image, SidecarImage: "sidecar:test",
+				Nodes: 3, MaxConcurrentUpgrades: 1}
+			return rec
+		}
+		valkey := create("vk-pernode-place", hyperspikeiov1.ValkeySpec{Shards: 2, AnonymousAuth: true,
+			WorkloadModel: hyperspikeiov1.WorkloadPerNode})
+		Expect(operator("v1", "valkey:1", k8sClient).workload(valkey).apply(ctx, false)).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(valkey), valkey)).To(Succeed())
+		valkey.Status.Ready = true
+
+		// The new operator takes a place, and the write of node 1 fails after
+		// node 0 has its template.
+		v2 := operator("v2", "valkey:2", &failingApply{Client: k8sClient, name: resources.NodeName(valkey, 1)})
+		Expect(v2.workload(valkey).apply(ctx, false)).To(MatchError(ContainSubstring("node write refused")))
+		Expect(node(valkey, 0).Spec.Template.Spec.Containers[0].Image).To(Equal("valkey:2"))
+		Expect(node(valkey, 1).Spec.Template.Spec.Containers[0].Image).To(Equal("valkey:1"))
+		// The place is the Valkey's: another one counts it.
+		live := &hyperspikeiov1.Valkey{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(valkey), live)).To(Succeed())
+		Expect(live.Annotations).To(HaveKeyWithValue(upgradingAnnotation, annotationTrue))
+
+		// The next reconcile applies the rest, in the place it has.
+		Expect(operator("v2", "valkey:2", k8sClient).workload(live).apply(ctx, false)).To(Succeed())
+		Expect(node(valkey, 1).Spec.Template.Spec.Containers[0].Image).To(Equal("valkey:2"))
+		Expect(meta.IsStatusConditionTrue(live.Status.Conditions, ConditionUpgradePending)).To(BeFalse())
+	})
+
+	It("makes a node added while an upgrade waits from the live template, and records its shape", func() {
+		operator := func(version, image string) *ValkeyReconciler {
+			rec := r()
+			rec.GlobalConfig = &globalcfg.Config{OperatorVersion: version, ValkeyImage: image, SidecarImage: "sidecar:test",
+				Nodes: 3, MaxConcurrentUpgrades: 1}
+			return rec
+		}
+		valkey := create("vk-pernode-wait", hyperspikeiov1.ValkeySpec{Shards: 1, AnonymousAuth: true,
+			WorkloadModel: hyperspikeiov1.WorkloadPerNode})
+		Expect(operator("v1", "valkey:1").workload(valkey).apply(ctx, false)).To(Succeed())
+		Expect(node(valkey, 0).Annotations).NotTo(HaveKey(resources.UserConfigShapeAnnotation))
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(valkey), valkey)).To(Succeed())
+
+		// A new operator, whose template waits as the cluster isn't healthy,
+		// and meanwhile a scale up and a config of another shape.
+		valkey.Spec.Shards = 2
+		valkey.Spec.ExtraConfig = "io-threads 2"
+		Expect(operator("v2", "valkey:2").workload(valkey).apply(ctx, false)).To(Succeed())
+		Expect(meta.FindStatusCondition(valkey.Status.Conditions, ConditionUpgradePending)).NotTo(BeNil())
+		Expect(meta.IsStatusConditionTrue(valkey.Status.Conditions, ConditionUpgradePending)).To(BeTrue())
+
+		added := node(valkey, 1)
+		Expect(added.Spec.Template.Spec.Containers[0].Image).To(Equal("valkey:1"))
+		Expect(added.Spec.Template.Labels).To(HaveKeyWithValue(resources.NodeLabel, "1"))
+		Expect(added.Annotations).NotTo(HaveKey(resources.UserConfigShapeAnnotation),
+			"the shape of the live template, not of the spec")
 	})
 
 	It("makes no claims on emptyDir", func() {
@@ -205,3 +291,18 @@ var _ = Describe("The PerNode workload", func() {
 		Expect(k8sClient.Create(ctx, global)).To(MatchError(ContainSubstring("PerNode does not apply to a member of a global Valkey")))
 	})
 })
+
+// failingApply refuses the (not dry-run) apply of the object called name.
+type failingApply struct {
+	client.Client
+	name string
+}
+
+func (f *failingApply) Apply(ctx context.Context, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+	o := &client.ApplyOptions{}
+	o.ApplyOptions(opts)
+	if named, ok := obj.(interface{ GetName() string }); ok && named.GetName() == f.name && len(o.DryRun) == 0 {
+		return fmt.Errorf("node write refused")
+	}
+	return f.Client.Apply(ctx, obj, opts...)
+}

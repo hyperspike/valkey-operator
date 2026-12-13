@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -146,6 +147,20 @@ func perNodeState(sets []*appsv1.StatefulSet, pods []corev1.Pod) *workloadState 
 	return st
 }
 
+// topSet is the StatefulSet of the highest node that has one, whose pod
+// template is st.template; nil if there is none (or no st).
+func (st *workloadState) topSet() *appsv1.StatefulSet {
+	if st == nil {
+		return nil
+	}
+	for i := len(st.nodes) - 1; i >= 0; i-- {
+		if set := st.nodes[i].set; set != nil {
+			return set
+		}
+	}
+	return nil
+}
+
 // templateRevision names a node's pod template without what names the node,
 // so every node of a template has the same one.
 func templateRevision(t *corev1.PodTemplateSpec) string {
@@ -225,6 +240,9 @@ type nodePlan struct {
 	idx      int
 	existing *appsv1.StatefulSet
 	desired  *appsv1.StatefulSet
+	// stored is desired as the API server would store it, with its defaults:
+	// what to compare existing with.
+	stored *appsv1.StatefulSet
 	// changes is true when the desired pod template restarts the pod.
 	changes bool
 }
@@ -254,14 +272,16 @@ func (w *perNodeWorkload) apply(ctx context.Context, holdReplicas bool) error {
 	if err != nil {
 		return err
 	}
-	applied := false
-	if took {
-		// It took a place: give it back unless it is applied.
-		defer func() {
-			if !applied {
-				r.places.release(client.ObjectKeyFromObject(valkey))
-			}
-		}()
+	// The annotations go first: once on the Valkey they hold the place it
+	// took, also if a node's write below fails and leaves some nodes on the
+	// new template. The next reconcile, which finds the place there, applies
+	// the rest. Written after the nodes, a failure in between would give the
+	// place back to another Valkey while this one's rollout had begun.
+	if err := r.setUpgradeAnnotations(ctx, valkey, ann); err != nil {
+		if took {
+			r.places.release(client.ObjectKeyFromObject(valkey))
+		}
+		return err
 	}
 	if err := w.updateNodes(ctx, plans, wait); err != nil {
 		return err
@@ -275,10 +295,6 @@ func (w *perNodeWorkload) apply(ctx context.Context, holdReplicas bool) error {
 			return err
 		}
 	}
-	if err := r.setUpgradeAnnotations(ctx, valkey, ann); err != nil {
-		return err
-	}
-	applied = true
 	r.setModuleImageCondition(valkey, true)
 	r.setUpgradePending(valkey, wait)
 	w.checkClaims(ctx)
@@ -350,7 +366,14 @@ func (w *perNodeWorkload) updateNodes(ctx context.Context, plans []*nodePlan, wa
 			// The template stays as it is, and with it what it was made from.
 			setUserConfigShape(sts, p.existing.Annotations[resources.UserConfigShapeAnnotation])
 		}
-		diff, err := changedFields(&p.existing.Spec, &sts.Spec)
+		// Compared with the dry run's result, which has the API server's
+		// defaults as existing does: sts has none, so it would always differ.
+		after := p.stored.DeepCopy()
+		if p.changes && wait != "" {
+			after.Spec.Template = p.existing.Spec.Template
+		}
+		setStoredPartition(after, sts.Spec.UpdateStrategy)
+		diff, err := changedFields(&p.existing.Spec, &after.Spec)
 		if err != nil {
 			return err
 		}
@@ -371,11 +394,25 @@ func (w *perNodeWorkload) updateNodes(ctx context.Context, plans []*nodePlan, wa
 		msg := fmt.Sprintf("%d StatefulSets of %s/%s are updated (%s)", len(names), valkey.Namespace, valkey.Name,
 			strings.Join(slices.Sorted(maps.Keys(fields)), ", "))
 		if len(msg) > 1000 {
-			msg = msg[:1000] + "...)"
+			// Cut on a character's boundary; the ")" closes the field list.
+			msg = strings.ToValidUTF8(msg[:1000], "") + "...)"
 		}
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Updated", "Update", "%s", msg)
 	}
 	return nil
+}
+
+// setStoredPartition puts the partition of the update strategy updateNodes
+// applies into a dry run's result, made with another one. The rest of the
+// strategy is as the dry run stored it, with the API server's defaults.
+func setStoredPartition(stored *appsv1.StatefulSet, s appsv1.StatefulSetUpdateStrategy) {
+	if s.RollingUpdate == nil {
+		return
+	}
+	if stored.Spec.UpdateStrategy.RollingUpdate == nil {
+		stored.Spec.UpdateStrategy.RollingUpdate = &appsv1.RollingUpdateStatefulSetStrategy{}
+	}
+	stored.Spec.UpdateStrategy.RollingUpdate.Partition = s.RollingUpdate.Partition
 }
 
 // createNodes makes the StatefulSets of the nodes below want that have
@@ -389,9 +426,14 @@ func (w *perNodeWorkload) createNodes(ctx context.Context, shared *appsv1.Statef
 			continue
 		}
 		sts := resources.NodeStatefulSet(valkey, shared, i)
-		setUserConfigShape(sts, resources.UserConfigShape(valkey))
-		if wait != "" && st != nil && st.template != nil {
-			sts.Spec.Template = retarget(valkey, st.template, i)
+		if top := st.topSet(); wait != "" && top != nil {
+			// The live template, and with it what it was made from: the new
+			// shape would keep its config hash (keepLiveConfigHash) when the
+			// new template is applied, though it may need a restart.
+			sts.Spec.Template = retarget(valkey, &top.Spec.Template, i)
+			setUserConfigShape(sts, top.Annotations[resources.UserConfigShapeAnnotation])
+		} else {
+			setUserConfigShape(sts, resources.UserConfigShape(valkey))
 		}
 		sts.Spec.UpdateStrategy = partitioned(0)
 		if resources.HasModuleImage(valkey) {
@@ -466,17 +508,19 @@ func (w *perNodeWorkload) plan(ctx context.Context, shared, existing *appsv1.Sta
 	if err := r.checkModuleVolumes(valkey, &stored.Spec.Template.Spec); err != nil {
 		return nil, err
 	}
-	return &nodePlan{idx: idx, existing: existing, desired: sts,
+	return &nodePlan{idx: idx, existing: existing, desired: sts, stored: stored,
 		changes: !equality.Semantic.DeepEqual(stored.Spec.Template, existing.Spec.Template)}, nil
 }
 
-// applyClaims makes the data claims of nodes 0 to want-1 that don't exist.
-// An existing claim is left as it is.
+// applyClaims makes the data claims of nodes 0 to want-1 that don't exist,
+// and keeps the Valkey's ownership of every node claim in line with
+// whenDeleted (see ownClaim). An existing claim is otherwise left as it is.
 func (w *perNodeWorkload) applyClaims(ctx context.Context, want int) error {
 	r, valkey := w.r, w.valkey
 	if valkey.Spec.EmptyDir != nil {
 		return nil
 	}
+	owned := w.claimsOwned()
 	for i := 0; i < want; i++ {
 		pvc := resources.NodeClaim(valkey, i)
 		err := r.Get(ctx, client.ObjectKeyFromObject(pvc), &corev1.PersistentVolumeClaim{})
@@ -486,7 +530,7 @@ func (w *perNodeWorkload) applyClaims(ctx context.Context, want int) error {
 		if !apierrors.IsNotFound(err) {
 			return err
 		}
-		if p := resources.RetentionPolicy(valkey); p != nil && p.WhenDeleted == appsv1.DeletePersistentVolumeClaimRetentionPolicyType {
+		if owned {
 			if err := controllerutil.SetControllerReference(valkey, pvc, r.Scheme); err != nil {
 				return err
 			}
@@ -496,6 +540,60 @@ func (w *perNodeWorkload) applyClaims(ctx context.Context, want int) error {
 		}
 		log.FromContext(ctx).Info("created data claim", "claim", pvc.Name)
 	}
+	// Those that exist: made with another whenDeleted than the spec has now,
+	// by a restore, or kept by a scale-down, as the StatefulSet controller
+	// does with the claims of its templates.
+	claims := &corev1.PersistentVolumeClaimList{}
+	if err := r.List(ctx, claims, client.InNamespace(valkey.Namespace),
+		client.MatchingLabels(resources.SelectorLabels(valkey)), client.HasLabels{resources.NodeLabel}); err != nil {
+		return fmt.Errorf("listing the data claims: %w", err)
+	}
+	for i := range claims.Items {
+		if err := w.ownClaim(ctx, &claims.Items[i], owned); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// claimsOwned reports whether the Valkey is to own its claims, so that they
+// go with it: with whenDeleted Delete.
+func (w *perNodeWorkload) claimsOwned() bool {
+	p := resources.RetentionPolicy(w.valkey)
+	return p != nil && p.WhenDeleted == appsv1.DeletePersistentVolumeClaimRetentionPolicyType
+}
+
+// ownClaim makes the Valkey the controller of one of its node claims, or
+// takes its reference off, as owned says. A claim that isn't one of the
+// Valkey's nodes', or that something else controls, is left as it is.
+func (w *perNodeWorkload) ownClaim(ctx context.Context, pvc *corev1.PersistentVolumeClaim, owned bool) error {
+	r, valkey := w.r, w.valkey
+	idx, err := strconv.Atoi(pvc.Labels[resources.NodeLabel])
+	if err != nil || pvc.Name != resources.DataClaimName(valkey, idx) || pvc.DeletionTimestamp != nil {
+		return nil
+	}
+	if owned == metav1.IsControlledBy(pvc, valkey) {
+		return nil
+	}
+	patch := client.MergeFromWithOptions(pvc.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	if owned {
+		if err := controllerutil.SetControllerReference(valkey, pvc, r.Scheme); err != nil {
+			var taken *controllerutil.AlreadyOwnedError
+			if errors.As(err, &taken) {
+				log.FromContext(ctx).Info("data claim has another controller: not owning it", "claim", pvc.Name, "owner", taken.Owner.Name)
+				return nil
+			}
+			return err
+		}
+	} else {
+		pvc.OwnerReferences = slices.DeleteFunc(pvc.OwnerReferences, func(o metav1.OwnerReference) bool {
+			return o.UID == valkey.UID
+		})
+	}
+	if err := r.Patch(ctx, pvc, patch); client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("updating the owner of claim %s: %w", pvc.Name, err)
+	}
+	log.FromContext(ctx).Info("updated data claim owner", "claim", pvc.Name, "ownedByValkey", owned)
 	return nil
 }
 
