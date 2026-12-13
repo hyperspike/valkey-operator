@@ -1,7 +1,7 @@
 # Design note: when the operator sends CLUSTER FAILOVER TAKEOVER and CLUSTER FORGET
 
-Status: audit of the code as of the Phase 0/1 refactor (audit item 0.14).
-No behaviour changed.
+Status: audit of the code as of the Phase 0/1 refactor (audit item 0.14),
+plus the manual-approval gate (rule 5).
 
 `CLUSTER FAILOVER TAKEOVER` promotes a replica without the agreement of its
 primary or of a majority of primaries. Sent while the old primary is still
@@ -36,7 +36,12 @@ this order:
    skipped while any surge pod exists (`surgeInProgress`).
 4. The live nodes do not own every slot (`replicasToPromote`): if they do,
    Valkey has already failed the shard over and nothing is sent.
-5. The chosen replica is the one with the highest replication offset, and
+5. Under `spec.takeoverPolicy: Manual` (the default unless the Valkey is a
+   cache: `persistence.mode: none` or `emptyDir`), the vanished primary's
+   node ID is listed in the `hyperspike.io/approve-takeover` annotation.
+   Until then the Valkey is `Degraded` with reason `AwaitingManualTakeover`
+   and nothing is promoted or forgotten.
+6. The chosen replica is the one with the highest replication offset, and
    it is asked for its `ROLE` first, so a TAKEOVER that an earlier reconcile
    already sent is not repeated.
 

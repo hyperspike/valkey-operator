@@ -164,6 +164,22 @@ func (f *topologyFixture) shape() []string {
 	return out
 }
 
+// nodeID is the cluster node ID of a pod.
+func (f *topologyFixture) nodeID(pod string) string {
+	f.t.Helper()
+	snap, err := f.r.observeAfresh(context.Background(), f.vk, resources.Valkey)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	for _, n := range nodeStatuses(snap) {
+		if n.Name == pod {
+			return n.ID
+		}
+	}
+	f.t.Fatalf("no node %s", pod)
+	return ""
+}
+
 func (f *topologyFixture) want(shape ...string) {
 	f.t.Helper()
 	if got := f.shape(); !slices.Equal(got, shape) {
@@ -219,6 +235,7 @@ func TestTopologyScales(t *testing.T) {
 // replica before its old ID is forgotten.
 func TestTopologyReplacesALostPrimary(t *testing.T) {
 	f := newTopology(t, "9.0.1", 3, 1)
+	f.vk.Spec.TakeoverPolicy = hyperv1.TakeoverAutomatic
 	f.settle()
 	f.sim.Fill()
 	f.stop("vk-0")
@@ -232,6 +249,79 @@ func TestTopologyReplacesALostPrimary(t *testing.T) {
 	}
 	if got := f.shape(); len(got) != 3 || !strings.HasPrefix(got[2], "vk-3 0-5460") {
 		t.Errorf("shape = %q, want vk-3 to have taken the first shard", got)
+	}
+}
+
+// Under takeoverPolicy Manual the replica of a vanished primary waits for
+// the annotation to name the primary, and the Valkey is Degraded meanwhile.
+func TestTopologyWaitsToTakeOver(t *testing.T) {
+	f := newTopology(t, "9.0.1", 3, 1)
+	if got := takeoverPolicy(f.vk); got != hyperv1.TakeoverManual {
+		t.Fatalf("default policy with volumes = %s, want Manual", got)
+	}
+	f.settle()
+	f.sim.Fill()
+	old := f.nodeID("vk-0")
+	f.stop("vk-0")
+	f.start("vk-0")
+
+	waiting := func() metav1.Condition {
+		t.Helper()
+		ctx, done := withSession(context.Background())
+		defer done()
+		vk := f.vk.DeepCopy()
+		ctx, tr := withStatusTracker(ctx, vk)
+		err := f.r.reconcileTopology(ctx, vk)
+		if !errors.Is(err, errClusterNotReady) {
+			t.Fatalf("waiting for approval: %v, want not ready", err)
+		}
+		setStandardConditions(vk, tr, err)
+		return condition(t, vk, hyperv1.ValkeyConditionDegraded)
+	}
+	for range 10 {
+		_ = f.pass()
+	}
+	for _, c := range f.sim.Commands {
+		if strings.Contains(c, "takeover") {
+			t.Fatalf("took over without approval: %v", f.sim.Commands)
+		}
+	}
+	c := waiting()
+	if c.Status != metav1.ConditionTrue || c.Reason != ReasonAwaitingManualTakeover || !strings.Contains(c.Message, old) {
+		t.Fatalf("Degraded = %s %s %q, want True AwaitingManualTakeover naming %s", c.Status, c.Reason, c.Message, old)
+	}
+
+	// Another ID approves nothing.
+	f.vk.Annotations = map[string]string{ApproveTakeoverAnnotation: "0000000000000000000000000000000000000000"}
+	if c := waiting(); c.Reason != ReasonAwaitingManualTakeover {
+		t.Fatalf("Degraded reason = %s after approving another ID", c.Reason)
+	}
+
+	f.vk.Annotations[ApproveTakeoverAnnotation] = "0000000000000000000000000000000000000000, " + old
+	f.settle()
+	if n := f.sim.Keys(); n != 16384 {
+		t.Errorf("%d keys, want 16384", n)
+	}
+	if got := f.shape(); len(got) != 3 || !strings.HasPrefix(got[2], "vk-3 0-5460") {
+		t.Errorf("shape = %q, want vk-3 to have taken the first shard", got)
+	}
+}
+
+func TestTakeoverPolicyDefault(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		spec hyperv1.ValkeySpec
+		want hyperv1.TakeoverPolicy
+	}{
+		{"volumes", hyperv1.ValkeySpec{}, hyperv1.TakeoverManual},
+		{"rdb", hyperv1.ValkeySpec{Persistence: &hyperv1.PersistenceSpec{Mode: hyperv1.PersistenceRDB}}, hyperv1.TakeoverManual},
+		{"none", hyperv1.ValkeySpec{Persistence: &hyperv1.PersistenceSpec{Mode: hyperv1.PersistenceNone}}, hyperv1.TakeoverAutomatic},
+		{"emptyDir", hyperv1.ValkeySpec{EmptyDir: &corev1.EmptyDirVolumeSource{}}, hyperv1.TakeoverAutomatic},
+		{"explicit", hyperv1.ValkeySpec{EmptyDir: &corev1.EmptyDirVolumeSource{}, TakeoverPolicy: hyperv1.TakeoverManual}, hyperv1.TakeoverManual},
+	} {
+		if got := takeoverPolicy(&hyperv1.Valkey{Spec: tc.spec}); got != tc.want {
+			t.Errorf("%s: %s, want %s", tc.name, got, tc.want)
+		}
 	}
 }
 

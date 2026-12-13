@@ -77,7 +77,7 @@ the rest of the status describes, and four standard conditions:
 | `Ready` | the cluster serves the current spec: it is `Available` and not `Progressing` |
 | `Available` | every node is reachable and the cluster owns every slot |
 | `Progressing` | the operator is changing the cluster: creating, scaling, resharding, rolling the pods, switching persistence, or hibernating |
-| `Degraded` | the last reconcile failed (`ReconcileError`), or the spec cannot be acted on (`InvalidSpec`) |
+| `Degraded` | the last reconcile failed (`ReconcileError`), the spec cannot be acted on (`InvalidSpec`), or a takeover waits for approval (`AwaitingManualTakeover`, see [storage](storage.md#losing-a-primarys-volume)) |
 
 ```shell
 kubectl wait valkey/my-valkey --for=condition=Ready

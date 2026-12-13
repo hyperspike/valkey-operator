@@ -2526,6 +2526,24 @@ spec:
                         type: string
                     type: object
                 type: object
+              takeoverPolicy:
+                description: |-
+                  TakeoverPolicy says who decides to promote a replica with CLUSTER
+                  FAILOVER TAKEOVER, which needs no vote, when its primary's pod came
+                  back without its data (a lost volume, an emptyDir) and Valkey's own
+                  election did not replace it. Automatic promotes the replica with the
+                  most data straight away. Manual waits for a person: the Valkey is
+                  Degraded with reason AwaitingManualTakeover, naming the vanished
+                  primaries, and the operator promotes a replica of each one the
+                  annotation hyperspike.io/approve-takeover lists by node ID
+                  (comma-separated). The shard's slots are unserved until then.
+
+                  Unset, it is Automatic for a cache (persistence mode none, or
+                  emptyDir), whose data a restart loses anyway, and Manual otherwise.
+                enum:
+                - Automatic
+                - Manual
+                type: string
               terminationGracePeriodSeconds:
                 description: |-
                   TerminationGracePeriodSeconds is how long a pod gets to stop. A

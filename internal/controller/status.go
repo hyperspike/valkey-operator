@@ -51,6 +51,9 @@ type statusTracker struct {
 	// serving is set when the cluster serves every key although it doesn't
 	// have its shape yet.
 	serving bool
+	// awaitingTakeover is set while a TAKEOVER waits for a person to
+	// approve it (takeoverPolicy Manual).
+	awaitingTakeover string
 }
 
 // withStatusTracker starts tracking valkey's status for this reconcile.
@@ -231,11 +234,14 @@ func setStandardConditions(valkey *hyperv1.Valkey, t *statusTracker, rerr error)
 		return
 	}
 
-	// Degraded: the reconcile failed. Transient states requeue without an
-	// error and are Progressing instead.
-	if failed {
+	// Degraded: the reconcile failed, or a TAKEOVER waits for a person.
+	// Transient states requeue without an error and are Progressing instead.
+	switch {
+	case t.awaitingTakeover != "":
+		set(hyperv1.ValkeyConditionDegraded, metav1.ConditionTrue, ReasonAwaitingManualTakeover, t.awaitingTakeover)
+	case failed:
 		set(hyperv1.ValkeyConditionDegraded, metav1.ConditionTrue, "ReconcileError", rerr.Error())
-	} else {
+	default:
 		set(hyperv1.ValkeyConditionDegraded, metav1.ConditionFalse, "AsExpected", "the last reconcile succeeded")
 	}
 
