@@ -21,11 +21,11 @@
 # keeps it from an election. A clean exit through the preStop hook or Valkey
 # 9's shutdown-on-sigterm failover leaves the node a replica, so it starts at
 # once; one whose handover didn't finish starts at once too, when the preStop
-# hook's marker shows it saved a snapshot with writes paused. The
-# hold ends when a replica of this node, or another primary, reports a node
-# other than this one primary of any of this node's slots, or about three node timeouts (the longest of the
-# replicas' and the other primaries') after the script started; the node then
-# starts as before. From the first check on, HOLD
+# hook's marker shows it saved a snapshot with writes paused. The hold ends
+# when a replica of this node, or another primary, reports a node other than
+# this one primary of any of this node's slots, or about three node timeouts
+# (the longest of the replicas' and the other primaries') after the script
+# started; the node then starts as before. From the first check on, HOLD
 # exists, which the liveness probe takes for alive, and SIGTERM ends the
 # script, as there is no server yet to shut down.
 
