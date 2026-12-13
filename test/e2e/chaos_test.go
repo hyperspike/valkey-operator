@@ -269,8 +269,10 @@ spec:
 		Eventually(restarts, time.Minute, time.Second).ShouldNot(Equal(before))
 		// Its writes are in the append-only file: start.sh has nothing to
 		// wait for, and the server starts straight away.
-		Eventually(func() (string, error) { return valkeyCLI(pod, pw, "", "ping") }, time.Minute, time.Second).
-			Should(Equal("PONG"))
+		Eventually(func() (string, error) {
+			out, err := valkeyCLI(pod, pw, "", "ping")
+			return strings.TrimSpace(out), err
+		}, time.Minute, time.Second).Should(Equal("PONG"))
 		logs, err := kubectl("logs", pod, "-c", "valkey")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(logs).NotTo(ContainSubstring("waiting up to"), "start.sh held back a primary with an append-only file")
