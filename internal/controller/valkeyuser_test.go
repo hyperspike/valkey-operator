@@ -123,6 +123,8 @@ func TestDesiredACL(t *testing.T) {
 	pending := testUser("pending", 2, false)
 	pending.Status.AcceptedGeneration = 1
 	pending.Spec.PasswordSecret = &hyperv1.UserPasswordSecret{Name: "pending-pw", Key: "password"}
+	// Turned off with its new spec: off at once, before the rules check.
+	pending.Spec.Enabled = ptr.To(false)
 	// Never accepted: not in the file.
 	fresh := testUser("fresh", 1, false)
 	// Generated Secret, but someone else's: no password yet.
@@ -187,6 +189,9 @@ func TestDesiredACL(t *testing.T) {
 	}
 	if u := got["pending"]; !slices.Equal(u.Rules, []string{"~old:*"}) {
 		t.Errorf("pending's unaccepted rules were written: %v", u.Rules)
+	}
+	if got["pending"].Enabled {
+		t.Errorf("pending wasn't turned off until its rules are accepted")
 	}
 	if u := got["off"]; u.Enabled || !slices.Equal(u.Hashes, []string{resources.PasswordHash("off-pw")}) {
 		t.Errorf("off = %+v", u)

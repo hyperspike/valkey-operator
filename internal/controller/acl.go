@@ -186,8 +186,11 @@ func (r *ValkeyReconciler) desiredACL(ctx context.Context, valkey *hyperv1.Valke
 		case userAccepted(u):
 			au.Enabled, au.Rules = userEnabled(u), resources.ValkeyUserRules(&u.Spec)
 		case had:
-			// Rules the Valkey hasn't accepted (yet) leave the user as it was.
-			au.Enabled, au.Rules = was.Enabled, was.Rules
+			// Rules the Valkey hasn't accepted (yet) leave the user's rules
+			// as they were. Turning it on or off can't break the file, and
+			// doesn't wait for the check: a user is turned off at once, even
+			// while the Valkey isn't ready or refuses its new rules.
+			au.Enabled, au.Rules = userEnabled(u), was.Rules
 		default:
 			continue
 		}

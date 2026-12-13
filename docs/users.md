@@ -119,6 +119,8 @@ throwaway user that stays off and is deleted straight away. Rules that Valkey
 refuses, such as an unknown command, set the `ValkeyUser`'s `Accepted`
 condition to `False` with Valkey's error. The nodes keep running the rules the
 user had before, and a new user isn't created until its rules are accepted.
+`enabled` doesn't wait for the check: turning a user off takes effect even
+while its new rules are refused or the Valkey isn't ready.
 
 ### The first user on an older cluster
 
