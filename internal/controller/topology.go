@@ -235,6 +235,11 @@ func (r *ValkeyReconciler) replaceVanished(ctx context.Context, t *topology) err
 		promote = nil
 	}
 	if len(promote) > 0 {
+		// Under takeoverPolicy Manual a person decides that the old primary
+		// is gone for good.
+		if promote = r.gateTakeovers(ctx, t.valkey, promote); len(promote) == 0 {
+			return notReadyf("waiting for %s to approve taking over from vanished primaries", ApproveTakeoverAnnotation)
+		}
 		return r.promoteReplicas(ctx, t.valkey, promote)
 	}
 

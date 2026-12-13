@@ -102,3 +102,37 @@ before it applies the edit.
 The operator records the mode on each data volume (the
 `hyperspike.io/persistence` annotation). If a Valkey is deleted and recreated
 over its retained volumes, it starts in the recorded mode and switches live.
+
+## Losing a primary's volume
+
+A primary whose volume is lost (deleted, or a node with local storage gone)
+comes back empty, with a new node ID. Valkey's own election normally promotes
+one of its replicas before then. When it can't (too few primaries left to
+vote, say), the operator can promote the replica with the most data with
+`CLUSTER FAILOVER TAKEOVER`. TAKEOVER needs no vote, so it is only safe once
+the old primary is gone for good: if it is still running somewhere, the shard
+splits and the writes it acknowledges afterwards are lost.
+
+`spec.takeoverPolicy` decides who makes that call:
+
+- `Automatic`: the operator promotes straight away. This is the default for a
+  cache (`persistence.mode: none`, or `emptyDir`), whose pods lose their data
+  on every restart anyway.
+- `Manual`: the default otherwise. The operator promotes nothing, the shard's
+  slots go unserved, and the Valkey is `Degraded` with reason
+  `AwaitingManualTakeover`. The condition names each vanished primary's node
+  ID, with the replica that would take over and its replication offset:
+
+  ```sh
+  kubectl get valkey <name> -o jsonpath='{.status.conditions[?(@.type=="Degraded")].message}'
+  ```
+
+  Check that the old primary is really gone, then approve by node ID
+  (comma-separate several):
+
+  ```sh
+  kubectl annotate valkey <name> hyperspike.io/approve-takeover=<node-id>
+  ```
+
+  Node IDs are never reused, so a leftover approval can't approve a later
+  takeover; remove the annotation whenever convenient.

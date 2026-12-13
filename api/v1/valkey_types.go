@@ -259,6 +259,21 @@ type ValkeySpec struct {
 	// +optional
 	WorkloadModel WorkloadModel `json:"workloadModel,omitempty"`
 
+	// TakeoverPolicy says who decides to promote a replica with CLUSTER
+	// FAILOVER TAKEOVER, which needs no vote, when its primary's pod came
+	// back without its data (a lost volume, an emptyDir) and Valkey's own
+	// election did not replace it. Automatic promotes the replica with the
+	// most data straight away. Manual waits for a person: the Valkey is
+	// Degraded with reason AwaitingManualTakeover, naming the vanished
+	// primaries, and the operator promotes a replica of each one the
+	// annotation hyperspike.io/approve-takeover lists by node ID
+	// (comma-separated). The shard's slots are unserved until then.
+	//
+	// Unset, it is Automatic for a cache (persistence mode none, or
+	// emptyDir), whose data a restart loses anyway, and Manual otherwise.
+	// +optional
+	TakeoverPolicy TakeoverPolicy `json:"takeoverPolicy,omitempty"`
+
 	// Global makes this Valkey a member of the ValkeyGlobal with the same
 	// name: one Valkey Cluster spanning several Kubernetes clusters. Its
 	// nodes, tls, servicePassword and anonymousAuth must match the
@@ -944,6 +959,17 @@ type ValkeyList struct {
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []Valkey `json:"items"`
 }
+
+// TakeoverPolicy says who decides on a CLUSTER FAILOVER TAKEOVER.
+// +kubebuilder:validation:Enum=Automatic;Manual
+type TakeoverPolicy string
+
+const (
+	// TakeoverAutomatic lets the operator promote the replica on its own.
+	TakeoverAutomatic TakeoverPolicy = "Automatic"
+	// TakeoverManual waits for the hyperspike.io/approve-takeover annotation.
+	TakeoverManual TakeoverPolicy = "Manual"
+)
 
 // WorkloadModel is how a Valkey's nodes are run.
 // +kubebuilder:validation:Enum=StatefulSet;PerNode
