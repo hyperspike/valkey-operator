@@ -1618,6 +1618,18 @@ spec:
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(prev).To(BeEmpty(), "the old password is still kept")
 		}, 2*time.Minute, 5*time.Second).Should(Succeed())
+		// The pods restarted with users.acl keeping the old password too:
+		// it is dropped by each node loading the file again, once the
+		// kubelet has refreshed its copy, which takes up to a minute or so.
+		Eventually(func(g Gomega) {
+			out, err := kubectl("get", "secret", authConf, "-o",
+				`jsonpath={.metadata.annotations.hyperspike\.io/acl-revision}`)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(out).NotTo(BeEmpty())
+			loaded, err := kubectl("get", "valkey", name, "-o", "jsonpath={.status.aclRevision}")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(loaded).To(Equal(out), "every node runs the ACL file without the old password")
+		}, 3*time.Minute, 5*time.Second).Should(Succeed())
 
 		By("refusing the old password and serving every key with the new one")
 		for i := 0; i < 6; i++ {
