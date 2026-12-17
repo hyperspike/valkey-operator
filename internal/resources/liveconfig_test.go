@@ -90,6 +90,22 @@ func TestAddLiveDirectives(t *testing.T) {
 	}
 }
 
+func TestRestartConfigHash(t *testing.T) {
+	hash := "abc"
+	// Without a hash of its own: the spec has no user config left.
+	for _, step := range []struct{ desired, want string }{
+		{"", "restart-1-"}, {"abc", "restart-2-abc"}, {"abc", "restart-3-abc"},
+	} {
+		hash = RestartConfigHash(hash, step.desired)
+		if hash != step.want || !IsRestartConfigHash(hash) {
+			t.Errorf("got %q, want %q", hash, step.want)
+		}
+	}
+	if IsRestartConfigHash("abc") {
+		t.Error("the hash of a spec counts as a restart hash")
+	}
+}
+
 func TestCompareUserConfigShape(t *testing.T) {
 	with := func(extra string) *hyperv1.Valkey {
 		return &hyperv1.Valkey{Spec: hyperv1.ValkeySpec{ExtraConfig: extra}}

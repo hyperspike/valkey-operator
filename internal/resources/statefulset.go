@@ -725,12 +725,17 @@ func AddLiveDirectives(recorded string, valkey *hyperv1.Valkey) string {
 const restartHashPrefix = "restart-"
 
 // RestartConfigHash is the UserConfigHashAnnotation that restarts pods made
-// with the hash was. The hash of the spec alone may not: a live directive
-// added without a restart left the hash as it was, and removing it brings the
-// spec back to that same hash.
+// with the hash was: restart-<count>-<desired>, where desired is the hash of
+// the spec. That hash alone may not restart them: a live directive added
+// without a restart left the hash as it was, and removing it brings the spec
+// back to that same hash. The count goes up each time, so no value comes back.
 func RestartConfigHash(was, desired string) string {
-	sum := sha256.Sum256([]byte("restart\x00" + was + "\x00" + desired))
-	return restartHashPrefix + hex.EncodeToString(sum[:8])
+	count := 0
+	if rest, ok := strings.CutPrefix(was, restartHashPrefix); ok {
+		n, _, _ := strings.Cut(rest, "-")
+		count, _ = strconv.Atoi(n)
+	}
+	return restartHashPrefix + strconv.Itoa(count+1) + "-" + desired
 }
 
 // IsRestartConfigHash reports whether hash is a RestartConfigHash.
