@@ -75,7 +75,12 @@ func (r *ValkeyReconciler) liveConfigPhase(ctx context.Context, s *scope) (ctrl.
 	}
 	if len(failed) > 0 {
 		msg := "applying extraConfig: " + strings.Join(failed, "; ")
-		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "ConfigFailed", "Configure", "%s", msg)
+		note := msg
+		if len(note) > 1000 {
+			// An event's message holds 1024 characters; the condition has it all.
+			note = strings.ToValidUTF8(note[:1000], "") + "..."
+		}
+		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "ConfigFailed", "Configure", "%s", note)
 		setConfigCondition(valkey, metav1.ConditionFalse, "Failed", msg)
 		return ctrl.Result{RequeueAfter: liveConfigRetry}, nil
 	}
@@ -85,7 +90,8 @@ func (r *ValkeyReconciler) liveConfigPhase(ctx context.Context, s *scope) (ctrl.
 }
 
 // applyLiveSettings sets on one node each setting whose value differs from
-// what it runs, and returns the directives it set.
+// what it runs, and returns the directives it set. The error names every
+// setting the node refused.
 func applyLiveSettings(ctx context.Context, vc valkeyClient.Client, settings []resources.LiveSetting) ([]string, error) {
 	names := make([]string, len(settings))
 	for i, s := range settings {
@@ -96,20 +102,28 @@ func applyLiveSettings(ctx context.Context, vc valkeyClient.Client, settings []r
 		return nil, fmt.Errorf("CONFIG GET: %w", err)
 	}
 	var sets [][2]string
-	var set []string
 	for _, s := range settings {
 		if v, ok := live[s.Directive]; ok && resources.SameLiveValue(s.Directive, v, s.Value) {
 			continue
 		}
 		sets = append(sets, [2]string{s.Directive, s.Value})
-		set = append(set, s.Directive)
 	}
-	// One at a time, so the ones before a refused value stay applied and are
-	// reported as such.
-	for i, kv := range sets {
-		if err := configSet(ctx, vc, [][2]string{kv}); err != nil {
-			return set[:i], err
+	// One at a time, so that a refused value holds back none of the others.
+	var set, refused []string
+	for _, kv := range sets {
+		err := configSet(ctx, vc, [][2]string{kv})
+		if err == nil {
+			set = append(set, kv[0])
+			continue
 		}
+		refused = append(refused, err.Error())
+		if answer := (*valkeyClient.ValkeyError)(nil); !errors.As(err, &answer) {
+			// The node is gone: the others would fail too.
+			break
+		}
+	}
+	if len(refused) > 0 {
+		return set, errors.New(strings.Join(refused, "; "))
 	}
 	return set, nil
 }

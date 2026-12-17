@@ -3,6 +3,8 @@ package resources
 import (
 	"reflect"
 	"testing"
+
+	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 )
 
 func TestLiveSettings(t *testing.T) {
@@ -62,5 +64,77 @@ func TestSameLiveValue(t *testing.T) {
 		if got := SameLiveValue(tt.directive, tt.live, tt.want); got != tt.same {
 			t.Errorf("SameLiveValue(%q, %q, %q) = %v", tt.directive, tt.live, tt.want, got)
 		}
+	}
+}
+
+func TestAddLiveDirectives(t *testing.T) {
+	with := func(extra string) *hyperv1.Valkey {
+		return &hyperv1.Valkey{Spec: hyperv1.ValkeySpec{ExtraConfig: extra}}
+	}
+	legacy := func(extra string) string { return hashUserConfig(with(extra), withoutLiveValues(extra)) }
+	tests := []struct{ name, recorded, now, want string }{
+		{"none", NoUserConfigShape, "", NoUserConfigShape},
+		{"first", NoUserConfigShape, "hz 20", UserConfigShape(with("hz 20"))},
+		{"keeps the rest and what is gone", UserConfigShape(with("io-threads 2\ntimeout 5")), "io-threads 4\nhz 20",
+			UserConfigShape(with("io-threads 2\nhz 20\ntimeout 5"))},
+		{"listed already", UserConfigShape(with("hz 20")), "hz 30", UserConfigShape(with("hz 20"))},
+		{"legacy, matching", legacy("hz 20"), "hz 30", UserConfigShape(with("hz 30"))},
+		{"legacy, other", legacy("hz 20"), "hz 20\ntimeout 5", legacy("hz 20")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := AddLiveDirectives(tt.recorded, with(tt.now)); got != tt.want {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRestartConfigHash(t *testing.T) {
+	hash := "abc"
+	// Without a hash of its own: the spec has no user config left.
+	for _, step := range []struct{ desired, want string }{
+		{"", "restart-1-"}, {"abc", "restart-2-abc"}, {"abc", "restart-3-abc"},
+	} {
+		hash = RestartConfigHash(hash, step.desired)
+		if hash != step.want || !IsRestartConfigHash(hash) {
+			t.Errorf("got %q, want %q", hash, step.want)
+		}
+	}
+	if IsRestartConfigHash("abc") {
+		t.Error("the hash of a spec counts as a restart hash")
+	}
+}
+
+func TestCompareUserConfigShape(t *testing.T) {
+	with := func(extra string) *hyperv1.Valkey {
+		return &hyperv1.Valkey{Spec: hyperv1.ValkeySpec{ExtraConfig: extra}}
+	}
+	// As operators before shapes listed the live directives recorded it.
+	legacy := func(extra string) string { return hashUserConfig(with(extra), withoutLiveValues(extra)) }
+	tests := []struct {
+		name, recorded, now string
+		same, removed       bool
+	}{
+		{"new value", UserConfigShape(with("hz 10")), "hz 20", true, false},
+		{"live added", UserConfigShape(with("io-threads 4")), "io-threads 4\nhz 20\n", true, false},
+		{"live added first", UserConfigShape(with("hz 20")), "timeout 5\nhz 20", true, false},
+		{"first extraConfig", NoUserConfigShape, "hz 20\n", true, false},
+		{"first extraConfig needs a restart", NoUserConfigShape, "hz 20\nio-threads 4", false, false},
+		{"other added", UserConfigShape(with("hz 20")), "hz 20\nio-threads 4", false, false},
+		{"live removed", UserConfigShape(with("hz 20\ntimeout 5")), "hz 20", false, true},
+		{"all removed", UserConfigShape(with("hz 20")), "", false, true},
+		{"live swapped", UserConfigShape(with("hz 20")), "timeout 5", false, true},
+		{"legacy, unchanged", legacy("hz 20\n"), "hz 20\n", true, false},
+		{"legacy, new value", legacy("hz 20\n"), "hz 30\n", true, false},
+		{"legacy, live added", legacy("hz 20\n"), "hz 20\ntimeout 5\n", false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			same, removed := CompareUserConfigShape(tt.recorded, with(tt.now))
+			if same != tt.same || removed != tt.removed {
+				t.Errorf("got same=%v removed=%v, want same=%v removed=%v", same, removed, tt.same, tt.removed)
+			}
+		})
 	}
 }

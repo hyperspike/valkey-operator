@@ -141,7 +141,7 @@ func (r *ValkeyReconciler) reconcileStatefulSet(ctx context.Context, valkey *hyp
 	}
 	if wait != "" {
 		// The template stays as it is, and with it what it was made from.
-		setUserConfigShape(sts, existing.Annotations[resources.UserConfigShapeAnnotation])
+		setUserConfigShape(sts, waitingConfigShape(valkey, existing))
 	} else {
 		setUserConfigShape(sts, resources.UserConfigShape(valkey))
 	}
@@ -230,24 +230,66 @@ func keepImmutable(existing, sts *appsv1.StatefulSet) {
 }
 
 // keepLiveConfigHash keeps the pod template's config hash when modules and
-// extraConfig differ from what the pods were made from only in the values of
-// live directives, which the liveConfig phase applies without a restart.
+// extraConfig differ from what the pods were made from only in live
+// directives that were added or have a new value, which the liveConfig phase
+// applies without a restart. When one was removed, it makes sure the hash
+// changes, and from then on never goes back to an earlier one: a pod that a
+// rollout hasn't restarted yet may still run what was removed, and on the
+// hash it was made with it would count as up to date.
 func keepLiveConfigHash(valkey *hyperv1.Valkey, existing, sts *appsv1.StatefulSet) {
-	shape := existing.Annotations[resources.UserConfigShapeAnnotation]
-	was, ok := existing.Spec.Template.Annotations[resources.UserConfigHashAnnotation]
-	if shape == "" || !ok || shape != resources.UserConfigShape(valkey) {
+	shape := recordedConfigShape(existing)
+	if shape == "" {
+		return
+	}
+	was, hashed := existing.Spec.Template.Annotations[resources.UserConfigHashAnnotation]
+	same, removed := resources.CompareUserConfigShape(shape, valkey)
+	hash := was
+	switch {
+	case removed, !same && resources.IsRestartConfigHash(was):
+		hash = resources.RestartConfigHash(was, sts.Spec.Template.Annotations[resources.UserConfigHashAnnotation])
+	case !same:
+		return
+	case !hashed:
+		// Made without any extraConfig, and all it has now is live.
+		delete(sts.Spec.Template.Annotations, resources.UserConfigHashAnnotation)
 		return
 	}
 	if sts.Spec.Template.Annotations == nil {
 		sts.Spec.Template.Annotations = map[string]string{}
 	}
-	sts.Spec.Template.Annotations[resources.UserConfigHashAnnotation] = was
+	sts.Spec.Template.Annotations[resources.UserConfigHashAnnotation] = hash
 }
 
-// setUserConfigShape records what the pod template's config hash stands for,
-// less the live values.
-func setUserConfigShape(sts *appsv1.StatefulSet, shape string) {
+// recordedConfigShape is the shape of what a StatefulSet's pods were made
+// from and given since, or "" if it is from before shapes and there is no
+// telling.
+func recordedConfigShape(existing *appsv1.StatefulSet) string {
+	if shape := existing.Annotations[resources.UserConfigShapeAnnotation]; shape != "" {
+		return shape
+	}
+	if _, hashed := existing.Spec.Template.Annotations[resources.UserConfigHashAnnotation]; hashed {
+		return ""
+	}
+	return resources.NoUserConfigShape
+}
+
+// waitingConfigShape is the shape to record while a new pod template waits:
+// that of the live template, with the live directives the spec has now. The
+// liveConfig phase doesn't wait, so the nodes are given those, and removing
+// one has to restart them.
+func waitingConfigShape(valkey *hyperv1.Valkey, existing *appsv1.StatefulSet) string {
+	shape := recordedConfigShape(existing)
 	if shape == "" {
+		return ""
+	}
+	return resources.AddLiveDirectives(shape, valkey)
+}
+
+// setUserConfigShape records what the pods are made from and given since. A
+// StatefulSet with no config hash and no shape has no user config.
+func setUserConfigShape(sts *appsv1.StatefulSet, shape string) {
+	_, hashed := sts.Spec.Template.Annotations[resources.UserConfigHashAnnotation]
+	if shape == "" || shape == resources.NoUserConfigShape && !hashed {
 		return
 	}
 	if sts.Annotations == nil {

@@ -55,8 +55,8 @@ func TestPodAnnotationsUserConfigHash(t *testing.T) {
 	}
 
 	// The shape leaves the values of live directives out.
-	if UserConfigShape(base) != "" {
-		t.Error("shape set without modules or extraConfig")
+	if UserConfigShape(base) != NoUserConfigShape {
+		t.Error("a Valkey without modules or extraConfig has a shape of its own")
 	}
 	shape := UserConfigShape(withExtra)
 	if UserConfigShape(changed) != shape {

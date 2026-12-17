@@ -590,12 +590,14 @@ const (
 // on the command line.
 const UserConfigHashAnnotation = "hyperspike.io/user-config-hash"
 
-// UserConfigShapeAnnotation records on the StatefulSet the hash of the same
-// parts without the values of the live directives (see LiveDirectives),
-// which the operator applies with CONFIG SET. While it stays the same, the
-// controller keeps the pod template's UserConfigHashAnnotation, so a new
-// value for a live directive restarts nothing. It is not on the pod template,
-// where adding it would have restarted the pods of every Valkey once.
+// UserConfigShapeAnnotation records on the StatefulSet what its pods were
+// made from, or given since: the hash of the same parts without the lines of
+// the live directives (see LiveDirectives), a slash, and the live directives
+// set. The operator applies those with CONFIG SET, so while the hash stays
+// the same and no directive goes away, the controller keeps the pod
+// template's UserConfigHashAnnotation, and restarts nothing. It is not on the
+// pod template, where adding it would have restarted the pods of every Valkey
+// once.
 const UserConfigShapeAnnotation = "hyperspike.io/user-config-shape"
 
 // podAnnotations returns the StatefulSet pod template annotations. The config
@@ -608,7 +610,7 @@ func podAnnotations(valkey *hyperv1.Valkey) map[string]string {
 		a = MergeLabels(a, userPodAnnotations(pm.Annotations))
 		a[PodMetadataHashAnnotation] = podMetadataHash(pm)
 	}
-	h := userConfigHash(valkey, valkey.Spec.ExtraConfig)
+	h := userConfigHash(valkey)
 	if h == "" {
 		return a
 	}
@@ -664,16 +666,93 @@ func podLabels(valkey *hyperv1.Valkey) map[string]string {
 	return MergeLabels(MergeLabels(Labels(valkey), pm.Labels), SelectorLabels(valkey))
 }
 
-// UserConfigShape is the value of UserConfigShapeAnnotation, or "" when
-// valkey.conf loads no modules and extraConfig is empty.
+// NoUserConfigShape is the shape of a Valkey whose valkey.conf loads no
+// modules and whose extraConfig is empty.
+var NoUserConfigShape = UserConfigShape(&hyperv1.Valkey{})
+
+// UserConfigShape is the value of UserConfigShapeAnnotation.
 func UserConfigShape(valkey *hyperv1.Valkey) string {
-	return userConfigHash(valkey, withoutLiveValues(valkey.Spec.ExtraConfig))
+	settings := LiveSettings(valkey.Spec.ExtraConfig)
+	live := make([]string, len(settings))
+	for i, s := range settings {
+		live[i] = s.Directive
+	}
+	slices.Sort(live)
+	return hashUserConfig(valkey, withoutLiveLines(valkey.Spec.ExtraConfig)) + "/" + strings.Join(live, ",")
 }
 
-func userConfigHash(valkey *hyperv1.Valkey, extra string) string {
+// CompareUserConfigShape compares the shape recorded on a StatefulSet with
+// the Valkey's. same reports that they differ at most in live directives that
+// were added, which need no restart. removed reports that a live directive
+// is gone: the nodes run the value it had until they restart, as they can't
+// be told to go back to a default.
+func CompareUserConfigShape(recorded string, valkey *hyperv1.Valkey) (same, removed bool) {
+	rest, names, ok := strings.Cut(recorded, "/")
+	if !ok {
+		// From an operator that hashed the names of the live directives along
+		// with the rest, and restarted the pods when one was added.
+		return recorded == hashUserConfig(valkey, withoutLiveValues(valkey.Spec.ExtraConfig)), false
+	}
+	nowRest, nowNames, _ := strings.Cut(UserConfigShape(valkey), "/")
+	now := strings.Split(nowNames, ",")
+	for _, d := range strings.Split(names, ",") {
+		if d != "" && !slices.Contains(now, d) {
+			return false, true
+		}
+	}
+	return rest == nowRest, false
+}
+
+// AddLiveDirectives returns the recorded shape with the live directives of
+// the Valkey added to those it lists. One from before shapes listed them is
+// replaced if it matches the Valkey, and can't be added to otherwise.
+func AddLiveDirectives(recorded string, valkey *hyperv1.Valkey) string {
+	now := UserConfigShape(valkey)
+	rest, names, ok := strings.Cut(recorded, "/")
+	if !ok {
+		if same, _ := CompareUserConfigShape(recorded, valkey); same {
+			return now
+		}
+		return recorded
+	}
+	_, nowNames, _ := strings.Cut(now, "/")
+	live := slices.DeleteFunc(strings.Split(names+","+nowNames, ","), func(d string) bool { return d == "" })
+	slices.Sort(live)
+	return rest + "/" + strings.Join(slices.Compact(live), ",")
+}
+
+// restartHashPrefix tells a RestartConfigHash from the hash of a spec.
+const restartHashPrefix = "restart-"
+
+// RestartConfigHash is the UserConfigHashAnnotation that restarts pods made
+// with the hash was: restart-<count>-<desired>, where desired is the hash of
+// the spec. That hash alone may not restart them: a live directive added
+// without a restart left the hash as it was, and removing it brings the spec
+// back to that same hash. The count goes up each time, so no value comes back.
+func RestartConfigHash(was, desired string) string {
+	count := 0
+	if rest, ok := strings.CutPrefix(was, restartHashPrefix); ok {
+		n, _, _ := strings.Cut(rest, "-")
+		count, _ = strconv.Atoi(n)
+	}
+	return restartHashPrefix + strconv.Itoa(count+1) + "-" + desired
+}
+
+// IsRestartConfigHash reports whether hash is a RestartConfigHash.
+func IsRestartConfigHash(hash string) bool {
+	return strings.HasPrefix(hash, restartHashPrefix)
+}
+
+// userConfigHash is the value of UserConfigHashAnnotation, or "" when
+// valkey.conf loads no modules and extraConfig is empty.
+func userConfigHash(valkey *hyperv1.Valkey) string {
 	if !confModules(valkey) && valkey.Spec.ExtraConfig == "" {
 		return ""
 	}
+	return hashUserConfig(valkey, valkey.Spec.ExtraConfig)
+}
+
+func hashUserConfig(valkey *hyperv1.Valkey, extra string) string {
 	var b strings.Builder
 	for _, m := range valkey.Spec.Modules {
 		if m.Image == nil {
