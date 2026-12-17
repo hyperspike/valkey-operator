@@ -67,6 +67,29 @@ func TestSameLiveValue(t *testing.T) {
 	}
 }
 
+func TestAddLiveDirectives(t *testing.T) {
+	with := func(extra string) *hyperv1.Valkey {
+		return &hyperv1.Valkey{Spec: hyperv1.ValkeySpec{ExtraConfig: extra}}
+	}
+	legacy := func(extra string) string { return hashUserConfig(with(extra), withoutLiveValues(extra)) }
+	tests := []struct{ name, recorded, now, want string }{
+		{"none", NoUserConfigShape, "", NoUserConfigShape},
+		{"first", NoUserConfigShape, "hz 20", UserConfigShape(with("hz 20"))},
+		{"keeps the rest and what is gone", UserConfigShape(with("io-threads 2\ntimeout 5")), "io-threads 4\nhz 20",
+			UserConfigShape(with("io-threads 2\nhz 20\ntimeout 5"))},
+		{"listed already", UserConfigShape(with("hz 20")), "hz 30", UserConfigShape(with("hz 20"))},
+		{"legacy, matching", legacy("hz 20"), "hz 30", UserConfigShape(with("hz 30"))},
+		{"legacy, other", legacy("hz 20"), "hz 20\ntimeout 5", legacy("hz 20")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := AddLiveDirectives(tt.recorded, with(tt.now)); got != tt.want {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestCompareUserConfigShape(t *testing.T) {
 	with := func(extra string) *hyperv1.Valkey {
 		return &hyperv1.Valkey{Spec: hyperv1.ValkeySpec{ExtraConfig: extra}}

@@ -703,13 +703,39 @@ func CompareUserConfigShape(recorded string, valkey *hyperv1.Valkey) (same, remo
 	return rest == nowRest, false
 }
 
+// AddLiveDirectives returns the recorded shape with the live directives of
+// the Valkey added to those it lists. One from before shapes listed them is
+// replaced if it matches the Valkey, and can't be added to otherwise.
+func AddLiveDirectives(recorded string, valkey *hyperv1.Valkey) string {
+	now := UserConfigShape(valkey)
+	rest, names, ok := strings.Cut(recorded, "/")
+	if !ok {
+		if same, _ := CompareUserConfigShape(recorded, valkey); same {
+			return now
+		}
+		return recorded
+	}
+	_, nowNames, _ := strings.Cut(now, "/")
+	live := slices.DeleteFunc(strings.Split(names+","+nowNames, ","), func(d string) bool { return d == "" })
+	slices.Sort(live)
+	return rest + "/" + strings.Join(slices.Compact(live), ",")
+}
+
+// restartHashPrefix tells a RestartConfigHash from the hash of a spec.
+const restartHashPrefix = "restart-"
+
 // RestartConfigHash is the UserConfigHashAnnotation that restarts pods made
 // with the hash was. The hash of the spec alone may not: a live directive
 // added without a restart left the hash as it was, and removing it brings the
 // spec back to that same hash.
 func RestartConfigHash(was, desired string) string {
 	sum := sha256.Sum256([]byte("restart\x00" + was + "\x00" + desired))
-	return hex.EncodeToString(sum[:8])
+	return restartHashPrefix + hex.EncodeToString(sum[:8])
+}
+
+// IsRestartConfigHash reports whether hash is a RestartConfigHash.
+func IsRestartConfigHash(hash string) bool {
+	return strings.HasPrefix(hash, restartHashPrefix)
 }
 
 // userConfigHash is the value of UserConfigHashAnnotation, or "" when

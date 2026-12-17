@@ -416,7 +416,7 @@ func (w *perNodeWorkload) updateNodes(ctx context.Context, plans []*nodePlan, wa
 			// plan put the spec's shape on, which the live template may not
 			// have been made with.
 			delete(sts.Annotations, resources.UserConfigShapeAnnotation)
-			setUserConfigShape(sts, p.existing.Annotations[resources.UserConfigShapeAnnotation])
+			setUserConfigShape(sts, waitingConfigShape(valkey, p.existing))
 		}
 		// Compared with the dry run's result, which has the API server's
 		// defaults as existing does: sts has none, so it would always differ.

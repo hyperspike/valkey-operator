@@ -348,6 +348,54 @@ var _ = Describe("The PerNode workload", func() {
 			Expect(threads).NotTo(Equal(none), "a directive that needs a restart didn't roll")
 			Expect(apply("io-threads 2\nhz 20")).To(Equal(threads), "an added live directive rolled")
 			Expect(apply("io-threads 2")).NotTo(Equal(threads), "the added directive was removed without a roll")
+
+			// Reverted in the middle of a rollout: the pods it hasn't reached
+			// still run hz 20, so they mustn't count as up to date.
+			before := apply("io-threads 3")
+			Expect(apply("io-threads 3\nhz 20")).To(Equal(before), "an added live directive rolled")
+			Expect(apply("io-threads 4")).NotTo(Equal(before), "a directive that needs a restart didn't roll")
+			Expect(apply("io-threads 3")).NotTo(Equal(before), "went back to a template pods with hz 20 have")
+		})
+
+		It("rolls when a live directive added while an upgrade waits is removed: "+string(model), func() {
+			operator := func(version, image string) workload {
+				rec := r()
+				rec.GlobalConfig = &globalcfg.Config{OperatorVersion: version, ValkeyImage: image, SidecarImage: "sidecar:test",
+					Nodes: 3, MaxConcurrentUpgrades: 1}
+				valkey := &hyperspikeiov1.Valkey{}
+				key := client.ObjectKey{Namespace: "default", Name: "vk-live-wait-" + strings.ToLower(string(model))}
+				Expect(k8sClient.Get(ctx, key, valkey)).To(Succeed())
+				return rec.workload(valkey)
+			}
+			valkey := create("vk-live-wait-"+strings.ToLower(string(model)), hyperspikeiov1.ValkeySpec{Shards: 1,
+				AnonymousAuth: true, WorkloadModel: model})
+			template := func() *corev1.PodTemplateSpec {
+				sts := &appsv1.StatefulSet{}
+				key := client.ObjectKeyFromObject(valkey)
+				if model == hyperspikeiov1.WorkloadPerNode {
+					key.Name = resources.NodeName(valkey, 0)
+				}
+				Expect(k8sClient.Get(ctx, key, sts)).To(Succeed())
+				return &sts.Spec.Template
+			}
+			edit := func(extra string) {
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(valkey), valkey)).To(Succeed())
+				valkey.Spec.ExtraConfig = extra
+				Expect(k8sClient.Update(ctx, valkey)).To(Succeed())
+			}
+			Expect(operator("v1", "valkey:1").apply(ctx, false)).To(Succeed())
+			first := template()
+
+			// The cluster isn't healthy, so the new operator's template waits.
+			Expect(operator("v2", "valkey:2").apply(ctx, false)).To(Succeed())
+			Expect(template()).To(Equal(first))
+			edit("maxmemory 100mb")
+			Expect(operator("v2", "valkey:2").apply(ctx, false)).To(Succeed())
+			Expect(template()).To(Equal(first), "the added directive ended the wait")
+
+			edit("")
+			Expect(operator("v2", "valkey:2").apply(ctx, false)).To(Succeed())
+			Expect(template()).NotTo(Equal(first), "the nodes keep the removed directive")
 		})
 	}
 

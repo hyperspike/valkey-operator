@@ -55,6 +55,7 @@ the value again.
 
 The `ConfigApplied` condition reports whether every node runs these values. It
 is `False` with reason `Failed`, and a `ConfigFailed` event is raised, when a
-node refuses a value. Nothing else waits for it, and the operator tries again
+node refuses a value. Nothing else waits for it, the other values are still
+applied, and the operator tries again
 every 30 seconds. The condition is absent when `extraConfig` sets none of
 these directives.

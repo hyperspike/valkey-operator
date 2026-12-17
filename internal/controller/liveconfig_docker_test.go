@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -108,5 +109,19 @@ func TestLiveDirectivesDocker(t *testing.T) {
 	again, err := applyLiveSettings(ctx, vc, settings)
 	if err != nil || len(again) > 0 {
 		t.Errorf("a second pass set %v (%v): their values don't read back as written", again, err)
+	}
+
+	// A refused value holds back none of those after it.
+	set, err = applyLiveSettings(ctx, vc, []resources.LiveSetting{
+		{Directive: "maxmemory-policy", Value: "nonsense"},
+		{Directive: "timeout", Value: "301"},
+		{Directive: "hz", Value: "nonsense"},
+		{Directive: "tcp-keepalive", Value: "61"},
+	})
+	if !slices.Equal(set, []string{"timeout", "tcp-keepalive"}) {
+		t.Errorf("set %v next to refused values", set)
+	}
+	if err == nil || !strings.Contains(err.Error(), "maxmemory-policy") || !strings.Contains(err.Error(), "hz") {
+		t.Errorf("error doesn't name both refused settings: %v", err)
 	}
 }
