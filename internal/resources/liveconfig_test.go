@@ -3,6 +3,8 @@ package resources
 import (
 	"reflect"
 	"testing"
+
+	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 )
 
 func TestLiveSettings(t *testing.T) {
@@ -62,5 +64,38 @@ func TestSameLiveValue(t *testing.T) {
 		if got := SameLiveValue(tt.directive, tt.live, tt.want); got != tt.same {
 			t.Errorf("SameLiveValue(%q, %q, %q) = %v", tt.directive, tt.live, tt.want, got)
 		}
+	}
+}
+
+func TestCompareUserConfigShape(t *testing.T) {
+	with := func(extra string) *hyperv1.Valkey {
+		return &hyperv1.Valkey{Spec: hyperv1.ValkeySpec{ExtraConfig: extra}}
+	}
+	// As operators before shapes listed the live directives recorded it.
+	legacy := func(extra string) string { return hashUserConfig(with(extra), withoutLiveValues(extra)) }
+	tests := []struct {
+		name, recorded, now string
+		same, removed       bool
+	}{
+		{"new value", UserConfigShape(with("hz 10")), "hz 20", true, false},
+		{"live added", UserConfigShape(with("io-threads 4")), "io-threads 4\nhz 20\n", true, false},
+		{"live added first", UserConfigShape(with("hz 20")), "timeout 5\nhz 20", true, false},
+		{"first extraConfig", NoUserConfigShape, "hz 20\n", true, false},
+		{"first extraConfig needs a restart", NoUserConfigShape, "hz 20\nio-threads 4", false, false},
+		{"other added", UserConfigShape(with("hz 20")), "hz 20\nio-threads 4", false, false},
+		{"live removed", UserConfigShape(with("hz 20\ntimeout 5")), "hz 20", false, true},
+		{"all removed", UserConfigShape(with("hz 20")), "", false, true},
+		{"live swapped", UserConfigShape(with("hz 20")), "timeout 5", false, true},
+		{"legacy, unchanged", legacy("hz 20\n"), "hz 20\n", true, false},
+		{"legacy, new value", legacy("hz 20\n"), "hz 30\n", true, false},
+		{"legacy, live added", legacy("hz 20\n"), "hz 20\ntimeout 5\n", false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			same, removed := CompareUserConfigShape(tt.recorded, with(tt.now))
+			if same != tt.same || removed != tt.removed {
+				t.Errorf("got same=%v removed=%v, want same=%v removed=%v", same, removed, tt.same, tt.removed)
+			}
+		})
 	}
 }

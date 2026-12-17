@@ -311,6 +311,46 @@ var _ = Describe("The PerNode workload", func() {
 			"the node that waits keeps the shape of its live template")
 	})
 
+	for _, model := range []hyperspikeiov1.WorkloadModel{hyperspikeiov1.WorkloadStatefulSet, hyperspikeiov1.WorkloadPerNode} {
+		It("adds live directives without a rollout, and rolls when one is removed: "+string(model), func() {
+			valkey := create("vk-live-add-"+strings.ToLower(string(model)), hyperspikeiov1.ValkeySpec{Shards: 1,
+				AnonymousAuth: true, WorkloadModel: model})
+			w := r().workload(valkey)
+			template := func() *corev1.PodTemplateSpec {
+				sts := &appsv1.StatefulSet{}
+				key := client.ObjectKeyFromObject(valkey)
+				if model == hyperspikeiov1.WorkloadPerNode {
+					key.Name = resources.NodeName(valkey, 0)
+				}
+				Expect(k8sClient.Get(ctx, key, sts)).To(Succeed())
+				return &sts.Spec.Template
+			}
+			// Applied twice: what the first one recorded must hold the second.
+			apply := func(extra string) *corev1.PodTemplateSpec {
+				valkey.Spec.ExtraConfig = extra
+				Expect(w.apply(ctx, false)).To(Succeed())
+				once := template()
+				Expect(w.apply(ctx, false)).To(Succeed())
+				Expect(template()).To(Equal(once), "a second reconcile changed the template")
+				return once
+			}
+			first := apply("")
+			Expect(apply("maxmemory 100mb\n")).To(Equal(first), "the first extraConfig rolled")
+			Expect(apply("maxmemory 200mb\ntimeout 30\n")).To(Equal(first), "a second live directive rolled")
+
+			removed := apply("maxmemory 200mb\n")
+			Expect(removed).NotTo(Equal(first), "a removed directive didn't roll")
+			none := apply("")
+			Expect(none).NotTo(Equal(removed), "removing the last directive didn't roll")
+
+			// Back to a spec the pods were once made from.
+			threads := apply("io-threads 2")
+			Expect(threads).NotTo(Equal(none), "a directive that needs a restart didn't roll")
+			Expect(apply("io-threads 2\nhz 20")).To(Equal(threads), "an added live directive rolled")
+			Expect(apply("io-threads 2")).NotTo(Equal(threads), "the added directive was removed without a roll")
+		})
+	}
+
 	It("rolls podMetadata onto the nodes, and keeps its upgrade state off them", func() {
 		valkey := create("vk-pernode-meta", hyperspikeiov1.ValkeySpec{Shards: 1, AnonymousAuth: true,
 			WorkloadModel: hyperspikeiov1.WorkloadPerNode})

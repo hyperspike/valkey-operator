@@ -7,8 +7,8 @@ import (
 )
 
 // LiveDirectives are the valkey.conf directives that the operator applies to
-// running nodes with CONFIG SET when only their value changes in
-// spec.extraConfig, instead of rolling the pods. Each takes a single value,
+// running nodes with CONFIG SET when spec.extraConfig adds them or changes
+// their value, instead of rolling the pods. Each takes a single value,
 // is mutable at runtime on every supported Valkey version, and touches
 // nothing the operator relies on (ports, TLS, cluster membership, the data
 // directory, persistence or authentication).
@@ -105,11 +105,21 @@ func LiveSettings(extraConfig string) []LiveSetting {
 	return out
 }
 
+// withoutLiveLines returns extraConfig without the lines that set a live
+// directive, and without blank lines, so adding one changes nothing else.
+func withoutLiveLines(extraConfig string) string {
+	var keep []string
+	for _, line := range strings.Split(extraConfig, "\n") {
+		if _, ok := liveLine(line); !ok && strings.TrimSpace(line) != "" {
+			keep = append(keep, line)
+		}
+	}
+	return strings.Join(keep, "\n")
+}
+
 // withoutLiveValues returns extraConfig with the value of every live
-// directive taken out. It is what the pod template's config hash covers, so
-// a change to those values doesn't roll the pods, while adding or removing a
-// line does: a node can't be told live to go back to a default it was never
-// given.
+// directive taken out, which is what a shape from before shapes listed the
+// live directives covers (see CompareUserConfigShape).
 func withoutLiveValues(extraConfig string) string {
 	lines := strings.Split(extraConfig, "\n")
 	for i, line := range lines {

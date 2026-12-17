@@ -30,8 +30,8 @@ Valkey reads `valkey.conf` only when it starts, so most changes to
 `extraConfig` roll the pods, one at a time, as described in
 [Rollouts](rollouts.md).
 
-A **new value** for one of the directives below is applied to every running
-node with `CONFIG SET` instead, and nothing restarts:
+**Adding** one of the directives below, or giving it a **new value**, is
+applied to every running node with `CONFIG SET` instead, and nothing restarts:
 
 | | |
 |---|---|
@@ -42,9 +42,10 @@ node with `CONFIG SET` instead, and nothing restarts:
 | Encodings | `hash-max-listpack-entries`, `hash-max-listpack-value`, `list-max-listpack-size`, `set-max-intset-entries`, `set-max-listpack-entries`, `zset-max-listpack-entries`, `zset-max-listpack-value` |
 | Other | `notify-keyspace-events`, `repl-backlog-size` |
 
-The line must give the directive a single value, bare or in quotes. Adding or
-removing one of these lines still rolls the pods: a running node can't be told
-to go back to a default it was never given.
+The line must give the directive a single value, bare or in quotes. Removing
+one of these lines still rolls the pods, which go back to the default as they
+restart. To avoid the restart, set the directive to its default instead of
+removing it.
 
 `valkey.conf` gets the new value too, so a node that restarts later keeps it.
 A node that restarts within a minute or two of the change may still start

@@ -230,24 +230,43 @@ func keepImmutable(existing, sts *appsv1.StatefulSet) {
 }
 
 // keepLiveConfigHash keeps the pod template's config hash when modules and
-// extraConfig differ from what the pods were made from only in the values of
-// live directives, which the liveConfig phase applies without a restart.
+// extraConfig differ from what the pods were made from only in live
+// directives that were added or have a new value, which the liveConfig phase
+// applies without a restart. When one was removed, it makes sure the hash
+// changes.
 func keepLiveConfigHash(valkey *hyperv1.Valkey, existing, sts *appsv1.StatefulSet) {
 	shape := existing.Annotations[resources.UserConfigShapeAnnotation]
-	was, ok := existing.Spec.Template.Annotations[resources.UserConfigHashAnnotation]
-	if shape == "" || !ok || shape != resources.UserConfigShape(valkey) {
+	was, hashed := existing.Spec.Template.Annotations[resources.UserConfigHashAnnotation]
+	if shape == "" {
+		if hashed {
+			// From before shapes: there is no telling what it stands for.
+			return
+		}
+		shape = resources.NoUserConfigShape
+	}
+	same, removed := resources.CompareUserConfigShape(shape, valkey)
+	hash := was
+	switch {
+	case removed:
+		hash = resources.RestartConfigHash(was, sts.Spec.Template.Annotations[resources.UserConfigHashAnnotation])
+	case !same:
+		return
+	case !hashed:
+		// Made without any extraConfig, and all it has now is live.
+		delete(sts.Spec.Template.Annotations, resources.UserConfigHashAnnotation)
 		return
 	}
 	if sts.Spec.Template.Annotations == nil {
 		sts.Spec.Template.Annotations = map[string]string{}
 	}
-	sts.Spec.Template.Annotations[resources.UserConfigHashAnnotation] = was
+	sts.Spec.Template.Annotations[resources.UserConfigHashAnnotation] = hash
 }
 
-// setUserConfigShape records what the pod template's config hash stands for,
-// less the live values.
+// setUserConfigShape records what the pods are made from and given since. A
+// StatefulSet with no config hash and no shape has no user config.
 func setUserConfigShape(sts *appsv1.StatefulSet, shape string) {
-	if shape == "" {
+	_, hashed := sts.Spec.Template.Annotations[resources.UserConfigHashAnnotation]
+	if shape == "" || shape == resources.NoUserConfigShape && !hashed {
 		return
 	}
 	if sts.Annotations == nil {
