@@ -15,9 +15,7 @@ jobs:
     steps:
     - uses: actions/checkout@v7
     - name: Setup Go
-      uses: actions/setup-go@v7
-      with:
-        go-version-file: go.mod
+      uses: ./.github/actions/setup-go
     - name: Display Go version
       run: go version
     - name: Build it
@@ -27,9 +25,7 @@ jobs:
     steps:
     - uses: actions/checkout@v7
     - name: Setup Go
-      uses: actions/setup-go@v7
-      with:
-        go-version-file: go.mod
+      uses: ./.github/actions/setup-go
     - name: Generate and validate the OLM bundle
       run: make bundle V=1
   build-operator-container:
@@ -37,9 +33,7 @@ jobs:
     steps:
     - uses: actions/checkout@v7
     - name: Setup Go
-      uses: actions/setup-go@v7
-      with:
-        go-version-file: go.mod
+      uses: ./.github/actions/setup-go
     - name: Build it
       run: make V=1
     - name: Extract metadata (Operator tags, labels) for Docker

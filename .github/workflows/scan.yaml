@@ -54,9 +54,9 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
     - uses: actions/checkout@v7
-    - uses: actions/setup-go@v7
+    - uses: ./.github/actions/setup-go
       with:
-        go-version-file: go.mod
+        cache: lint
     # Not the golangci-lint action: kube-api-linter needs a binary of its own,
     # which make lint builds.
     - name: golangci-lint and kube-api-linter
@@ -65,9 +65,11 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
     - uses: actions/checkout@v7
+    # Without a cache: this compiles too little to be worth the download.
     - uses: actions/setup-go@v7
       with:
         go-version-file: go.mod
+        cache: false
     - name: govulncheck
       run: make govulncheck
   trivy:
@@ -75,6 +77,10 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
+    - uses: docker/setup-buildx-action@v4
+    # Pull requests reuse the layers of main. On main the image is built from
+    # scratch, so that a package pin Alpine has dropped still fails here and
+    # not first in a release.
     - name: Build the Valkey image
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
       id: docker_build_valkey
@@ -82,6 +88,9 @@ jobs:
         file: Dockerfile.valkey
         context: .
         push: false
+        load: true
+        cache-from: ${{ github.event_name == 'pull_request' && 'type=gha,scope=valkey' || '' }}
+        cache-to: ${{ github.event_name == 'push' && 'type=gha,scope=valkey,mode=max' || '' }}
         tags:  ${{ env.REGISTRY }}/${{ github.repository_owner }}/valkey:${{ github.SHA }}
     - name: Run Trivy vulnerability scanner
       uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
