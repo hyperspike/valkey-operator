@@ -1,0 +1,50 @@
+name: Cache
+
+# Fills the Go caches that the other workflows restore (see
+# .github/actions/setup-go). Pull requests can read the caches of main but not
+# each other's, so only main saves them. If the cache exists, the jobs do nothing.
+on:
+  push:
+    branches:
+    - main
+  # To try out changes to the caching itself.
+  pull_request:
+    paths:
+    - .github/workflows/cache.yaml
+    - .github/actions/setup-go/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    steps:
+    - uses: actions/checkout@v7
+    - id: go
+      uses: ./.github/actions/setup-go
+      with:
+        save: "true"
+    - name: Build the operator and the tools
+      if: steps.go.outputs.cache-hit != 'true'
+      run: make V=1 build envtest kustomize operator-sdk helm helmify
+    # -exec true: compile the tests as make test and make test-e2e do, but
+    # don't run them.
+    - name: Compile the tests
+      if: steps.go.outputs.cache-hit != 'true'
+      run: |
+        go test -race -tags integration -exec true $(go list ./... | grep -v /e2e)
+        go test -exec true ./test/e2e/
+  lint:
+    runs-on: ubuntu-26.04
+    steps:
+    - uses: actions/checkout@v7
+    - id: go
+      uses: ./.github/actions/setup-go
+      with:
+        cache: lint
+        save: "true"
+    - name: Lint
+      if: steps.go.outputs.cache-hit != 'true'
+      run: make lint

@@ -1,0 +1,62 @@
+name: Set up Go
+description: >-
+  Install Go and restore the modules, build cache and bin/ tools that the Cache
+  workflow saved on main.
+
+inputs:
+  cache:
+    description: Which of the Cache workflow's caches to use, "build" or "lint".
+    default: build
+  save:
+    description: >-
+      Save the cache at the end of the job instead of restoring it. For the
+      Cache workflow only.
+    default: "false"
+
+outputs:
+  cache-hit:
+    description: '"true" if a cache with exactly this key exists.'
+    value: ${{ steps.save.outputs.cache-hit || steps.restore.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    # setup-go's own cache has one key for every job, so the first job to
+    # finish, the one that compiled the least, decided what was in it.
+    - id: go
+      uses: actions/setup-go@v7
+      with:
+        go-version-file: go.mod
+        cache: false
+    # The paths are part of a cache's identity: keep both lists the same.
+    - id: restore
+      if: inputs.save != 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/go/pkg/mod
+          ~/.cache/go-build
+          ~/.cache/golangci-lint
+          bin
+        key: go-${{ inputs.cache }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', 'go.sum', 'Makefile', '.custom-gcl.yml') }}
+        restore-keys: |
+          go-${{ inputs.cache }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-
+    # No restore-keys: a new cache starts empty, or it would keep every old
+    # dependency. lookup-only: an existing cache need not be downloaded.
+    - id: save
+      if: inputs.save == 'true'
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/go/pkg/mod
+          ~/.cache/go-build
+          ~/.cache/golangci-lint
+          bin
+        key: go-${{ inputs.cache }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', 'go.sum', 'Makefile', '.custom-gcl.yml') }}
+        lookup-only: true
+    # make rebuilds kube-api-linter if .custom-gcl.yml is newer, and a fresh
+    # checkout always is. Only for an exact hit: otherwise that file may really
+    # have changed.
+    - if: steps.restore.outputs.cache-hit == 'true'
+      shell: bash
+      run: touch bin/*
