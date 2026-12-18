@@ -732,6 +732,22 @@ func TestSpreadPrimariesHoldBacksDouble(t *testing.T) {
 	}
 }
 
+// TestSpreadTrackerForget: a Valkey created again under a deleted one's name
+// neither waits for the old one's failover nor inherits its holds.
+func TestSpreadTrackerForget(t *testing.T) {
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"}}
+	var tr spreadTracker
+	tr.set(vk, "vk-3")
+	tr.missed(vk, "vk-4")
+	tr.forget(client.ObjectKeyFromObject(vk))
+	if pod, _, ok := tr.inFlight(vk); ok {
+		t.Errorf("still waiting for the failover to %s", pod)
+	}
+	if tr.held(vk)["vk-4"] {
+		t.Error("vk-4 still held back")
+	}
+}
+
 // TestSpreadPrimariesKeepsReady: a spread failover is planned and loses no
 // writes, so the topology phase waits for it without touching Ready or
 // Progressing.

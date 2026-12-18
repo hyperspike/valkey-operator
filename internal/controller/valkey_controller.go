@@ -179,6 +179,7 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err := r.Get(ctx, req.NamespacedName, valkey); err != nil {
 		if apierrors.IsNotFound(err) {
 			deleteValkeyMetrics(req.NamespacedName)
+			r.spreads.forget(req.NamespacedName)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -188,6 +189,7 @@ func (r *ValkeyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		if apierrors.IsNotFound(err) {
 			// Deleted since the Get: see finishStatus.
 			deleteValkeyMetrics(req.NamespacedName)
+			r.spreads.forget(req.NamespacedName)
 			return ctrl.Result{}, nil
 		}
 		// Only the Paused condition may be unwritten, and no gauge reads it.

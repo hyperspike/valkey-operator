@@ -689,6 +689,18 @@ func (t *spreadTracker) missed(valkey *hyperv1.Valkey, pod string) time.Duration
 	return hold
 }
 
+// forget drops what is kept for a Valkey that was deleted, so one created
+// again under its name doesn't wait for a failover sent to the old one's pod,
+// or pass over replicas the old one's misses held back.
+func (t *spreadTracker) forget(key types.NamespacedName) {
+	t.mu.Lock()
+	delete(t.pending, key)
+	t.mu.Unlock()
+	t.missMu.Lock()
+	delete(t.misses, key)
+	t.missMu.Unlock()
+}
+
 // landed forgets the pod's misses: its promotion went through.
 func (t *spreadTracker) landed(valkey *hyperv1.Valkey, pod string) {
 	t.missMu.Lock()

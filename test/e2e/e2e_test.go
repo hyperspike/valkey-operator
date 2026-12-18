@@ -2246,7 +2246,11 @@ spec:
 			Skip("no Kubernetes node runs a pod of either shard")
 		}
 		// crowd fails over the replicas on that node, which puts both
-		// primaries there, as failovers can leave them.
+		// primaries there, as failovers can leave them. CLUSTER FAILOVER
+		// answers before the promotion, so it waits for each to land: the
+		// primaries are then known to have shared the node, and what spreads
+		// them afterwards is the operator (a Failover event may already be
+		// there from when the cluster formed).
 		crowd := func() {
 			for i := range 4 {
 				role, err := valkeyCLI(pod(i), pw, "", "role")
@@ -2254,6 +2258,11 @@ spec:
 				if strings.HasPrefix(role, "slave") && host(pod(i)) == on {
 					out, err := valkeyCLI(pod(i), pw, "", "cluster", "failover")
 					Expect(err).NotTo(HaveOccurred(), out)
+					Eventually(func(g Gomega) {
+						role, err := valkeyCLI(pod(i), pw, "", "role")
+						g.Expect(err).NotTo(HaveOccurred(), role)
+						g.Expect(role).To(HavePrefix("master"))
+					}, 30*time.Second, 200*time.Millisecond).Should(Succeed())
 				}
 			}
 		}
