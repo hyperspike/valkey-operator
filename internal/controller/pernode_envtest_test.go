@@ -357,6 +357,69 @@ var _ = Describe("The PerNode workload", func() {
 			Expect(apply("io-threads 3")).NotTo(Equal(before), "went back to a template pods with hz 20 have")
 		})
 
+		It("rolls the pods onto a new placement: "+string(model), func() {
+			valkey := create("vk-placement-"+strings.ToLower(string(model)), hyperspikeiov1.ValkeySpec{Shards: 1,
+				AnonymousAuth: true, WorkloadModel: model})
+			w := r().workload(valkey)
+			template := func() *corev1.PodTemplateSpec {
+				sts := &appsv1.StatefulSet{}
+				key := client.ObjectKeyFromObject(valkey)
+				if model == hyperspikeiov1.WorkloadPerNode {
+					key.Name = resources.NodeName(valkey, 0)
+				}
+				Expect(k8sClient.Get(ctx, key, sts)).To(Succeed())
+				return &sts.Spec.Template
+			}
+			// Applied twice: the second reconcile must leave the template be.
+			apply := func(change func(*hyperspikeiov1.ValkeySpec)) *corev1.PodTemplateSpec {
+				change(&valkey.Spec)
+				Expect(w.apply(ctx, false)).To(Succeed())
+				once := template()
+				Expect(w.apply(ctx, false)).To(Succeed())
+				Expect(template()).To(Equal(once), "a second reconcile changed the template")
+				return once
+			}
+			last := apply(func(*hyperspikeiov1.ValkeySpec) {})
+			step := func(what string, change func(*hyperspikeiov1.ValkeySpec), check func(*corev1.PodSpec)) {
+				t := apply(change)
+				Expect(t).NotTo(Equal(last), "%s didn't change the template", what)
+				check(&t.Spec)
+				last = t
+			}
+
+			step("a nodeSelector", func(s *hyperspikeiov1.ValkeySpec) { s.NodeSelector = map[string]string{"pool": "db"} },
+				func(p *corev1.PodSpec) { Expect(p.NodeSelector).To(Equal(map[string]string{"pool": "db"})) })
+			step("another nodeSelector", func(s *hyperspikeiov1.ValkeySpec) { s.NodeSelector = map[string]string{"pool": "cache"} },
+				func(p *corev1.PodSpec) { Expect(p.NodeSelector).To(Equal(map[string]string{"pool": "cache"})) })
+			step("removing the nodeSelector", func(s *hyperspikeiov1.ValkeySpec) { s.NodeSelector = nil },
+				func(p *corev1.PodSpec) { Expect(p.NodeSelector).To(BeEmpty()) })
+
+			db := corev1.Toleration{Key: "db", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}
+			step("a toleration", func(s *hyperspikeiov1.ValkeySpec) { s.Tolerations = []corev1.Toleration{db} },
+				func(p *corev1.PodSpec) { Expect(p.Tolerations).To(ConsistOf(db)) })
+			step("removing the toleration", func(s *hyperspikeiov1.ValkeySpec) { s.Tolerations = nil },
+				func(p *corev1.PodSpec) { Expect(p.Tolerations).To(BeEmpty()) })
+
+			ssd := &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+				RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+					MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "disk", Operator: corev1.NodeSelectorOpIn, Values: []string{"ssd"}}},
+				}}},
+			}}
+			step("an affinity", func(s *hyperspikeiov1.ValkeySpec) { s.Affinity = ssd },
+				func(p *corev1.PodSpec) { Expect(p.Affinity).To(Equal(ssd)) })
+			step("removing the affinity, back to the default", func(s *hyperspikeiov1.ValkeySpec) { s.Affinity = nil },
+				func(p *corev1.PodSpec) { Expect(p.Affinity.PodAntiAffinity).NotTo(BeNil()) })
+
+			spread := corev1.TopologySpreadConstraint{MaxSkew: 1, TopologyKey: "topology.kubernetes.io/zone",
+				WhenUnsatisfiable: corev1.ScheduleAnyway,
+				LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": "x"}}}
+			step("a topology spread", func(s *hyperspikeiov1.ValkeySpec) {
+				s.TopologySpreadConstraints = []corev1.TopologySpreadConstraint{spread}
+			}, func(p *corev1.PodSpec) { Expect(p.TopologySpreadConstraints).To(HaveLen(1)) })
+			step("removing the topology spread", func(s *hyperspikeiov1.ValkeySpec) { s.TopologySpreadConstraints = nil },
+				func(p *corev1.PodSpec) { Expect(p.TopologySpreadConstraints).To(BeEmpty()) })
+		})
+
 		It("rolls when a live directive added while an upgrade waits is removed: "+string(model), func() {
 			operator := func(version, image string) workload {
 				rec := r()
