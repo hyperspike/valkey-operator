@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -535,8 +536,10 @@ func (r *ValkeyReconciler) attachReplicas(ctx context.Context, t *topology) erro
 // spec.primaryPlacement is Any. Only a cluster with nothing else going on is
 // rebalanced: every slot owned, no slot migration, rollout, persistence
 // switch or shrink in progress, and nothing changed earlier in this
-// reconcile. One shard at a time: the next pass looks again once the
-// failover is done.
+// reconcile. One shard at a time: CLUSTER FAILOVER only starts a failover,
+// so until the promoted replica reports itself a primary (or failoverTimeout
+// passes) the nodes still show the old primaries, and nothing else is
+// started.
 func (r *ValkeyReconciler) spreadPrimaries(ctx context.Context, t *topology) error {
 	v := t.valkey
 	if v.Spec.PrimaryPlacement == hyperv1.PrimaryAny || t.global != nil || t.reattached ||
@@ -546,6 +549,16 @@ func (r *ValkeyReconciler) spreadPrimaries(ctx context.Context, t *topology) err
 	}
 	if tr := trackerFrom(ctx); tr != nil && ptr.Deref(tr.rolloutPods, 0) > 0 {
 		return nil
+	}
+	if pod, at, ok := r.spreads.inFlight(v); ok {
+		if !spreadLanded(t, pod) && time.Since(at) < failoverTimeout {
+			return notReadyf("waiting for failover to %s", pod)
+		}
+		if !spreadLanded(t, pod) {
+			r.Recorder.Eventf(v, nil, corev1.EventTypeWarning, "FailoverTimeout", "Failover", "%s",
+				fmt.Sprintf("Failover to %s to spread the primaries did not complete within %s", pod, failoverTimeout))
+		}
+		r.spreads.clear(v)
 	}
 	n := cluster.SpreadPrimaries(t.nodes, t.primaries, t.pods)
 	if n == nil {
@@ -563,6 +576,7 @@ func (r *ValkeyReconciler) spreadPrimaries(ctx context.Context, t *topology) err
 	if err := n.Failover(ctx); err != nil {
 		return fmt.Errorf("failing over %s to %s to spread the primaries: %w", from.Name, n.Name, err)
 	}
+	r.spreads.set(v, n.Name)
 	sessionFrom(ctx).changed()
 	countFailover(v, failoverSpread)
 	where := func(x *cluster.Node) string {
@@ -577,6 +591,18 @@ func (r *ValkeyReconciler) spreadPrimaries(ctx context.Context, t *topology) err
 	r.Recorder.Eventf(v, nil, corev1.EventTypeNormal, "Failover", "Failover", "%s", msg)
 	markProgressing(ctx, "SpreadingPrimaries", msg)
 	return notReadyf("waiting for failover to %s", n.Name)
+}
+
+// spreadLanded reports whether the replica a spread failover promoted is one
+// of the shards' primaries now, or is gone: either way there is nothing left
+// to wait for.
+func spreadLanded(t *topology, pod string) bool {
+	for _, n := range t.nodes {
+		if n.Name == pod {
+			return slices.Contains(t.primaries, n)
+		}
+	}
+	return true
 }
 
 // replicateError explains a refused CLUSTER REPLICATE. A primary that was

@@ -52,6 +52,10 @@ type Sim struct {
 	KeysPerCall int
 	// Commands are the commands that changed something, in order.
 	Commands []string
+	// HoldFailovers leaves a CLUSTER FAILOVER started but not done, as a
+	// replica still catching up does, until LandFailovers.
+	HoldFailovers bool
+	held          []*conn
 }
 
 // Server is one simulated node.
@@ -419,9 +423,26 @@ func (c *conn) Failover(context.Context) error {
 		if c.sim.byID(c.srv.PrimaryID) == nil {
 			return errors.New("ERR Master is down or failed, please use CLUSTER FAILOVER FORCE")
 		}
+		if c.sim.HoldFailovers {
+			c.sim.held = append(c.sim.held, c)
+			return nil
+		}
 		c.promote()
 		return nil
 	})
+}
+
+// LandFailovers completes the failovers HoldFailovers held back.
+func (s *Sim) LandFailovers() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.held {
+		if c.srv.PrimaryID != "" {
+			c.promote()
+		}
+	}
+	s.held = nil
+	s.replicate()
 }
 
 func (c *conn) Takeover(context.Context) error {

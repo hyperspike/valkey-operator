@@ -115,6 +115,8 @@ type ValkeyReconciler struct {
 	zones zoneCache
 	// failovers times the planned failovers of rollouts (see handOffPrimary).
 	failovers failoverTracker
+	// spreads times the failover spreadPrimaries started last.
+	spreads failoverTracker
 	// nodeProbes throttles the status.nodes probes (see refreshNodeStatus).
 	nodeProbes nodeProbeTracker
 	// places are the places in an operator upgrade this operator took lately

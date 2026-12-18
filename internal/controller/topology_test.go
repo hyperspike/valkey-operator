@@ -643,3 +643,61 @@ func TestSpreadPrimariesWaitsForAQuietCluster(t *testing.T) {
 		})
 	}
 }
+
+// TestSpreadPrimariesWaitsForTheFailover: CLUSTER FAILOVER only starts a
+// failover. Passes that run before it lands still see the old primaries, and
+// must not start another shard's failover (or restart this one) meanwhile.
+func TestSpreadPrimariesWaitsForTheFailover(t *testing.T) {
+	crowded := map[string]string{"vk-0": "a", "vk-1": "a", "vk-2": "a", "vk-3": "b", "vk-4": "c", "vk-5": "b"}
+	failovers := func(f *topologyFixture) int {
+		n := 0
+		for _, c := range f.sim.Commands {
+			if strings.Contains(c, "failover") {
+				n++
+			}
+		}
+		return n
+	}
+	f := newTopology(t, "9.0.1", 3, 1)
+	f.settle()
+	f.placeOn(crowded)
+	f.sim.HoldFailovers = true
+	for range 3 {
+		_ = f.pass()
+	}
+	if got := failovers(f); got != 1 {
+		t.Fatalf("%d failovers before the first landed, want 1\ncommands: %s", got, strings.Join(f.sim.Commands, "\n"))
+	}
+	f.sim.HoldFailovers = false
+	f.sim.LandFailovers()
+	f.settle()
+	got := f.primaryHosts()
+	slices.Sort(got)
+	if want := []string{"a", "b", "c"}; !slices.Equal(got, want) {
+		t.Fatalf("primaries on %v, want %v", got, want)
+	}
+	if got := failovers(f); got != 2 {
+		t.Errorf("%d failovers, want 2: one per primary moved", got)
+	}
+}
+
+func TestSpreadPrimariesRetriesAFailoverThatTimedOut(t *testing.T) {
+	crowded := map[string]string{"vk-0": "a", "vk-1": "a", "vk-2": "a", "vk-3": "b", "vk-4": "c", "vk-5": "b"}
+	f := newTopology(t, "9.0.1", 3, 1)
+	f.settle()
+	f.placeOn(crowded)
+	f.sim.HoldFailovers = true
+	_ = f.pass()
+	pod, _, ok := f.r.spreads.inFlight(f.vk)
+	if !ok {
+		t.Fatal("no spread failover in flight")
+	}
+	// The failover never landed: once failoverTimeout has passed the
+	// next pass may send one again.
+	f.r.spreads.pending[client.ObjectKeyFromObject(f.vk)] = pendingFailover{pod: pod, at: time.Now().Add(-failoverTimeout)}
+	before := len(f.sim.Commands)
+	_ = f.pass()
+	if got := f.sim.Commands[before:]; len(got) != 1 || !strings.Contains(got[0], "failover") {
+		t.Errorf("after the timeout: %v, want one failover", got)
+	}
+}
