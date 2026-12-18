@@ -21,8 +21,8 @@
     ([#7](https://github.com/hyperspike/valkey-operator/issues/7)): replicas are paired with a primary on another
     worker, in another zone when the zone is known, and moved or swapped off their primary's worker.
     `spec.affinity` and `spec.topologySpreadConstraints` control placement.
-  * Primaries should be evenly distributed across K8s workers. Primary selection (`selectPrimaries`) doesn't
-    look at topology yet: it could fail over to a replica on a less loaded worker or zone.
+  * ~~Primaries should be evenly distributed across K8s workers.~~ Done: a primary sharing a worker or zone with
+    another is failed over to a replica on a less loaded one (`spec.primaryPlacement`, Spread by default).
 * K8s worker upgrade, without service impact. Similar to upgrading Valkey, this is done without any reduced redundancy.
   1. Add a new worker.
   2. Add replicas to it.

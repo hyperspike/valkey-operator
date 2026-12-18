@@ -18,13 +18,18 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
@@ -56,6 +61,9 @@ type topology struct {
 	claims  map[string]homeClaim
 	// primaries are the shards' primaries, chosen among nodes.
 	primaries []*cluster.Node
+	// reattached is set when attachReplicas pointed a node at a new primary:
+	// what the nodes said no longer holds.
+	reattached bool
 
 	// done ends the pass early: the member of a global Valkey leaves the
 	// rest to the others.
@@ -86,6 +94,7 @@ func (r *ValkeyReconciler) reconcileTopology(ctx context.Context, valkey *hyperv
 		podAddrs: !externalLoadBalancer(valkey) && !global.loadBalancer(),
 	}
 	for _, step := range []func(context.Context, *topology) error{
+		r.awaitSpread,
 		r.announceAddresses,
 		r.meetNodes,
 		r.requireEveryPod,
@@ -96,6 +105,7 @@ func (r *ValkeyReconciler) reconcileTopology(ctx context.Context, valkey *hyperv
 		r.choosePrimaries,
 		r.reshard,
 		r.attachReplicas,
+		r.spreadPrimaries,
 	} {
 		if err := step(ctx, t); err != nil || t.done {
 			return err
@@ -517,12 +527,266 @@ func (r *ValkeyReconciler) attachReplicas(ctx context.Context, t *topology) erro
 		if err := n.Replicate(ctx, primary.ID); err != nil {
 			return replicateError(ctx, n, primary, err)
 		}
+		t.reattached = true
 		log.FromContext(ctx).Info("configured replica", "primary", primary.Name, "node", n.Name)
 		r.Recorder.Eventf(t.valkey, nil, corev1.EventTypeNormal, "Setting", "Configure", "%s",
 			fmt.Sprintf("Configured %s as a replica of %s for %s/%s", n.Name, primary.Name,
 				t.valkey.Namespace, t.valkey.Name))
 	}
 	return nil
+}
+
+// awaitSpread waits for the failover spreadPrimaries sent last to land,
+// before any other step runs: until then the nodes may disagree on who the
+// shard's primary is, and choosePrimaries would read that as a shard to fail
+// over again. A rollout, scale or spec change arriving meanwhile waits too,
+// so nothing acts on a shard whose primary is changing hands. The wait ends
+// when the promoted replica is the only primary of its slots, when its pod is
+// gone, or after failoverTimeout; a promotion that did not land holds that
+// replica back (spreadTracker.missed), so the same failover is not sent again
+// every failoverTimeout.
+func (r *ValkeyReconciler) awaitSpread(_ context.Context, t *topology) error {
+	v := t.valkey
+	pod, at, ok := r.spreads.inFlight(v)
+	if !ok {
+		return nil
+	}
+	landed := spreadLanded(t.snap, pod)
+	if !landed && time.Since(at) < failoverTimeout {
+		return fmt.Errorf("%w to %s", errSpreadWait, pod)
+	}
+	if landed {
+		r.spreads.landed(v, pod)
+		// One sent without an answer is recorded once it is known to
+		// have gone through: the pod is a primary now, not just gone.
+		if r.spreads.takeUnanswered(v) && slices.ContainsFunc(t.snap.Nodes, func(n *cluster.Node) bool {
+			return n.Name == pod && n.Connected && n.IsPrimary()
+		}) {
+			countFailover(v, failoverSpread)
+			r.Recorder.Eventf(v, nil, corev1.EventTypeNormal, "Failover", "Failover", "%s",
+				fmt.Sprintf("Promoted %s to spread the primaries over the nodes and zones (its CLUSTER FAILOVER had no answer, but went through)", pod))
+		}
+	} else {
+		hold := r.spreads.missed(v, pod)
+		r.Recorder.Eventf(v, nil, corev1.EventTypeWarning, "FailoverTimeout", "Failover", "%s",
+			fmt.Sprintf("Failover to %s to spread the primaries did not complete within %s; not trying it again for %s",
+				pod, failoverTimeout, hold))
+	}
+	r.spreads.clear(v)
+	r.spreads.takeUnanswered(v)
+	return nil
+}
+
+// spreadPrimaries promotes a replica when that spreads the primaries over
+// the Kubernetes nodes and zones better (cluster.SpreadPrimaries), unless
+// spec.primaryPlacement is Any. Only a cluster with nothing else going on is
+// rebalanced: every slot owned, no slot migration, rollout, persistence
+// switch or shrink in progress, and nothing changed earlier in this
+// reconcile. One shard at a time: CLUSTER FAILOVER only starts a failover,
+// so the next passes wait for it in awaitSpread, and errSpreadWait says so.
+//
+// The cluster serves throughout, and its shape matches the spec, so neither
+// Ready nor Progressing changes for it. A failover Valkey refuses changes
+// nothing either: that replica is held back, and the reconcile goes on. One
+// whose answer was lost may have started, so it is waited for.
+func (r *ValkeyReconciler) spreadPrimaries(ctx context.Context, t *topology) error {
+	v := t.valkey
+	if t.global != nil || len(t.snap.Nodes) != t.pods || !cluster.CoversAllSlots(t.primaries) {
+		return nil
+	}
+	if v.Spec.PrimaryPlacement == hyperv1.PrimaryAny || t.reattached || sessionFrom(ctx).wasChanged() ||
+		v.Status.SlotMigration != nil || v.Status.PersistenceSwitch != nil {
+		return nil
+	}
+	if tr := trackerFrom(ctx); tr != nil && ptr.Deref(tr.rolloutPods, 0) > 0 {
+		return nil
+	}
+	n := cluster.SpreadPrimaries(t.nodes, t.primaries, t.pods, r.spreads.held(v))
+	if n == nil {
+		return nil
+	}
+	var from *cluster.Node
+	for _, p := range t.primaries {
+		if p.ID == n.Primary {
+			from = p
+		}
+	}
+	if from == nil {
+		return nil
+	}
+	if err := n.Failover(ctx); cluster.Refused(err) {
+		// Optional, and nothing changed: hold the replica back rather
+		// than fail the reconcile and send it again on the next one.
+		hold := r.spreads.missed(v, n.Name)
+		log.FromContext(ctx).Info("spreading primaries refused", "from", from.Name, "to", n.Name, "error", err.Error())
+		r.Recorder.Eventf(v, nil, corev1.EventTypeWarning, "FailoverFailed", "Failover", "%s",
+			fmt.Sprintf("Failover to %s to spread the primaries was refused: %v; not trying it again for %s",
+				n.Name, err, hold))
+		return nil
+	} else if err != nil {
+		// The answer was lost, but the failover may have started all the
+		// same: wait for it as for one that did (awaitSpread), which holds
+		// the replica back if it never lands.
+		log.FromContext(ctx).Info("spreading primaries: no answer to the failover, waiting for it",
+			"from", from.Name, "to", n.Name, "error", err.Error())
+		r.spreads.set(v, n.Name)
+		r.spreads.setUnanswered(v)
+		sessionFrom(ctx).changed()
+		return fmt.Errorf("%w to %s (%v)", errSpreadWait, n.Name, err)
+	}
+	r.spreads.set(v, n.Name)
+	sessionFrom(ctx).changed()
+	countFailover(v, failoverSpread)
+	where := func(x *cluster.Node) string {
+		if x.Zone != "" {
+			return x.Host + " (" + x.Zone + ")"
+		}
+		return x.Host
+	}
+	msg := fmt.Sprintf("Promoted %s on %s in place of %s on %s, which shares its node or zone with another primary",
+		n.Name, where(n), from.Name, where(from))
+	log.FromContext(ctx).Info("spreading primaries", "from", from.Name, "to", n.Name)
+	r.Recorder.Eventf(v, nil, corev1.EventTypeNormal, "Failover", "Failover", "%s", msg)
+	return fmt.Errorf("%w to %s", errSpreadWait, n.Name)
+}
+
+// errSpreadWait: a failover spreadPrimaries sent has not landed yet. The
+// cluster serves meanwhile, but its nodes may briefly disagree on who the
+// shard's primary is, so its health is not judged until it lands.
+var errSpreadWait = errors.New("waiting for the failover that spreads the primaries")
+
+// spreadHold is how long a replica whose spread promotion did not land is
+// passed over at first; it doubles with each further miss, up to
+// spreadHoldMax.
+const (
+	spreadHold    = 5 * time.Minute
+	spreadHoldMax = time.Hour
+)
+
+// spreadTracker times the failover spreadPrimaries sent last, per Valkey
+// (failoverTracker), and remembers the replicas whose promotion did not land,
+// to hold them back for a while. Like failoverTracker it is only kept in
+// memory: an operator restart forgets the holds, which costs at most one
+// more failover each.
+type spreadTracker struct {
+	failoverTracker
+	missMu sync.Mutex
+	misses map[types.NamespacedName]map[string]spreadMiss
+	// unanswered marks a Valkey whose failover in flight was sent without
+	// an answer: its event and count wait until it lands.
+	unanswered map[types.NamespacedName]bool
+}
+
+func (t *spreadTracker) setUnanswered(valkey *hyperv1.Valkey) {
+	t.missMu.Lock()
+	defer t.missMu.Unlock()
+	if t.unanswered == nil {
+		t.unanswered = map[types.NamespacedName]bool{}
+	}
+	t.unanswered[client.ObjectKeyFromObject(valkey)] = true
+}
+
+// takeUnanswered reports whether the failover in flight was sent without an
+// answer, and forgets it.
+func (t *spreadTracker) takeUnanswered(valkey *hyperv1.Valkey) bool {
+	t.missMu.Lock()
+	defer t.missMu.Unlock()
+	key := client.ObjectKeyFromObject(valkey)
+	was := t.unanswered[key]
+	delete(t.unanswered, key)
+	return was
+}
+
+type spreadMiss struct {
+	count int
+	until time.Time
+}
+
+// missed holds the pod back after a promotion that did not land, and returns
+// for how long.
+func (t *spreadTracker) missed(valkey *hyperv1.Valkey, pod string) time.Duration {
+	t.missMu.Lock()
+	defer t.missMu.Unlock()
+	key := client.ObjectKeyFromObject(valkey)
+	if t.misses == nil {
+		t.misses = map[types.NamespacedName]map[string]spreadMiss{}
+	}
+	if t.misses[key] == nil {
+		t.misses[key] = map[string]spreadMiss{}
+	}
+	m := t.misses[key][pod]
+	hold := spreadHold
+	for range m.count {
+		hold = min(2*hold, spreadHoldMax)
+	}
+	t.misses[key][pod] = spreadMiss{count: m.count + 1, until: time.Now().Add(hold)}
+	return hold
+}
+
+// forget drops what is kept for a Valkey that was deleted, so one created
+// again under its name doesn't wait for a failover sent to the old one's pod,
+// or pass over replicas the old one's misses held back.
+func (t *spreadTracker) forget(key types.NamespacedName) {
+	t.mu.Lock()
+	delete(t.pending, key)
+	t.mu.Unlock()
+	t.missMu.Lock()
+	delete(t.misses, key)
+	delete(t.unanswered, key)
+	t.missMu.Unlock()
+}
+
+// landed forgets the pod's misses: its promotion went through.
+func (t *spreadTracker) landed(valkey *hyperv1.Valkey, pod string) {
+	t.missMu.Lock()
+	defer t.missMu.Unlock()
+	delete(t.misses[client.ObjectKeyFromObject(valkey)], pod)
+}
+
+// held returns the pods held back now, by name.
+func (t *spreadTracker) held(valkey *hyperv1.Valkey) map[string]bool {
+	t.missMu.Lock()
+	defer t.missMu.Unlock()
+	now := time.Now()
+	held := map[string]bool{}
+	for pod, m := range t.misses[client.ObjectKeyFromObject(valkey)] {
+		if now.Before(m.until) {
+			held[pod] = true
+		}
+	}
+	return held
+}
+
+// spreadLanded reports whether the failover that promotes pod is over: the
+// pod is the only node that claims its slots as a primary, or its pod is gone
+// or going. A pod that does not answer has not landed: it may yet.
+func spreadLanded(snap *cluster.Snapshot, pod string) bool {
+	i := slices.IndexFunc(snap.Nodes, func(n *cluster.Node) bool { return n.Name == pod })
+	if i < 0 || snap.Nodes[i].Terminating {
+		return true
+	}
+	n := snap.Nodes[i]
+	if !n.Connected || !n.IsPrimary() || len(n.Slots) == 0 {
+		return false
+	}
+	for _, m := range snap.Nodes {
+		if m != n && m.Connected && m.IsPrimary() && slotsOverlap(m.Slots, n.Slots) {
+			return false
+		}
+	}
+	return true
+}
+
+// slotsOverlap reports whether a and b share a slot.
+func slotsOverlap(a, b []cluster.SlotRange) bool {
+	for _, x := range a {
+		for _, y := range b {
+			if x.Start <= y.End && y.Start <= x.End {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // replicateError explains a refused CLUSTER REPLICATE. A primary that was

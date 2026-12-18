@@ -44,6 +44,9 @@ const (
 	failoverVanished = "vanished_primary"
 	// failoverPromotion: a new home member takes over a global Valkey.
 	failoverPromotion = "home_promotion"
+	// failoverSpread: primaries shared a Kubernetes node or zone (see
+	// spec.primaryPlacement).
+	failoverSpread = "spread"
 )
 
 var (

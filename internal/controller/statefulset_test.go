@@ -110,4 +110,18 @@ func TestChangedFields(t *testing.T) {
 			t.Errorf("got %q, want %q", got, tc.want)
 		}
 	}
+
+	// A dry run's answer has kind and apiVersion on the claim templates,
+	// the cache doesn't: no change.
+	claim := corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "valkey-data"}}
+	cached, answered := spec(nil), spec(nil)
+	cached.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{claim}
+	claim.TypeMeta = metav1.TypeMeta{Kind: "PersistentVolumeClaim", APIVersion: "v1"}
+	answered.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{claim}
+	if got, err := changedFields(cached, answered); err != nil || got != nil {
+		t.Errorf("claim templates differing in type meta only: got %q, %v", got, err)
+	}
+	if cached.VolumeClaimTemplates[0].Kind != "" || answered.VolumeClaimTemplates[0].Kind == "" {
+		t.Error("changedFields changed its arguments")
+	}
 }

@@ -1392,6 +1392,8 @@ spec:
   nodes: 3
   replicas: 1
   emptyDir: {}
+  # The test counts the rollout's own failovers.
+  primaryPlacement: Any
 `, ephemeralName)
 		Expect(apply(manifest)).To(Succeed())
 		waitForReady(ephemeralName, 6)
@@ -2166,6 +2168,144 @@ spec:
 		expectKeysVia(pod(0), pw)
 		expectClusterNodesVia(4)
 		Expect(eventReasons(name)).NotTo(ContainSubstring("FailoverTimeout"))
+	})
+
+	It("spreads the primaries over the Kubernetes nodes, unless told not to", Label("pr", "shard2"), func() {
+		workers, err := kubectl("get", "nodes", "-o",
+			`jsonpath={range .items[*]}{.metadata.name}{" "}{.spec.taints[*].effect}{"\n"}{end}`)
+		Expect(err).NotTo(HaveOccurred())
+		schedulable := 0
+		for _, l := range utils.GetNonEmptyLines(workers) {
+			if !strings.Contains(l, "NoSchedule") {
+				schedulable++
+			}
+		}
+		if schedulable < 2 {
+			Skip("needs two schedulable Kubernetes nodes")
+		}
+		const name = "e2e-spread"
+		DeferCleanup(func() {
+			_, _ = kubectl("delete", "valkey", name, "--ignore-not-found", "--wait=true")
+			_, _ = kubectl("delete", "pvc", "-l", "app.kubernetes.io/instance="+name, "--ignore-not-found")
+		})
+		Expect(apply(fmt.Sprintf(`apiVersion: hyperspike.io/v1
+kind: Valkey
+metadata:
+  name: %s
+  namespace: default
+spec:
+  nodes: 2
+  replicas: 1
+  volumePermissions: true
+`, name))).To(Succeed())
+		waitForReady(name, 4)
+		pw := crPassword(name)
+		pod := func(i int) string { return fmt.Sprintf("%s-%d", name, i) }
+		host := func(p string) string {
+			out, err := kubectl("get", "pod", p, "-o", "jsonpath={.spec.nodeName}")
+			Expect(err).NotTo(HaveOccurred())
+			return out
+		}
+		// primaryHosts is how many primaries each Kubernetes node runs.
+		primaryHosts := func(g Gomega) map[string]int {
+			out := map[string]int{}
+			for i := range 4 {
+				role, err := valkeyCLI(pod(i), pw, "", "role")
+				g.Expect(err).NotTo(HaveOccurred(), role)
+				if strings.HasPrefix(role, "master") {
+					out[host(pod(i))]++
+				}
+			}
+			return out
+		}
+		poke := func() {
+			_, err := kubectl("annotate", "valkey", name, "--overwrite",
+				fmt.Sprintf("e2e.hyperspike.io/poke=%d", time.Now().UnixNano()))
+			Expect(err).NotTo(HaveOccurred())
+		}
+		// on is a Kubernetes node that runs a pod of either shard. With two
+		// nodes each is one, as the replicas are kept off their primary's;
+		// with more, the four pods may be spread too thin for any.
+		on := ""
+		shards := map[string]map[string]bool{}
+		for i := range 4 {
+			id, err := valkeyCLI(pod(i), pw, "", "cluster", "myshardid")
+			Expect(err).NotTo(HaveOccurred(), id)
+			h := host(pod(i))
+			if shards[h] == nil {
+				shards[h] = map[string]bool{}
+			}
+			shards[h][strings.TrimSpace(id)] = true
+		}
+		for h, s := range shards {
+			if len(s) == 2 {
+				on = h
+			}
+		}
+		if on == "" {
+			Skip("no Kubernetes node runs a pod of either shard")
+		}
+		// crowd fails over the replicas on that node, which puts both
+		// primaries there, as failovers can leave them. CLUSTER FAILOVER
+		// answers before the promotion, so it waits for each to land: the
+		// primaries are then known to have shared the node, and what spreads
+		// them afterwards is the operator (a Failover event may already be
+		// there from when the cluster formed).
+		crowd := func() {
+			for i := range 4 {
+				role, err := valkeyCLI(pod(i), pw, "", "role")
+				Expect(err).NotTo(HaveOccurred(), role)
+				if strings.HasPrefix(role, "slave") && host(pod(i)) == on {
+					out, err := valkeyCLI(pod(i), pw, "", "cluster", "failover")
+					Expect(err).NotTo(HaveOccurred(), out)
+					Eventually(func(g Gomega) {
+						role, err := valkeyCLI(pod(i), pw, "", "role")
+						g.Expect(err).NotTo(HaveOccurred(), role)
+						g.Expect(role).To(HavePrefix("master"))
+					}, 30*time.Second, 200*time.Millisecond).Should(Succeed())
+				}
+			}
+		}
+
+		By("putting both primaries on one Kubernetes node, which the operator spreads again")
+		startWriter(name, pw)
+		crowd()
+		poke()
+		Eventually(func(g Gomega) {
+			g.Expect(primaryHosts(g)).To(HaveLen(2))
+			events, err := kubectl("get", "events", "--field-selector", "reason=Failover,involvedObject.name="+name,
+				"-o", "jsonpath={.items[*].message}")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(events).To(ContainSubstring("shares its node or zone with another primary"))
+		}, 3*time.Minute, 2*time.Second).Should(Succeed())
+		waitForReady(name, 4)
+		By("keeping them spread, with no move back")
+		Consistently(func(g Gomega) {
+			g.Expect(primaryHosts(g)).To(HaveLen(2))
+		}, 20*time.Second, 5*time.Second).Should(Succeed())
+		checkWrites(name, pw)
+
+		By("leaving them be with primaryPlacement Any")
+		_, err = kubectl("patch", "valkey", name, "--type", "merge", "-p", `{"spec":{"primaryPlacement":"Any"}}`)
+		Expect(err).NotTo(HaveOccurred())
+		// Crowd them only once the operator has read Any: a reconcile still
+		// on the old spec would spread them again.
+		Eventually(func(g Gomega) {
+			out, err := kubectl("get", "valkey", name, "-o",
+				"jsonpath={.metadata.generation} {.status.observedGeneration}")
+			g.Expect(err).NotTo(HaveOccurred())
+			f := strings.Fields(out)
+			g.Expect(f).To(HaveLen(2))
+			g.Expect(f[1]).To(Equal(f[0]))
+		}, time.Minute, time.Second).Should(Succeed())
+		crowd()
+		Eventually(func(g Gomega) {
+			g.Expect(primaryHosts(g)).To(HaveLen(1))
+		}, time.Minute, 2*time.Second).Should(Succeed())
+		poke()
+		Consistently(func(g Gomega) {
+			g.Expect(primaryHosts(g)).To(HaveLen(1))
+		}, 30*time.Second, 5*time.Second).Should(Succeed())
 	})
 
 	It("never panics", Label("pr", "shard1", "shard2", "shard3"), func() {

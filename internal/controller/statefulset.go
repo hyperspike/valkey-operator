@@ -414,6 +414,11 @@ func (r *ValkeyReconciler) dryRunApply(ctx context.Context, existing, sts *appsv
 // changedFields names the fields that differ between two StatefulSet specs,
 // for the event: replicas, volumes, containers[valkey].image.
 func changedFields(a, b *appsv1.StatefulSetSpec) ([]string, error) {
+	// The API server answers with kind and apiVersion on each volume claim
+	// template, where the cached StatefulSet has none: that alone is no
+	// change, and counting it made every reconcile look like it rolled
+	// something.
+	a, b = withoutClaimTypeMeta(a), withoutClaimTypeMeta(b)
 	if equality.Semantic.DeepEqual(a, b) {
 		return nil, nil
 	}
@@ -426,6 +431,17 @@ func changedFields(a, b *appsv1.StatefulSetSpec) ([]string, error) {
 		return nil, err
 	}
 	return diffFields("", ua, ub), nil
+}
+
+func withoutClaimTypeMeta(s *appsv1.StatefulSetSpec) *appsv1.StatefulSetSpec {
+	if !slices.ContainsFunc(s.VolumeClaimTemplates, func(c corev1.PersistentVolumeClaim) bool { return c.TypeMeta != metav1.TypeMeta{} }) {
+		return s
+	}
+	s = s.DeepCopy()
+	for i := range s.VolumeClaimTemplates {
+		s.VolumeClaimTemplates[i].TypeMeta = metav1.TypeMeta{}
+	}
+	return s
 }
 
 func diffFields(prefix string, a, b map[string]any) []string {

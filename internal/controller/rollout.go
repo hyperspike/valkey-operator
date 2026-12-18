@@ -293,6 +293,15 @@ func (t *failoverTracker) get(valkey *hyperv1.Valkey, pod string) (time.Time, bo
 	return p.at, true
 }
 
+// inFlight returns the pod of the Valkey's failover in flight, if any, and
+// when it was sent.
+func (t *failoverTracker) inFlight(valkey *hyperv1.Valkey) (string, time.Time, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	p, ok := t.pending[client.ObjectKeyFromObject(valkey)]
+	return p.pod, p.at, ok
+}
+
 func (t *failoverTracker) set(valkey *hyperv1.Valkey, pod string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()

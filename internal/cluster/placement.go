@@ -372,3 +372,96 @@ func Converged(nodes []*Node, checkAddrs bool) error {
 	}
 	return nil
 }
+
+// SpreadPrimaries picks a replica to promote so that the shards' primaries
+// are spread more evenly over the Kubernetes nodes (hosts) and zones, or nil
+// when no promotion would. Losing a host or a zone then fails over as few
+// shards at once as it can, and the write load is shared.
+//
+// How crowded the primaries are is the sum, over the zones and over the
+// hosts, of the square of how many primaries each has: zones first, when
+// every node's zone is known, then hosts. A promotion moves one primary from
+// its host to its replica's; only one that makes that strictly smaller is
+// picked, the one that makes it smallest, so the primaries settle and never
+// swap back and forth. The replica must be fully synced, and survive the
+// desired size (index < keep), not be held back (held, by name: a promotion
+// of it that failed lately), and no other replica of the shard may run on its
+// host, which would then share it with its primary. The primary must answer,
+// and not be loading or going away: a plain CLUSTER FAILOVER needs its help.
+//
+// Nothing is picked while some nodes' zones are known and others' are not (a
+// Kubernetes node not labelled yet, or one whose labels could not be read):
+// ranking by hosts alone then could undo a move made on zones, and the next
+// pass, zones known again, undo that.
+func SpreadPrimaries(nodes, primaries []*Node, keep int, held map[string]bool) *Node {
+	survivors := survivorsOf(nodes, keep)
+	known := 0
+	for _, n := range survivors {
+		if n.Host == "" {
+			return nil
+		}
+		if n.Zone != "" {
+			known++
+		}
+	}
+	if known != 0 && known != len(survivors) {
+		return nil
+	}
+	zones := known != 0
+	hostCount := map[string]int{}
+	zoneCount := map[string]int{}
+	for _, p := range primaries {
+		if p == nil {
+			return nil
+		}
+		hostCount[p.Host]++
+		if zones {
+			zoneCount[p.Zone]++
+		}
+	}
+	// The change in a sum of squares when one moves from a to b.
+	delta := func(count map[string]int, a, b string) int {
+		if a == b {
+			return 0
+		}
+		return 2*(count[b]-count[a]) + 2
+	}
+	var best *Node
+	bestZone, bestHost := 0, 0
+	for _, p := range primaries {
+		// A plain CLUSTER FAILOVER needs the primary's help: one that
+		// doesn't answer, loads or is going away would leave it hanging,
+		// and hold a healthy replica back for nothing.
+		if !p.Connected || p.Terminating || p.Loading {
+			continue
+		}
+		for _, r := range survivors {
+			if !promotable(p, r, survivors, held) {
+				continue
+			}
+			dz, dh := 0, delta(hostCount, p.Host, r.Host)
+			if zones {
+				dz = delta(zoneCount, p.Zone, r.Zone)
+			}
+			if dz > 0 || dz == 0 && dh >= 0 {
+				continue
+			}
+			if best == nil || dz < bestZone || dz == bestZone && dh < bestHost {
+				best, bestZone, bestHost = r, dz, dh
+			}
+		}
+	}
+	return best
+}
+
+// promotable reports whether SpreadPrimaries may promote r in place of p: a
+// fully synced replica of p, not held back, and with no other replica of the
+// shard on its host, which would then share it with its new primary.
+func promotable(p, r *Node, survivors []*Node, held map[string]bool) bool {
+	if p.ID == "" || r.Primary != p.ID || !r.Connected || r.Terminating || r.Loading || !r.Synced || held[r.Name] {
+		return false
+	}
+	return !slices.ContainsFunc(survivors, func(o *Node) bool {
+		return o != r && o.Primary == p.ID && o.Host == r.Host
+	})
+}

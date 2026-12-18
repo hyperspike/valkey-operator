@@ -1902,6 +1902,20 @@ spec:
                     description: Labels to add to the pods.
                     type: object
                 type: object
+              primaryPlacement:
+                description: |-
+                  PrimaryPlacement says whether the operator spreads the shards'
+                  primaries over the Kubernetes nodes and zones. Spread, the default,
+                  promotes a synced replica with CLUSTER FAILOVER, one shard at a time,
+                  while two primaries share a node (or a zone, when the nodes'
+                  topology.kubernetes.io/zone labels are known) and a replica elsewhere
+                  would spread them better. Each one pauses the shard's writes for about
+                  a second. Any leaves the primaries wherever failovers put them.
+                  Neither applies to a member of a global Valkey.
+                enum:
+                - Spread
+                - Any
+                type: string
               prometheus:
                 default: false
                 description: Enable prometheus

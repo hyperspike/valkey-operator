@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
@@ -128,7 +129,7 @@ func (f *topologyFixture) settle() {
 		if err = f.pass(); err == nil {
 			break
 		}
-		if !errors.Is(err, errClusterNotReady) {
+		if !errors.Is(err, errClusterNotReady) && !errors.Is(err, errSpreadWait) {
 			f.t.Fatalf("reconcileTopology: %v\ncommands: %s", err, strings.Join(f.sim.Commands, "\n"))
 		}
 	}
@@ -528,5 +529,430 @@ func TestMigrationOfAFormerHomeEnds(t *testing.T) {
 				t.Errorf("status.slotMigration stays after the migration: %+v", m)
 			}
 		})
+	}
+}
+
+// placeOn puts each pod on a Kubernetes node, by pod name.
+func (f *topologyFixture) placeOn(hosts map[string]string) {
+	f.t.Helper()
+	for name, host := range hosts {
+		pod := f.pod(name)
+		pod.Spec.NodeName = host
+		if err := f.c.Update(context.Background(), pod); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+}
+
+// primaryHosts is the Kubernetes node of each shard's primary, in pod order.
+func (f *topologyFixture) primaryHosts() []string {
+	f.t.Helper()
+	snap, err := f.r.observeAfresh(context.Background(), f.vk, resources.Valkey)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	var out []string
+	for _, n := range snap.Nodes {
+		if n.OwnsSlots() {
+			out = append(out, n.Host)
+		}
+	}
+	return out
+}
+
+func TestTopologySpreadsPrimaries(t *testing.T) {
+	// Every primary on a, as failovers can leave them; the replicas on b
+	// and c.
+	crowded := map[string]string{"vk-0": "a", "vk-1": "a", "vk-2": "a", "vk-3": "b", "vk-4": "c", "vk-5": "b"}
+	for _, placement := range []hyperv1.PrimaryPlacement{"", hyperv1.PrimarySpread, hyperv1.PrimaryAny} {
+		t.Run(string(placement), func(t *testing.T) {
+			f := newTopology(t, "9.0.1", 3, 1)
+			f.vk.Spec.PrimaryPlacement = placement
+			f.settle()
+			f.placeOn(crowded)
+			f.settle()
+			got := f.primaryHosts()
+			slices.Sort(got)
+			want := []string{"a", "b", "c"}
+			if placement == hyperv1.PrimaryAny {
+				want = []string{"a", "a", "a"}
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("primaries on %v, want %v\ncommands: %s", got, want, strings.Join(f.sim.Commands, "\n"))
+			}
+			failovers := 0
+			for _, c := range f.sim.Commands {
+				if strings.Contains(c, "failover") {
+					failovers++
+				}
+			}
+			if placement != hyperv1.PrimaryAny && failovers != 2 {
+				t.Errorf("%d failovers, want 2: one per primary moved", failovers)
+			}
+		})
+	}
+}
+
+func TestSpreadPrimariesWaitsForAQuietCluster(t *testing.T) {
+	crowded := map[string]string{"vk-0": "a", "vk-1": "a", "vk-2": "a", "vk-3": "b", "vk-4": "c", "vk-5": "b"}
+	reattached := false
+	for name, busy := range map[string]func(*topologyFixture, context.Context) context.Context{
+		"replicas pointed elsewhere in this pass": func(f *topologyFixture, ctx context.Context) context.Context {
+			reattached = true
+			return ctx
+		},
+		"a slot migration": func(f *topologyFixture, ctx context.Context) context.Context {
+			f.vk.Status.SlotMigration = &hyperv1.SlotMigrationStatus{Name: "m"}
+			return ctx
+		},
+		"a rollout": func(f *topologyFixture, ctx context.Context) context.Context {
+			ctx, tr := withStatusTracker(ctx, f.vk)
+			tr.rolloutPods = ptr.To(int32(2))
+			return ctx
+		},
+		"a change earlier in the reconcile": func(f *topologyFixture, ctx context.Context) context.Context {
+			sessionFrom(ctx).changed()
+			return ctx
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newTopology(t, "9.0.1", 3, 1)
+			f.settle()
+			f.placeOn(crowded)
+			ctx, done := withSession(context.Background())
+			defer done()
+			ctx = busy(f, ctx)
+			snap, err := f.r.observeAfresh(ctx, f.vk, resources.Valkey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tp := &topology{valkey: f.vk, snap: snap, nodes: snap.Connected(), pods: 6, reattached: reattached}
+			reattached = false
+			for _, n := range tp.nodes {
+				if n.OwnsSlots() {
+					tp.primaries = append(tp.primaries, n)
+				}
+			}
+			before := len(f.sim.Commands)
+			if err := f.r.spreadPrimaries(ctx, tp); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.sim.Commands[before:]; len(got) > 0 {
+				t.Errorf("spread during %s: %v", name, got)
+			}
+		})
+	}
+}
+
+// TestSpreadPrimariesWaitsForTheFailover: CLUSTER FAILOVER only starts a
+// failover. Passes that run before it lands still see the old primaries, and
+// must not start another shard's failover (or restart this one) meanwhile.
+func TestSpreadPrimariesWaitsForTheFailover(t *testing.T) {
+	crowded := map[string]string{"vk-0": "a", "vk-1": "a", "vk-2": "a", "vk-3": "b", "vk-4": "c", "vk-5": "b"}
+	failovers := func(f *topologyFixture) int {
+		n := 0
+		for _, c := range f.sim.Commands {
+			if strings.Contains(c, "failover") {
+				n++
+			}
+		}
+		return n
+	}
+	f := newTopology(t, "9.0.1", 3, 1)
+	f.settle()
+	f.placeOn(crowded)
+	f.sim.HoldFailovers = true
+	for range 3 {
+		_ = f.pass()
+	}
+	if got := failovers(f); got != 1 {
+		t.Fatalf("%d failovers before the first landed, want 1\ncommands: %s", got, strings.Join(f.sim.Commands, "\n"))
+	}
+	f.sim.HoldFailovers = false
+	f.sim.LandFailovers()
+	f.settle()
+	got := f.primaryHosts()
+	slices.Sort(got)
+	if want := []string{"a", "b", "c"}; !slices.Equal(got, want) {
+		t.Fatalf("primaries on %v, want %v", got, want)
+	}
+	if got := failovers(f); got != 2 {
+		t.Errorf("%d failovers, want 2: one per primary moved", got)
+	}
+}
+
+func TestSpreadPrimariesRetriesAFailoverThatTimedOut(t *testing.T) {
+	crowded := map[string]string{"vk-0": "a", "vk-1": "a", "vk-2": "a", "vk-3": "b", "vk-4": "c", "vk-5": "b"}
+	f := newTopology(t, "9.0.1", 3, 1)
+	f.settle()
+	f.placeOn(crowded)
+	f.sim.HoldFailovers = true
+	_ = f.pass()
+	pod, _, ok := f.r.spreads.inFlight(f.vk)
+	if !ok {
+		t.Fatal("no spread failover in flight")
+	}
+	// The failover never landed: once failoverTimeout has passed the
+	// next pass may send one again.
+	f.r.spreads.pending[client.ObjectKeyFromObject(f.vk)] = pendingFailover{pod: pod, at: time.Now().Add(-failoverTimeout)}
+	before := len(f.sim.Commands)
+	_ = f.pass()
+	got := f.sim.Commands[before:]
+	if len(got) != 1 || !strings.Contains(got[0], "failover") {
+		t.Fatalf("after the timeout: %v, want one failover", got)
+	}
+	// The replica whose promotion never landed is held back: another
+	// shard's is tried instead of the same one again.
+	if strings.HasPrefix(got[0], pod+" ") {
+		t.Errorf("after the timeout: %v, want a replica other than %s", got, pod)
+	}
+	if !f.r.spreads.held(f.vk)[pod] {
+		t.Errorf("%s not held back after its failover timed out", pod)
+	}
+}
+
+// TestSpreadPrimariesHoldBacksDouble: each further miss of the same replica
+// holds it back twice as long, up to spreadHoldMax; one that lands is
+// forgotten.
+func TestSpreadPrimariesHoldBacksDouble(t *testing.T) {
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"}}
+	var tr spreadTracker
+	want := []time.Duration{spreadHold, 2 * spreadHold, 4 * spreadHold, 8 * spreadHold, spreadHoldMax, spreadHoldMax}
+	for i, w := range want {
+		if got := tr.missed(vk, "vk-3"); got != w {
+			t.Errorf("miss %d: held for %s, want %s", i+1, got, w)
+		}
+	}
+	tr.landed(vk, "vk-3")
+	if tr.held(vk)["vk-3"] {
+		t.Error("still held after its promotion landed")
+	}
+	if got := tr.missed(vk, "vk-3"); got != spreadHold {
+		t.Errorf("after landing: held for %s, want %s", got, spreadHold)
+	}
+}
+
+// TestSpreadTrackerForget: a Valkey created again under a deleted one's name
+// neither waits for the old one's failover nor inherits its holds.
+func TestSpreadTrackerForget(t *testing.T) {
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"}}
+	var tr spreadTracker
+	tr.set(vk, "vk-3")
+	tr.missed(vk, "vk-4")
+	tr.forget(client.ObjectKeyFromObject(vk))
+	if pod, _, ok := tr.inFlight(vk); ok {
+		t.Errorf("still waiting for the failover to %s", pod)
+	}
+	if tr.held(vk)["vk-4"] {
+		t.Error("vk-4 still held back")
+	}
+}
+
+// TestSpreadPrimariesKeepsReady: a spread failover is planned and loses no
+// writes, so the topology phase waits for it without touching Ready or
+// Progressing.
+func TestSpreadPrimariesKeepsReady(t *testing.T) {
+	crowded := map[string]string{"vk-0": "a", "vk-1": "a", "vk-2": "a", "vk-3": "b", "vk-4": "c", "vk-5": "b"}
+	f := newTopology(t, "9.0.1", 3, 1)
+	f.settle()
+	f.placeOn(crowded)
+	f.sim.HoldFailovers = true
+	f.vk.Status.Ready = true
+	for range 2 {
+		ctx, done := withSession(context.Background())
+		ctx, tr := withStatusTracker(ctx, f.vk)
+		res, err := f.r.topologyPhase(ctx, &scope{valkey: f.vk, status: tr})
+		done()
+		if !errors.Is(err, errHalt) || res.RequeueAfter == 0 {
+			t.Fatalf("topologyPhase = %v, %v; want a requeue and errHalt", res, err)
+		}
+		if !f.vk.Status.Ready {
+			t.Fatal("Ready cleared while a spread failover lands")
+		}
+		if tr.progressing != nil {
+			t.Fatalf("Progressing set while a spread failover lands: %v", tr.progressing)
+		}
+	}
+}
+
+// TestSpreadPrimariesWaitsThroughOtherWork: a failover already sent is
+// waited for even when a rollout, a spec change or primaryPlacement Any
+// arrives meanwhile, so the rollout phase never acts on a shard whose
+// primary is changing hands.
+func TestSpreadPrimariesWaitsThroughOtherWork(t *testing.T) {
+	crowded := map[string]string{"vk-0": "a", "vk-1": "a", "vk-2": "a", "vk-3": "b", "vk-4": "c", "vk-5": "b"}
+	f := newTopology(t, "9.0.1", 3, 1)
+	f.settle()
+	f.placeOn(crowded)
+	f.sim.HoldFailovers = true
+	if err := f.pass(); !errors.Is(err, errSpreadWait) {
+		t.Fatalf("first pass: %v, want errSpreadWait", err)
+	}
+	f.vk.Spec.PrimaryPlacement = hyperv1.PrimaryAny
+	ctx, done := withSession(context.Background())
+	defer done()
+	sessionFrom(ctx).changed()
+	ctx, tr := withStatusTracker(ctx, f.vk)
+	tr.rolloutPods = ptr.To(int32(2))
+	before := len(f.sim.Commands)
+	if err := f.r.reconcileTopology(ctx, f.vk); !errors.Is(err, errSpreadWait) {
+		t.Fatalf("with a rollout starting: %v, want errSpreadWait", err)
+	}
+	if got := f.sim.Commands[before:]; len(got) > 0 {
+		t.Errorf("commands while waiting: %v", got)
+	}
+}
+
+// TestSpreadPrimariesWaitsThroughAScale: a scale arriving while a spread
+// failover lands no longer matches the snapshot, which spreadPrimaries
+// skips; the wait for the failover in flight must not be skipped with it.
+func TestSpreadPrimariesWaitsThroughAScale(t *testing.T) {
+	crowded := map[string]string{"vk-0": "a", "vk-1": "a", "vk-2": "a", "vk-3": "b", "vk-4": "c", "vk-5": "b"}
+	f := newTopology(t, "9.0.1", 3, 1)
+	f.settle()
+	f.placeOn(crowded)
+	f.sim.HoldFailovers = true
+	if err := f.pass(); !errors.Is(err, errSpreadWait) {
+		t.Fatalf("first pass: %v, want errSpreadWait", err)
+	}
+	f.scale(4)
+	before := len(f.sim.Commands)
+	if err := f.pass(); !errors.Is(err, errSpreadWait) {
+		t.Fatalf("with a scale arriving: %v, want errSpreadWait", err)
+	}
+	if got := f.sim.Commands[before:]; len(got) > 0 {
+		t.Errorf("commands while waiting: %v", got)
+	}
+}
+
+// TestSpreadPrimariesRefused: a spread failover Valkey refuses changes
+// nothing, so it neither fails the reconcile nor is sent again on the next.
+func TestSpreadPrimariesRefused(t *testing.T) {
+	crowded := map[string]string{"vk-0": "a", "vk-1": "a", "vk-2": "a", "vk-3": "b", "vk-4": "c", "vk-5": "b"}
+	f := newTopology(t, "9.0.1", 3, 1)
+	f.settle()
+	f.placeOn(crowded)
+	f.sim.RefuseFailovers = cluster.Refusal("ERR Master is down or failed, please use CLUSTER FAILOVER FORCE")
+	if err := f.pass(); err != nil {
+		t.Fatalf("pass with the failover refused: %v, want nil", err)
+	}
+	if _, _, ok := f.r.spreads.inFlight(f.vk); ok {
+		t.Error("a refused failover is waited for")
+	}
+	held := f.r.spreads.held(f.vk)
+	if len(held) != 1 {
+		t.Fatalf("held back %v, want the one replica refused", held)
+	}
+	for pod := range held {
+		if err := f.pass(); err != nil {
+			t.Fatalf("second pass: %v", err)
+		}
+		// Another replica may be tried; the held one is not.
+		if !f.r.spreads.held(f.vk)[pod] {
+			t.Errorf("%s no longer held back", pod)
+		}
+	}
+}
+
+// TestSpreadPrimariesNoAnswer: a spread failover whose answer was lost may
+// have started, so it is waited for like one that was sent, and the replica
+// is held back if it never lands.
+func TestSpreadPrimariesNoAnswer(t *testing.T) {
+	crowded := map[string]string{"vk-0": "a", "vk-1": "a", "vk-2": "a", "vk-3": "b", "vk-4": "c", "vk-5": "b"}
+	f := newTopology(t, "9.0.1", 3, 1)
+	f.settle()
+	f.placeOn(crowded)
+	f.sim.RefuseFailovers = errors.New("i/o timeout")
+	if err := f.pass(); !errors.Is(err, errSpreadWait) {
+		t.Fatalf("pass with no answer: %v, want errSpreadWait", err)
+	}
+	pod, _, ok := f.r.spreads.inFlight(f.vk)
+	if !ok {
+		t.Fatal("a failover with no answer is not waited for")
+	}
+	before := len(f.sim.Commands)
+	if err := f.pass(); !errors.Is(err, errSpreadWait) {
+		t.Fatalf("next pass: %v, want errSpreadWait", err)
+	}
+	if got := f.sim.Commands[before:]; len(got) > 0 {
+		t.Errorf("commands while waiting: %v", got)
+	}
+	f.r.spreads.pending[client.ObjectKeyFromObject(f.vk)] = pendingFailover{pod: pod, at: time.Now().Add(-failoverTimeout)}
+	_ = f.pass()
+	if !f.r.spreads.held(f.vk)[pod] {
+		t.Errorf("%s not held back after its failover never landed", pod)
+	}
+}
+
+// TestSpreadPrimariesNoAnswerLands: a spread failover whose answer was lost
+// but which went through raises its Failover event once it lands, as one
+// that was answered does.
+func TestSpreadPrimariesNoAnswerLands(t *testing.T) {
+	crowded := map[string]string{"vk-0": "a", "vk-1": "a", "vk-2": "a", "vk-3": "b", "vk-4": "c", "vk-5": "b"}
+	f := newTopology(t, "9.0.1", 3, 1)
+	f.settle()
+	f.placeOn(crowded)
+	f.sim.HoldFailovers = true
+	f.sim.LoseFailoverAnswers = errors.New("i/o timeout")
+	if err := f.pass(); !errors.Is(err, errSpreadWait) {
+		t.Fatalf("pass with no answer: %v, want errSpreadWait", err)
+	}
+	pod, _, _ := f.r.spreads.inFlight(f.vk)
+	rec := f.r.Recorder.(*events.FakeRecorder)
+	drain := func() (out []string) {
+		for {
+			select {
+			case e := <-rec.Events:
+				out = append(out, e)
+			default:
+				return out
+			}
+		}
+	}
+	for _, e := range drain() {
+		if strings.Contains(e, "spread the primaries") {
+			t.Errorf("event before the failover landed: %s", e)
+		}
+	}
+	f.sim.HoldFailovers, f.sim.LoseFailoverAnswers = false, nil
+	f.sim.LandFailovers()
+	if err := f.pass(); err != nil && !errors.Is(err, errSpreadWait) {
+		t.Fatalf("pass after landing: %v", err)
+	}
+	if f.r.spreads.held(f.vk)[pod] {
+		t.Errorf("%s held back though its failover landed", pod)
+	}
+	found := 0
+	for _, e := range drain() {
+		if strings.Contains(e, "Promoted "+pod+" to spread the primaries") {
+			found++
+		}
+	}
+	if found != 1 {
+		t.Errorf("%d Failover events for %s once it landed, want 1", found, pod)
+	}
+}
+
+func TestSpreadLanded(t *testing.T) {
+	primary := func(name string, connected bool, slots ...cluster.SlotRange) *cluster.Node {
+		return &cluster.Node{Name: name, Connected: connected, Flags: []string{cluster.RolePrimary}, Slots: slots}
+	}
+	replica := &cluster.Node{Name: "vk-3", Connected: true, Flags: []string{"slave"}}
+	shard := cluster.SlotRange{Start: 0, End: 5460}
+	for _, tc := range []struct {
+		name  string
+		nodes []*cluster.Node
+		want  bool
+	}{
+		{"still a replica", []*cluster.Node{primary("vk-0", true, shard), replica}, false},
+		{"promoted", []*cluster.Node{{Name: "vk-0", Connected: true, Flags: []string{"slave"}}, primary("vk-3", true, shard)}, true},
+		{"old primary still claims the slots", []*cluster.Node{primary("vk-0", true, shard), primary("vk-3", true, shard)}, false},
+		{"not answering", []*cluster.Node{primary("vk-0", true, shard), {Name: "vk-3"}}, false},
+		{"gone", []*cluster.Node{primary("vk-0", true, shard)}, true},
+		{"terminating", []*cluster.Node{primary("vk-0", true, shard), {Name: "vk-3", Terminating: true}}, true},
+	} {
+		if got := spreadLanded(&cluster.Snapshot{Nodes: tc.nodes}, "vk-3"); got != tc.want {
+			t.Errorf("%s: landed %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
