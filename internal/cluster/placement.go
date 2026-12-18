@@ -384,17 +384,29 @@ func Converged(nodes []*Node, checkAddrs bool) error {
 // its host to its replica's; only one that makes that strictly smaller is
 // picked, the one that makes it smallest, so the primaries settle and never
 // swap back and forth. The replica must be fully synced, and survive the
-// desired size (index < keep), and no other replica of the shard may run on
-// its host, which would then share it with its primary.
-func SpreadPrimaries(nodes, primaries []*Node, keep int) *Node {
+// desired size (index < keep), not be held back (held, by name: a promotion
+// of it that failed lately), and no other replica of the shard may run on its
+// host, which would then share it with its primary.
+//
+// Nothing is picked while some nodes' zones are known and others' are not (a
+// Kubernetes node not labelled yet, or one whose labels could not be read):
+// ranking by hosts alone then could undo a move made on zones, and the next
+// pass, zones known again, undo that.
+func SpreadPrimaries(nodes, primaries []*Node, keep int, held map[string]bool) *Node {
 	survivors := survivorsOf(nodes, keep)
-	zones := true
+	known := 0
 	for _, n := range survivors {
 		if n.Host == "" {
 			return nil
 		}
-		zones = zones && n.Zone != ""
+		if n.Zone != "" {
+			known++
+		}
 	}
+	if known != 0 && known != len(survivors) {
+		return nil
+	}
+	zones := known != 0
 	hostCount := map[string]int{}
 	zoneCount := map[string]int{}
 	for _, p := range primaries {
@@ -417,7 +429,7 @@ func SpreadPrimaries(nodes, primaries []*Node, keep int) *Node {
 	bestZone, bestHost := 0, 0
 	for _, p := range primaries {
 		for _, r := range survivors {
-			if r.Primary != p.ID || p.ID == "" || !r.Connected || r.Terminating || r.Loading || !r.Synced {
+			if r.Primary != p.ID || p.ID == "" || !r.Connected || r.Terminating || r.Loading || !r.Synced || held[r.Name] {
 				continue
 			}
 			shared := slices.ContainsFunc(survivors, func(o *Node) bool {

@@ -129,7 +129,7 @@ func (f *topologyFixture) settle() {
 		if err = f.pass(); err == nil {
 			break
 		}
-		if !errors.Is(err, errClusterNotReady) {
+		if !errors.Is(err, errClusterNotReady) && !errors.Is(err, errSpreadWait) {
 			f.t.Fatalf("reconcileTopology: %v\ncommands: %s", err, strings.Join(f.sim.Commands, "\n"))
 		}
 	}
@@ -697,7 +697,64 @@ func TestSpreadPrimariesRetriesAFailoverThatTimedOut(t *testing.T) {
 	f.r.spreads.pending[client.ObjectKeyFromObject(f.vk)] = pendingFailover{pod: pod, at: time.Now().Add(-failoverTimeout)}
 	before := len(f.sim.Commands)
 	_ = f.pass()
-	if got := f.sim.Commands[before:]; len(got) != 1 || !strings.Contains(got[0], "failover") {
-		t.Errorf("after the timeout: %v, want one failover", got)
+	got := f.sim.Commands[before:]
+	if len(got) != 1 || !strings.Contains(got[0], "failover") {
+		t.Fatalf("after the timeout: %v, want one failover", got)
+	}
+	// The replica whose promotion never landed is held back: another
+	// shard's is tried instead of the same one again.
+	if strings.HasPrefix(got[0], pod+" ") {
+		t.Errorf("after the timeout: %v, want a replica other than %s", got, pod)
+	}
+	if !f.r.spreads.held(f.vk)[pod] {
+		t.Errorf("%s not held back after its failover timed out", pod)
+	}
+}
+
+// TestSpreadPrimariesHoldBacksDouble: each further miss of the same replica
+// holds it back twice as long, up to spreadHoldMax; one that lands is
+// forgotten.
+func TestSpreadPrimariesHoldBacksDouble(t *testing.T) {
+	vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"}}
+	var tr spreadTracker
+	want := []time.Duration{spreadHold, 2 * spreadHold, 4 * spreadHold, 8 * spreadHold, spreadHoldMax, spreadHoldMax}
+	for i, w := range want {
+		if got := tr.missed(vk, "vk-3"); got != w {
+			t.Errorf("miss %d: held for %s, want %s", i+1, got, w)
+		}
+	}
+	tr.landed(vk, "vk-3")
+	if tr.held(vk)["vk-3"] {
+		t.Error("still held after its promotion landed")
+	}
+	if got := tr.missed(vk, "vk-3"); got != spreadHold {
+		t.Errorf("after landing: held for %s, want %s", got, spreadHold)
+	}
+}
+
+// TestSpreadPrimariesKeepsReady: a spread failover is planned and loses no
+// writes, so the topology phase waits for it without touching Ready or
+// Progressing.
+func TestSpreadPrimariesKeepsReady(t *testing.T) {
+	crowded := map[string]string{"vk-0": "a", "vk-1": "a", "vk-2": "a", "vk-3": "b", "vk-4": "c", "vk-5": "b"}
+	f := newTopology(t, "9.0.1", 3, 1)
+	f.settle()
+	f.placeOn(crowded)
+	f.sim.HoldFailovers = true
+	f.vk.Status.Ready = true
+	for range 2 {
+		ctx, done := withSession(context.Background())
+		ctx, tr := withStatusTracker(ctx, f.vk)
+		res, err := f.r.topologyPhase(ctx, &scope{valkey: f.vk, status: tr})
+		done()
+		if !errors.Is(err, errHalt) || res.RequeueAfter == 0 {
+			t.Fatalf("topologyPhase = %v, %v; want a requeue and errHalt", res, err)
+		}
+		if !f.vk.Status.Ready {
+			t.Fatal("Ready cleared while a spread failover lands")
+		}
+		if tr.progressing != nil {
+			t.Fatalf("Progressing set while a spread failover lands: %v", tr.progressing)
+		}
 	}
 }

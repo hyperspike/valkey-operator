@@ -402,7 +402,14 @@ func (r *ValkeyReconciler) drainRemovedPods(ctx context.Context, valkey *hyperv1
 // healthy.
 func (r *ValkeyReconciler) topologyPhase(ctx context.Context, s *scope) (ctrl.Result, error) {
 	if !s.valkey.Spec.Standalone {
-		if err := r.reconcileTopology(ctx, s.valkey); err != nil {
+		err := r.reconcileTopology(ctx, s.valkey)
+		if errors.Is(err, errSpreadWait) {
+			// A planned failover that keeps serving: Ready, Available
+			// and Progressing keep their values until it lands.
+			log.FromContext(ctx).V(1).Info("waiting, requeueing", "reason", err.Error())
+			return ctrl.Result{RequeueAfter: time.Second}, errHalt
+		}
+		if err != nil {
 			return r.waitUnready(ctx, s.valkey, err)
 		}
 	}

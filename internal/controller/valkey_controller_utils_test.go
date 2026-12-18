@@ -18,7 +18,9 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
@@ -57,6 +59,39 @@ func TestHostZonesCaches(t *testing.T) {
 	}
 	if gets != 2 {
 		t.Fatalf("want 2 node reads (one per host, missing one cached too), got %d", gets)
+	}
+}
+
+// TestHostZonesKeepsAZoneOnAFailedRead: a node whose read fails once its
+// cache entry has expired keeps the zone read before, rather than an unknown
+// one for zoneTTL.
+func TestHostZonesKeepsAZoneOnAFailedRead(t *testing.T) {
+	s := runtime.NewScheme()
+	if err := corev1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	fail := false
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(&corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "h1", Labels: map[string]string{corev1.LabelTopologyZone: "z1"}},
+	}).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if fail {
+				return errors.New("apiserver unavailable")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+	r := &ValkeyReconciler{Client: c, Scheme: s}
+	pods := []corev1.Pod{{Spec: corev1.PodSpec{NodeName: "h1"}}}
+	if got := r.hostZones(context.Background(), pods)["h1"]; got != "z1" {
+		t.Fatalf("zone %q, want z1", got)
+	}
+	e := r.zones.entries["h1"]
+	e.expires = time.Now().Add(-time.Second)
+	r.zones.entries["h1"] = e
+	fail = true
+	if got := r.hostZones(context.Background(), pods)["h1"]; got != "z1" {
+		t.Fatalf("zone after a failed read %q, want z1 kept", got)
 	}
 }
 

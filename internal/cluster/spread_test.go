@@ -37,6 +37,7 @@ func TestSpreadPrimaries(t *testing.T) {
 		name         string
 		hosts, zones []string
 		prepare      func(nodes []*Node)
+		held         map[string]bool
 		want         string
 	}{
 		{
@@ -88,6 +89,19 @@ func TestSpreadPrimaries(t *testing.T) {
 			want:  "r1",
 		},
 		{
+			name: "some zones unknown: nothing, not hosts alone",
+			// As "zones before hosts", but r1's node has no zone yet.
+			hosts: []string{"a", "a", "c", "d", "e", "f"},
+			zones: []string{"x", "x", "y", "x", "", "y"},
+			want:  "<nil>",
+		},
+		{
+			name:  "a held replica isn't promoted; another is",
+			hosts: []string{"a", "a", "a", "b", "c", "b"},
+			held:  map[string]bool{"r0": true},
+			want:  "r1",
+		},
+		{
 			name:  "a replica that would share its host with another of the shard's replicas",
 			hosts: []string{"a", "a", "c", "b", "c", "a"},
 			// A second replica of p0 on b, next to r0.
@@ -103,7 +117,7 @@ func TestSpreadPrimaries(t *testing.T) {
 			if c.prepare != nil {
 				c.prepare(nodes)
 			}
-			if got := name(SpreadPrimaries(nodes, primaries, len(nodes))); got != c.want {
+			if got := name(SpreadPrimaries(nodes, primaries, len(nodes), c.held)); got != c.want {
 				t.Errorf("SpreadPrimaries = %s, want %s", got, c.want)
 			}
 		})
@@ -119,7 +133,7 @@ func TestSpreadPrimariesSettles(t *testing.T) {
 		if step > 3 {
 			t.Fatal("did not settle")
 		}
-		r := SpreadPrimaries(nodes, primaries, len(nodes))
+		r := SpreadPrimaries(nodes, primaries, len(nodes), nil)
 		if r == nil {
 			break
 		}

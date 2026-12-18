@@ -115,8 +115,9 @@ type ValkeyReconciler struct {
 	zones zoneCache
 	// failovers times the planned failovers of rollouts (see handOffPrimary).
 	failovers failoverTracker
-	// spreads times the failover spreadPrimaries started last.
-	spreads failoverTracker
+	// spreads times the failover spreadPrimaries started last, and holds
+	// back the replicas whose promotion did not land.
+	spreads spreadTracker
 	// nodeProbes throttles the status.nodes probes (see refreshNodeStatus).
 	nodeProbes nodeProbeTracker
 	// places are the places in an operator upgrade this operator took lately
@@ -322,7 +323,11 @@ func (r *ValkeyReconciler) hostZones(ctx context.Context, pods []corev1.Pod) map
 			zones[host] = e.zone
 			continue
 		}
-		zone := ""
+		// A lookup that fails keeps the zone read before, if any: an
+		// API hiccup should not make a node's zone unknown for zoneTTL,
+		// which would switch how the primaries are spread back and forth
+		// (see cluster.SpreadPrimaries).
+		zone := c.entries[host].zone
 		k8sNode := &corev1.Node{}
 		if err := r.Get(ctx, types.NamespacedName{Name: host}, k8sNode); err != nil {
 			logger := log.FromContext(ctx)

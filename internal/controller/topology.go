@@ -18,14 +18,18 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
@@ -539,7 +543,12 @@ func (r *ValkeyReconciler) attachReplicas(ctx context.Context, t *topology) erro
 // reconcile. One shard at a time: CLUSTER FAILOVER only starts a failover,
 // so until the promoted replica reports itself a primary (or failoverTimeout
 // passes) the nodes still show the old primaries, and nothing else is
-// started.
+// started: errSpreadWait says so.
+//
+// The cluster serves throughout, and its shape matches the spec, so neither
+// Ready nor Progressing changes for it. A promotion that does not land within
+// failoverTimeout holds that replica back (spreadTracker.missed), so the same
+// failover is not sent again every failoverTimeout.
 func (r *ValkeyReconciler) spreadPrimaries(ctx context.Context, t *topology) error {
 	v := t.valkey
 	if v.Spec.PrimaryPlacement == hyperv1.PrimaryAny || t.global != nil || t.reattached ||
@@ -551,16 +560,21 @@ func (r *ValkeyReconciler) spreadPrimaries(ctx context.Context, t *topology) err
 		return nil
 	}
 	if pod, at, ok := r.spreads.inFlight(v); ok {
-		if !spreadLanded(t, pod) && time.Since(at) < failoverTimeout {
-			return notReadyf("waiting for failover to %s", pod)
+		landed := spreadLanded(t, pod)
+		if !landed && time.Since(at) < failoverTimeout {
+			return fmt.Errorf("%w to %s", errSpreadWait, pod)
 		}
-		if !spreadLanded(t, pod) {
+		if landed {
+			r.spreads.landed(v, pod)
+		} else {
+			hold := r.spreads.missed(v, pod)
 			r.Recorder.Eventf(v, nil, corev1.EventTypeWarning, "FailoverTimeout", "Failover", "%s",
-				fmt.Sprintf("Failover to %s to spread the primaries did not complete within %s", pod, failoverTimeout))
+				fmt.Sprintf("Failover to %s to spread the primaries did not complete within %s; not trying it again for %s",
+					pod, failoverTimeout, hold))
 		}
 		r.spreads.clear(v)
 	}
-	n := cluster.SpreadPrimaries(t.nodes, t.primaries, t.pods)
+	n := cluster.SpreadPrimaries(t.nodes, t.primaries, t.pods, r.spreads.held(v))
 	if n == nil {
 		return nil
 	}
@@ -589,8 +603,78 @@ func (r *ValkeyReconciler) spreadPrimaries(ctx context.Context, t *topology) err
 		n.Name, where(n), from.Name, where(from))
 	log.FromContext(ctx).Info("spreading primaries", "from", from.Name, "to", n.Name)
 	r.Recorder.Eventf(v, nil, corev1.EventTypeNormal, "Failover", "Failover", "%s", msg)
-	markProgressing(ctx, "SpreadingPrimaries", msg)
-	return notReadyf("waiting for failover to %s", n.Name)
+	return fmt.Errorf("%w to %s", errSpreadWait, n.Name)
+}
+
+// errSpreadWait: a failover spreadPrimaries sent has not landed yet. The
+// cluster serves meanwhile, but its nodes may briefly disagree on who the
+// shard's primary is, so its health is not judged until it lands.
+var errSpreadWait = errors.New("waiting for the failover that spreads the primaries")
+
+// spreadHold is how long a replica whose spread promotion did not land is
+// passed over at first; it doubles with each further miss, up to
+// spreadHoldMax.
+const (
+	spreadHold    = 5 * time.Minute
+	spreadHoldMax = time.Hour
+)
+
+// spreadTracker times the failover spreadPrimaries sent last, per Valkey
+// (failoverTracker), and remembers the replicas whose promotion did not land,
+// to hold them back for a while. Like failoverTracker it is only kept in
+// memory: an operator restart forgets the holds, which costs at most one
+// more failover each.
+type spreadTracker struct {
+	failoverTracker
+	missMu sync.Mutex
+	misses map[types.NamespacedName]map[string]spreadMiss
+}
+
+type spreadMiss struct {
+	count int
+	until time.Time
+}
+
+// missed holds the pod back after a promotion that did not land, and returns
+// for how long.
+func (t *spreadTracker) missed(valkey *hyperv1.Valkey, pod string) time.Duration {
+	t.missMu.Lock()
+	defer t.missMu.Unlock()
+	key := client.ObjectKeyFromObject(valkey)
+	if t.misses == nil {
+		t.misses = map[types.NamespacedName]map[string]spreadMiss{}
+	}
+	if t.misses[key] == nil {
+		t.misses[key] = map[string]spreadMiss{}
+	}
+	m := t.misses[key][pod]
+	hold := spreadHold
+	for range m.count {
+		hold = min(2*hold, spreadHoldMax)
+	}
+	t.misses[key][pod] = spreadMiss{count: m.count + 1, until: time.Now().Add(hold)}
+	return hold
+}
+
+// landed forgets the pod's misses: its promotion went through.
+func (t *spreadTracker) landed(valkey *hyperv1.Valkey, pod string) {
+	t.missMu.Lock()
+	defer t.missMu.Unlock()
+	delete(t.misses[client.ObjectKeyFromObject(valkey)], pod)
+}
+
+// held returns the pods held back now, by name.
+func (t *spreadTracker) held(valkey *hyperv1.Valkey) map[string]bool {
+	t.missMu.Lock()
+	defer t.missMu.Unlock()
+	now := time.Now()
+	held := map[string]bool{}
+	for pod, m := range t.misses[client.ObjectKeyFromObject(valkey)] {
+		if now.Before(m.until) {
+			held[pod] = true
+		}
+	}
+	return held
 }
 
 // spreadLanded reports whether the replica a spread failover promoted is one

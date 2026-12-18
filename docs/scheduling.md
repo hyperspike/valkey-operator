@@ -36,9 +36,16 @@ primary and whose replica runs on a node with fewer. It promotes that replica
 with `CLUSTER FAILOVER`, which loses no writes but pauses the shard's writes for
 about a second, then looks again on the next reconcile. One shard moves at a
 time. When the nodes' `topology.kubernetes.io/zone` labels are known, zones are
-spread first, then nodes. Only fully synced replicas are promoted, and only a
-promotion that makes the primaries strictly more spread out, so they settle and
-never swap back and forth.
+spread first, then nodes; while some nodes' zones are known and others' are not
+(a node not labelled yet), nothing is moved. Only fully synced replicas are
+promoted, and only a promotion that makes the primaries strictly more spread
+out, so they settle and never swap back and forth.
+
+The cluster keeps serving throughout, so the Valkey stays `Ready` and does not
+turn `Progressing`. A promotion that has not happened within 30 seconds raises a
+`FailoverTimeout` warning, and that replica is passed over for 5 minutes,
+doubling with each further miss up to an hour, so the operator doesn't keep
+pausing the shard's writes for a failover that does not go through.
 
 Each one raises a `Failover` event and counts in `valkey_failovers_total` with
 reason `spread`. To leave the primaries where failovers put them:
