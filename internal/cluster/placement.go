@@ -436,13 +436,7 @@ func SpreadPrimaries(nodes, primaries []*Node, keep int, held map[string]bool) *
 			continue
 		}
 		for _, r := range survivors {
-			if r.Primary != p.ID || p.ID == "" || !r.Connected || r.Terminating || r.Loading || !r.Synced || held[r.Name] {
-				continue
-			}
-			shared := slices.ContainsFunc(survivors, func(o *Node) bool {
-				return o != r && o.Primary == p.ID && o.Host == r.Host
-			})
-			if shared {
+			if !promotable(p, r, survivors, held) {
 				continue
 			}
 			dz, dh := 0, delta(hostCount, p.Host, r.Host)
@@ -458,4 +452,16 @@ func SpreadPrimaries(nodes, primaries []*Node, keep int, held map[string]bool) *
 		}
 	}
 	return best
+}
+
+// promotable reports whether SpreadPrimaries may promote r in place of p: a
+// fully synced replica of p, not held back, and with no other replica of the
+// shard on its host, which would then share it with its new primary.
+func promotable(p, r *Node, survivors []*Node, held map[string]bool) bool {
+	if p.ID == "" || r.Primary != p.ID || !r.Connected || r.Terminating || r.Loading || !r.Synced || held[r.Name] {
+		return false
+	}
+	return !slices.ContainsFunc(survivors, func(o *Node) bool {
+		return o != r && o.Primary == p.ID && o.Host == r.Host
+	})
 }
