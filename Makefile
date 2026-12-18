@@ -115,6 +115,16 @@ E2E_LABEL_FILTER ?=
 test-e2e: ## Run the e2e scaling suite against the current kube context.
 	go test ./test/e2e/ -v -ginkgo.v -timeout 80m $(if $(E2E_LABEL_FILTER),-ginkgo.label-filter='$(E2E_LABEL_FILTER)')
 
+.PHONY: e2e-local e2e-local-up e2e-local-down
+e2e-local: ## Run the e2e suite on minikube profile vk-validate (PROFILE), starting it if needed; E2E_FOCUS picks tests by name. The current context is left alone.
+	$QK8S_VERSION=$(K8S_VERSION) E2E_LABEL_FILTER='$(E2E_LABEL_FILTER)' hack/e2e-local.sh run
+
+e2e-local-up: ## Start minikube profile vk-validate (PROFILE) for the e2e suite.
+	$QK8S_VERSION=$(K8S_VERSION) hack/e2e-local.sh up
+
+e2e-local-down: ## Delete minikube profile vk-validate (PROFILE).
+	$Qhack/e2e-local.sh down
+
 .PHONY: lint
 lint: golangci-lint lint-api ## Run golangci-lint linter, and kube-api-linter on api/
 	$Q$(GOLANGCI_LINT) run

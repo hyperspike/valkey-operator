@@ -65,12 +65,21 @@ export REGISTRY=localhost:5000; export VERSION=1; \
 | `make govulncheck` | known vulnerabilities in what the code calls |
 | `make test-alerts` | the Prometheus alerts, with promtool in a container |
 | `make test-e2e` | the e2e suites, on the cluster of the current kubectl context |
+| `make e2e-local` | the e2e suites, on minikube profile `vk-validate`, which it starts if needed |
 
 `E2E_LABEL_FILTER` picks e2e suites: `pr` is what runs on pull requests,
 `upgrade` goes from the last release (or `E2E_UPGRADE_FROM`) to the working
 tree, and `chaos` kills, wipes and cuts off primaries. `chaos` installs
 [Chaos Mesh](https://chaos-mesh.org) and expects nodes that run containerd.
 Pull requests don't run `chaos`; the nightly run has everything.
+
+`make e2e-local` runs them on a minikube profile of their own (`PROFILE`,
+`vk-validate` by default), through a kubeconfig of its own, so the current
+context is neither used nor changed. `E2E_FOCUS` picks tests by name, as in
+`make e2e-local E2E_FOCUS='rolls a cluster'`. It refuses to start while
+another e2e run is in progress: each run deploys the operator into
+`valkey-operator-system` and deletes it at the end. `make e2e-local-down`
+deletes the profile.
 
 ## Logging
 
