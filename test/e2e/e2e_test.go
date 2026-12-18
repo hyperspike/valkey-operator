@@ -2251,6 +2251,10 @@ spec:
 			g.Expect(events).To(ContainSubstring("shares its node or zone with another primary"))
 		}, 3*time.Minute, 2*time.Second).Should(Succeed())
 		waitForReady(name, 4)
+		By("keeping them spread, with no move back")
+		Consistently(func(g Gomega) {
+			g.Expect(primaryHosts(g)).To(HaveLen(2))
+		}, 20*time.Second, 5*time.Second).Should(Succeed())
 		checkWrites(name, pw)
 
 		By("leaving them be with primaryPlacement Any")
