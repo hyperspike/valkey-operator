@@ -816,7 +816,7 @@ func TestSpreadPrimariesRefused(t *testing.T) {
 	f := newTopology(t, "9.0.1", 3, 1)
 	f.settle()
 	f.placeOn(crowded)
-	f.sim.RefuseFailovers = errors.New("ERR Master is down or failed, please use CLUSTER FAILOVER FORCE")
+	f.sim.RefuseFailovers = cluster.Refusal("ERR Master is down or failed, please use CLUSTER FAILOVER FORCE")
 	if err := f.pass(); err != nil {
 		t.Fatalf("pass with the failover refused: %v, want nil", err)
 	}
@@ -835,6 +835,36 @@ func TestSpreadPrimariesRefused(t *testing.T) {
 		if !f.r.spreads.held(f.vk)[pod] {
 			t.Errorf("%s no longer held back", pod)
 		}
+	}
+}
+
+// TestSpreadPrimariesNoAnswer: a spread failover whose answer was lost may
+// have started, so it is waited for like one that was sent, and the replica
+// is held back if it never lands.
+func TestSpreadPrimariesNoAnswer(t *testing.T) {
+	crowded := map[string]string{"vk-0": "a", "vk-1": "a", "vk-2": "a", "vk-3": "b", "vk-4": "c", "vk-5": "b"}
+	f := newTopology(t, "9.0.1", 3, 1)
+	f.settle()
+	f.placeOn(crowded)
+	f.sim.RefuseFailovers = errors.New("i/o timeout")
+	if err := f.pass(); !errors.Is(err, errSpreadWait) {
+		t.Fatalf("pass with no answer: %v, want errSpreadWait", err)
+	}
+	pod, _, ok := f.r.spreads.inFlight(f.vk)
+	if !ok {
+		t.Fatal("a failover with no answer is not waited for")
+	}
+	before := len(f.sim.Commands)
+	if err := f.pass(); !errors.Is(err, errSpreadWait) {
+		t.Fatalf("next pass: %v, want errSpreadWait", err)
+	}
+	if got := f.sim.Commands[before:]; len(got) > 0 {
+		t.Errorf("commands while waiting: %v", got)
+	}
+	f.r.spreads.pending[client.ObjectKeyFromObject(f.vk)] = pendingFailover{pod: pod, at: time.Now().Add(-failoverTimeout)}
+	_ = f.pass()
+	if !f.r.spreads.held(f.vk)[pod] {
+		t.Errorf("%s not held back after its failover never landed", pod)
 	}
 }
 

@@ -137,6 +137,14 @@ func waitServing(ctx context.Context, reason string, err error) (ctrl.Result, er
 	return requeueFor(err), errHalt
 }
 
+// waitSpread ends the reconcile while a failover that spreads the primaries
+// lands (errSpreadWait). It is planned and the cluster keeps serving: Ready,
+// Available and Progressing keep their values until it lands.
+func waitSpread(ctx context.Context, err error) (ctrl.Result, error) {
+	log.FromContext(ctx).V(1).Info("waiting, requeueing", "reason", err.Error())
+	return ctrl.Result{RequeueAfter: time.Second}, errHalt
+}
+
 // waitUnready is waitServing for a cluster that may not be serving. It clears
 // Ready, so it is never stale while the cluster changes shape, and looks
 // whether the cluster serves all the same, as it does while slots migrate.
@@ -325,7 +333,9 @@ func (r *ValkeyReconciler) workloadPhase(ctx context.Context, s *scope) (ctrl.Re
 		if surging {
 			return r.surge(ctx, s.valkey)
 		}
-		if err := r.drainRemovedPods(ctx, s.valkey); err != nil {
+		if err := r.drainRemovedPods(ctx, s.valkey); errors.Is(err, errSpreadWait) {
+			return waitSpread(ctx, err)
+		} else if err != nil {
 			return r.waitUnready(ctx, s.valkey, err)
 		}
 	}
@@ -404,10 +414,7 @@ func (r *ValkeyReconciler) topologyPhase(ctx context.Context, s *scope) (ctrl.Re
 	if !s.valkey.Spec.Standalone {
 		err := r.reconcileTopology(ctx, s.valkey)
 		if errors.Is(err, errSpreadWait) {
-			// A planned failover that keeps serving: Ready, Available
-			// and Progressing keep their values until it lands.
-			log.FromContext(ctx).V(1).Info("waiting, requeueing", "reason", err.Error())
-			return ctrl.Result{RequeueAfter: time.Second}, errHalt
+			return waitSpread(ctx, err)
 		}
 		if err != nil {
 			return r.waitUnready(ctx, s.valkey, err)

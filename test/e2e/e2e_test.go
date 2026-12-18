@@ -2223,12 +2223,31 @@ spec:
 				fmt.Sprintf("e2e.hyperspike.io/poke=%d", time.Now().UnixNano()))
 			Expect(err).NotTo(HaveOccurred())
 		}
-		// crowd fails over the replicas on pod 0's Kubernetes node, which
-		// puts both primaries there, as failovers can leave them: each shard
-		// has a pod on either node, as the replicas are kept off their
-		// primary's.
+		// on is a Kubernetes node that runs a pod of either shard. With two
+		// nodes each is one, as the replicas are kept off their primary's;
+		// with more, the four pods may be spread too thin for any.
+		on := ""
+		shards := map[string]map[string]bool{}
+		for i := range 4 {
+			id, err := valkeyCLI(pod(i), pw, "", "cluster", "myshardid")
+			Expect(err).NotTo(HaveOccurred(), id)
+			h := host(pod(i))
+			if shards[h] == nil {
+				shards[h] = map[string]bool{}
+			}
+			shards[h][strings.TrimSpace(id)] = true
+		}
+		for h, s := range shards {
+			if len(s) == 2 {
+				on = h
+			}
+		}
+		if on == "" {
+			Skip("no Kubernetes node runs a pod of either shard")
+		}
+		// crowd fails over the replicas on that node, which puts both
+		// primaries there, as failovers can leave them.
 		crowd := func() {
-			on := host(pod(0))
 			for i := range 4 {
 				role, err := valkeyCLI(pod(i), pw, "", "role")
 				Expect(err).NotTo(HaveOccurred(), role)

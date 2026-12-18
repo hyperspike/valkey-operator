@@ -56,7 +56,9 @@ type Sim struct {
 	// replica still catching up does, until LandFailovers.
 	HoldFailovers bool
 	held          []*conn
-	// RefuseFailovers, when set, is what CLUSTER FAILOVER returns.
+	// RefuseFailovers, when set, is what CLUSTER FAILOVER returns: a
+	// cluster.Refusal for one the node refused, any other error for one
+	// whose answer was lost.
 	RefuseFailovers error
 }
 
@@ -374,10 +376,10 @@ func (c *conn) Meet(_ context.Context, ip string, _ int) error {
 func (c *conn) Forget(_ context.Context, id string) error {
 	return c.do("forget "+id, func() error {
 		if _, ok := c.srv.known[id]; !ok {
-			return errors.New("ERR Unknown node " + id)
+			return cluster.Refusal("ERR Unknown node " + id)
 		}
 		if id == c.srv.PrimaryID {
-			return errors.New("ERR Can't forget my master")
+			return cluster.Refusal("ERR Can't forget my master")
 		}
 		delete(c.srv.known, id)
 		return nil
@@ -387,10 +389,10 @@ func (c *conn) Forget(_ context.Context, id string) error {
 func (c *conn) Replicate(_ context.Context, id string) error {
 	return c.do("replicate "+id, func() error {
 		if _, ok := c.srv.known[id]; !ok {
-			return errors.New("ERR Unknown node " + id)
+			return cluster.Refusal("ERR Unknown node " + id)
 		}
 		if c.srv.PrimaryID == "" && (len(c.srv.Slots) > 0 || len(c.srv.Keys) > 0) {
-			return errors.New("ERR To set a master the node must be empty and without assigned slots")
+			return cluster.Refusal("ERR To set a master the node must be empty and without assigned slots")
 		}
 		c.srv.PrimaryID = id
 		return nil
@@ -420,10 +422,10 @@ func (c *conn) promote() {
 func (c *conn) Failover(context.Context) error {
 	return c.do("failover", func() error {
 		if c.srv.PrimaryID == "" {
-			return errors.New("ERR You should send CLUSTER FAILOVER to a replica")
+			return cluster.Refusal("ERR You should send CLUSTER FAILOVER to a replica")
 		}
 		if c.sim.byID(c.srv.PrimaryID) == nil {
-			return errors.New("ERR Master is down or failed, please use CLUSTER FAILOVER FORCE")
+			return cluster.Refusal("ERR Master is down or failed, please use CLUSTER FAILOVER FORCE")
 		}
 		if c.sim.RefuseFailovers != nil {
 			return c.sim.RefuseFailovers
@@ -453,7 +455,7 @@ func (s *Sim) LandFailovers() {
 func (c *conn) Takeover(context.Context) error {
 	return c.do("takeover", func() error {
 		if c.srv.PrimaryID == "" {
-			return errors.New("ERR You should send CLUSTER FAILOVER to a replica")
+			return cluster.Refusal("ERR You should send CLUSTER FAILOVER to a replica")
 		}
 		c.promote()
 		return nil

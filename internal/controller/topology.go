@@ -577,7 +577,8 @@ func (r *ValkeyReconciler) awaitSpread(_ context.Context, t *topology) error {
 //
 // The cluster serves throughout, and its shape matches the spec, so neither
 // Ready nor Progressing changes for it. A failover Valkey refuses changes
-// nothing either: that replica is held back, and the reconcile goes on.
+// nothing either: that replica is held back, and the reconcile goes on. One
+// whose answer was lost may have started, so it is waited for.
 func (r *ValkeyReconciler) spreadPrimaries(ctx context.Context, t *topology) error {
 	v := t.valkey
 	if t.global != nil || len(t.snap.Nodes) != t.pods || !cluster.CoversAllSlots(t.primaries) {
@@ -603,7 +604,7 @@ func (r *ValkeyReconciler) spreadPrimaries(ctx context.Context, t *topology) err
 	if from == nil {
 		return nil
 	}
-	if err := n.Failover(ctx); err != nil {
+	if err := n.Failover(ctx); cluster.Refused(err) {
 		// Optional, and nothing changed: hold the replica back rather
 		// than fail the reconcile and send it again on the next one.
 		hold := r.spreads.missed(v, n.Name)
@@ -612,6 +613,15 @@ func (r *ValkeyReconciler) spreadPrimaries(ctx context.Context, t *topology) err
 			fmt.Sprintf("Failover to %s to spread the primaries was refused: %v; not trying it again for %s",
 				n.Name, err, hold))
 		return nil
+	} else if err != nil {
+		// The answer was lost, but the failover may have started all the
+		// same: wait for it as for one that did (awaitSpread), which holds
+		// the replica back if it never lands.
+		log.FromContext(ctx).Info("spreading primaries: no answer to the failover, waiting for it",
+			"from", from.Name, "to", n.Name, "error", err.Error())
+		r.spreads.set(v, n.Name)
+		sessionFrom(ctx).changed()
+		return fmt.Errorf("%w to %s (%v)", errSpreadWait, n.Name, err)
 	}
 	r.spreads.set(v, n.Name)
 	sessionFrom(ctx).changed()

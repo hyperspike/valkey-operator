@@ -18,6 +18,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -187,6 +188,25 @@ func (c *clientConn) Forget(ctx context.Context, id string) error {
 
 func (c *clientConn) Replicate(ctx context.Context, id string) error {
 	return c.write(ctx, c.B().ClusterReplicate().NodeId(id).Build())
+}
+
+// Refusal is a node's answer refusing a command, for a Conn that is not a
+// client (the tests' simulated cluster); a client's is a valkey-go
+// ValkeyError.
+type Refusal string
+
+func (r Refusal) Error() string { return string(r) }
+
+// Refused reports whether err is the node's answer to a command: the node
+// read the command and refused it (an ERR reply), so it did nothing. Any
+// other error, a timeout or a dropped connection, may have come after the
+// command ran.
+func Refused(err error) bool {
+	if r := Refusal(""); errors.As(err, &r) {
+		return true
+	}
+	var answer *valkeyClient.ValkeyError
+	return errors.As(err, &answer) && !answer.IsNil()
 }
 
 func (c *clientConn) Failover(ctx context.Context) error {
