@@ -108,8 +108,10 @@ test: manifests generate fmt vet envtest ## Run tests.
 # cluster up and down, checking no key is lost. E2E_CLUSTER_TYPE=kind|minikube|none
 # picks how images reach the cluster (KIND_CLUSTER / MINIKUBE_PROFILE name it),
 # E2E_GOARCH sets the image architecture, E2E_SKIP_BUILD reuses existing images
-# (E2E_OPERATOR_IMAGE / E2E_SIDECAR_IMAGE / E2E_VALKEY_IMAGE), E2E_KEEP skips cleanup.
-# E2E_LABEL_FILTER runs a subset: "pr" is the tier CI runs on every pull request.
+# (E2E_OPERATOR_IMAGE / E2E_SIDECAR_IMAGE / E2E_VALKEY_IMAGE), E2E_SKIP_VALKEY_BUILD
+# reuses only the Valkey image, E2E_KEEP skips cleanup.
+# E2E_LABEL_FILTER runs a subset: "pr" is the tier CI runs on every pull request,
+# in three shards ("pr && shard1", ...) that each run on a cluster of their own.
 E2E_LABEL_FILTER ?=
 .PHONY: test-e2e
 test-e2e: ## Run the e2e scaling suite against the current kube context.

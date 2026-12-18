@@ -3,8 +3,9 @@ name: E2E
 # The pull-request tier (Ginkgo label "pr") creates, scales and rolls
 # clusters, restarts the operator mid-rollout, and checks the status and
 # watches. It runs on the oldest and the newest supported Kubernetes, next to
-# the upgrade from the last release. The nightly run is the whole suite, with
-# the failures ("chaos") too.
+# the upgrade from the last release, in three shards (labels shard1 to
+# shard3) of about ten minutes each, each on a kind cluster of its own. The
+# nightly run is the whole suite, with the failures ("chaos") too.
 on:
   pull_request:
   schedule:
@@ -27,8 +28,12 @@ jobs:
       matrix:
         include: >-
           ${{ fromJSON(github.event_name == 'pull_request' && '[
-            {"suite": "pr", "labels": "pr", "kubernetes": "oldest"},
-            {"suite": "pr", "labels": "pr", "kubernetes": "newest"},
+            {"suite": "pr 1/3", "labels": "pr && shard1", "kubernetes": "oldest"},
+            {"suite": "pr 2/3", "labels": "pr && shard2", "kubernetes": "oldest"},
+            {"suite": "pr 3/3", "labels": "pr && shard3", "kubernetes": "oldest"},
+            {"suite": "pr 1/3", "labels": "pr && shard1", "kubernetes": "newest"},
+            {"suite": "pr 2/3", "labels": "pr && shard2", "kubernetes": "newest"},
+            {"suite": "pr 3/3", "labels": "pr && shard3", "kubernetes": "newest"},
             {"suite": "upgrade", "labels": "upgrade", "kubernetes": "newest"}
           ]' || '[
             {"suite": "all", "labels": "!upgrade && !chaos", "kubernetes": "oldest"},
@@ -46,6 +51,22 @@ jobs:
       - uses: actions/checkout@v7
       - name: Setup Go
         uses: ./.github/actions/setup-go
+      # Built from source, the Valkey image takes minutes: reuse the layers
+      # main's Trivy job saves (see scan.yaml). Read only, so a pull request
+      # can't change what main builds from.
+      - uses: docker/setup-buildx-action@v4
+      - id: valkey
+        run: echo "version=$(sed -n 's/^VALKEY_VERSION ?= //p' Makefile)" >> "$GITHUB_OUTPUT"
+      - name: Build the Valkey image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          file: Dockerfile.valkey
+          context: .
+          push: false
+          load: true
+          build-args: VALKEY_VERSION=${{ steps.valkey.outputs.version }}
+          cache-from: type=gha,scope=valkey
+          tags: valkey-operator-e2e/valkey:dev
       - name: Create the kind cluster
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
@@ -57,6 +78,7 @@ jobs:
           E2E_CLUSTER_TYPE: kind
           KIND_CLUSTER: kind
           E2E_GOARCH: amd64
+          E2E_SKIP_VALKEY_BUILD: "1"
           E2E_LABEL_FILTER: ${{ matrix.labels }}
         run: make test-e2e E2E_LABEL_FILTER="$E2E_LABEL_FILTER"
       - name: Dump the cluster state
