@@ -76,14 +76,17 @@ least every five minutes:
   raises a `ConfigDrift` event like this:
 
   ```
-  maxmemory-policy is "allkeys-lru" on vk-0, not "noeviction" (not in extraConfig, so the start value; left as it is)
+  vk-0: maxmemory-policy is "allkeys-lru", not "noeviction" (not in extraConfig, so the start value; left as it is)
   ```
 
   The value is lost when the pod is replaced. Add the directive to
   `extraConfig` to keep it, or `CONFIG SET` it back to clear the drift.
 
-Each drift raises one event, when it is found, and a `ConfigDriftResolved`
-event when it is gone. Since events expire, the status keeps it too:
+Drift raises one event per pod when it is found, related to the pod, and a
+`ConfigDriftResolved` event when it is gone. Kubernetes folds events of the
+same kind about the same pod into one for a few minutes, keeping the first
+message, so drift that follows soon after on the same pod may only show as
+a higher count. Since events expire, the status keeps it too:
 
 ```yaml
 status:

@@ -357,25 +357,31 @@ func (r *ValkeyReconciler) reportDrift(ctx context.Context, valkey *hyperv1.Valk
 			gone = append(gone, p)
 		}
 	}
+	slices.SortFunc(gone, compareDrift)
 	logger := log.FromContext(ctx)
-	for _, g := range groupDrift(appeared) {
-		logger.Info("config drift", "directive", g.Directive, "pods", g.pods, "expected", g.Expected, "live", g.Live, "declared", g.Declared)
+	for _, d := range appeared {
+		logger.Info("config drift", "pod", d.Pod, "directive", d.Directive, "expected", d.Expected, "live", d.Live, "declared", d.Declared)
+	}
+	for _, d := range restored {
+		logger.Info("config drift set back", "pod", d.Pod, "directive", d.Directive, "expected", d.Expected, "live", d.Live)
+	}
+	// One event per pod and kind, about the pod. The events API folds
+	// events with the same reason, action and objects into one for a few
+	// minutes, keeping the first note: drift on another pod, or of another
+	// kind, must not be lost in it.
+	r.driftEvents(valkey, corev1.EventTypeWarning, "ConfigDrift", "Report", appeared, func(d hyperv1.ConfigDrift) string {
 		how := "not in extraConfig, so the start value; left as it is"
-		if g.Declared {
+		if d.Declared {
 			how = "from extraConfig; the node refused to have it set back"
 		}
-		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "ConfigDrift", "Configure", "%s", eventNote(fmt.Sprintf(
-			"%s is %q on %s, not %q (%s)", g.Directive, g.Live, strings.Join(g.pods, ", "), g.Expected, how)))
-	}
-	for _, g := range groupDrift(restored) {
-		logger.Info("config drift set back", "directive", g.Directive, "pods", g.pods, "expected", g.Expected, "live", g.Live)
-		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "ConfigDrift", "Configure", "%s", eventNote(fmt.Sprintf(
-			"%s was %q on %s, not %q (from extraConfig); set it back", g.Directive, g.Live, strings.Join(g.pods, ", "), g.Expected)))
-	}
-	for _, g := range groupDrift(gone) {
-		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "ConfigDriftResolved", "Configure", "%s", eventNote(fmt.Sprintf(
-			"%s is no longer %q on %s", g.Directive, g.Live, strings.Join(g.pods, ", "))))
-	}
+		return fmt.Sprintf("%s is %q, not %q (%s)", d.Directive, d.Live, d.Expected, how)
+	})
+	r.driftEvents(valkey, corev1.EventTypeWarning, "ConfigDrift", "Restore", restored, func(d hyperv1.ConfigDrift) string {
+		return fmt.Sprintf("%s was %q, not %q (from extraConfig); set it back", d.Directive, d.Live, d.Expected)
+	})
+	r.driftEvents(valkey, corev1.EventTypeNormal, "ConfigDriftResolved", "Report", gone, func(d hyperv1.ConfigDrift) string {
+		return fmt.Sprintf("%s is no longer %q", d.Directive, d.Live)
+	})
 
 	valkey.Status.ConfigDrift = drift
 	cond := metav1.Condition{Type: ConfigDriftCondition, ObservedGeneration: valkey.Generation}
@@ -392,6 +398,20 @@ func (r *ValkeyReconciler) reportDrift(ctx context.Context, valkey *hyperv1.Valk
 			"Every node runs the expected value of each live directive"
 	}
 	meta.SetStatusCondition(&valkey.Status.Conditions, cond)
+}
+
+// driftEvents raises one event per pod for drift, sorted by pod, regarding
+// the Valkey and related to the pod, with a note made of each drift's line.
+func (r *ValkeyReconciler) driftEvents(valkey *hyperv1.Valkey, eventType, reason, action string, drift []hyperv1.ConfigDrift, line func(hyperv1.ConfigDrift) string) {
+	for i := 0; i < len(drift); {
+		pod := drift[i].Pod
+		var lines []string
+		for ; i < len(drift) && drift[i].Pod == pod; i++ {
+			lines = append(lines, line(drift[i]))
+		}
+		related := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: pod, Namespace: valkey.Namespace}}
+		r.Recorder.Eventf(valkey, related, eventType, reason, action, "%s", eventNote(pod+": "+strings.Join(lines, "; ")))
+	}
 }
 
 func compareDrift(a, b hyperv1.ConfigDrift) int {

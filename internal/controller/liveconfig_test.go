@@ -169,25 +169,33 @@ func TestReportDrift(t *testing.T) {
 		t.Errorf("events with no drift: %q", ev)
 	}
 
-	// The same drift on two pods: one event naming both.
-	r.reportDrift(ctx, valkey, []hyperv1.ConfigDrift{policy("vk-1"), policy("vk-0")}, nil, nil)
+	// Two drifts on one pod, one on another: an event per pod.
+	timeout := hyperv1.ConfigDrift{Pod: "vk-0", Directive: "timeout", Expected: "0", Live: "30"}
+	r.reportDrift(ctx, valkey, []hyperv1.ConfigDrift{policy("vk-1"), timeout, policy("vk-0")}, nil, nil)
 	ev := drainEvents(rec)
-	if len(ev) != 1 || !strings.Contains(ev[0], "Warning ConfigDrift") || !strings.Contains(ev[0], "vk-0, vk-1") {
-		t.Errorf("events for new drift: %q", ev)
+	want := []string{
+		`Warning ConfigDrift vk-0: maxmemory-policy is "allkeys-lru", not "noeviction" (not in extraConfig, so the start value; left as it is); timeout is "30", not "0" (not in extraConfig, so the start value; left as it is)`,
+		`Warning ConfigDrift vk-1: maxmemory-policy is "allkeys-lru", not "noeviction" (not in extraConfig, so the start value; left as it is)`,
+	}
+	if !slices.Equal(ev, want) {
+		t.Errorf("events for new drift:\n%q\nwant\n%q", ev, want)
+	}
+	if c := condition(); !strings.Contains(c.Message, `maxmemory-policy "allkeys-lru" on vk-0, vk-1`) {
+		t.Errorf("condition message = %q", c.Message)
 	}
 	if c := condition(); c.Status != metav1.ConditionTrue || c.Reason != "Drifted" {
 		t.Errorf("condition with drift = %+v", c)
 	}
-	if !slices.Equal(valkey.Status.ConfigDrift, []hyperv1.ConfigDrift{policy("vk-0"), policy("vk-1")}) {
+	if !slices.Equal(valkey.Status.ConfigDrift, []hyperv1.ConfigDrift{policy("vk-0"), timeout, policy("vk-1")}) {
 		t.Errorf("status.configDrift = %+v", valkey.Status.ConfigDrift)
 	}
 
 	// Seen again: no new event. vk-1 couldn't be checked: kept.
-	r.reportDrift(ctx, valkey, []hyperv1.ConfigDrift{policy("vk-0")}, nil, map[string]bool{"vk-1": true})
+	r.reportDrift(ctx, valkey, []hyperv1.ConfigDrift{policy("vk-0"), timeout}, nil, map[string]bool{"vk-1": true})
 	if ev := drainEvents(rec); len(ev) > 0 {
 		t.Errorf("events for unchanged drift: %q", ev)
 	}
-	if len(valkey.Status.ConfigDrift) != 2 {
+	if len(valkey.Status.ConfigDrift) != 3 {
 		t.Errorf("status.configDrift lost an unseen pod: %+v", valkey.Status.ConfigDrift)
 	}
 
@@ -195,8 +203,12 @@ func TestReportDrift(t *testing.T) {
 	hz := hyperv1.ConfigDrift{Pod: "vk-2", Directive: "hz", Expected: "20", Live: "50", Declared: true}
 	r.reportDrift(ctx, valkey, nil, []hyperv1.ConfigDrift{hz}, nil)
 	ev = drainEvents(rec)
-	if len(ev) != 2 || !slices.ContainsFunc(ev, func(e string) bool { return strings.Contains(e, "Normal ConfigDriftResolved") }) ||
-		!slices.ContainsFunc(ev, func(e string) bool { return strings.Contains(e, "set it back") }) {
+	want = []string{
+		`Warning ConfigDrift vk-2: hz was "50", not "20" (from extraConfig); set it back`,
+		`Normal ConfigDriftResolved vk-0: maxmemory-policy is no longer "allkeys-lru"; timeout is no longer "30"`,
+		`Normal ConfigDriftResolved vk-1: maxmemory-policy is no longer "allkeys-lru"`,
+	}
+	if !slices.Equal(ev, want) {
 		t.Errorf("events for resolved and restored drift: %q", ev)
 	}
 	if c := condition(); c.Status != metav1.ConditionFalse || c.Reason != "Restored" || !strings.Contains(c.Message, "hz") {

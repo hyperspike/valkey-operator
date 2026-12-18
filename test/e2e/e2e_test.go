@@ -1210,8 +1210,8 @@ spec:
 			events, err := kubectl("get", "events", "--field-selector",
 				"reason=ConfigDrift,involvedObject.name="+rolloutName, "-o", "jsonpath={.items[*].message}")
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(events).To(ContainSubstring(`maxmemory-policy was "volatile-lru" on ` + declared))
-			g.Expect(events).To(ContainSubstring(`hz is "50" on ` + undeclared))
+			g.Expect(events).To(ContainSubstring(declared + `: maxmemory-policy was "volatile-lru"`))
+			g.Expect(events).To(ContainSubstring(undeclared + `: hz is "50"`))
 		}, 2*time.Minute, 2*time.Second).Should(Succeed())
 
 		By("setting the undeclared value back by hand, which clears the drift")
