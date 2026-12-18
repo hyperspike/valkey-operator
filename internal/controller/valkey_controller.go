@@ -128,7 +128,12 @@ type ValkeyReconciler struct {
 }
 
 // zoneTTL is how long a node's zone label is trusted before it is read again.
-const zoneTTL = 10 * time.Minute
+// zoneStale is how long a zone read before is kept while reads fail: past
+// it, the zone is unknown, not kept from a read that might never succeed.
+const (
+	zoneTTL   = 10 * time.Minute
+	zoneStale = 3 * zoneTTL
+)
 
 // zoneCache remembers node zones across reconciles, so placement doesn't cost
 // an API call per host each time. Failed reads are cached too, so a missing
@@ -142,6 +147,8 @@ type zoneCache struct {
 type zoneEntry struct {
 	zone    string
 	expires time.Time
+	// read is when zone was last read from the node.
+	read time.Time
 }
 
 // +kubebuilder:rbac:groups=hyperspike.io,resources=valkeys,verbs=get;list;watch;patch
@@ -323,13 +330,18 @@ func (r *ValkeyReconciler) hostZones(ctx context.Context, pods []corev1.Pod) map
 			zones[host] = e.zone
 			continue
 		}
-		// A lookup that fails keeps the zone read before, if any: an
-		// API hiccup should not make a node's zone unknown for zoneTTL,
-		// which would switch how the primaries are spread back and forth
-		// (see cluster.SpreadPrimaries).
-		zone := c.entries[host].zone
+		// A lookup that fails keeps the zone read before, for up to
+		// zoneStale: an API hiccup should not make a node's zone unknown
+		// for zoneTTL, which would switch how the primaries are spread
+		// back and forth (see cluster.SpreadPrimaries). A node that is
+		// gone has no zone.
+		prev := c.entries[host]
+		e := zoneEntry{expires: now.Add(zoneTTL)}
 		k8sNode := &corev1.Node{}
 		if err := r.Get(ctx, types.NamespacedName{Name: host}, k8sNode); err != nil {
+			if !apierrors.IsNotFound(err) && now.Sub(prev.read) < zoneStale {
+				e.zone, e.read = prev.zone, prev.read
+			}
 			logger := log.FromContext(ctx)
 			if !c.warned {
 				// Say it once loudly: without zones, replicas are only
@@ -340,10 +352,10 @@ func (r *ValkeyReconciler) hostZones(ctx context.Context, pods []corev1.Pod) map
 				logger.V(1).Info("cannot read node zone", "Node", klog.KRef("", host), "error", err.Error())
 			}
 		} else {
-			zone = k8sNode.Labels[corev1.LabelTopologyZone]
+			e.zone, e.read = k8sNode.Labels[corev1.LabelTopologyZone], now
 		}
-		zones[host] = zone
-		c.entries[host] = zoneEntry{zone: zone, expires: now.Add(zoneTTL)}
+		zones[host] = e.zone
+		c.entries[host] = e
 	}
 	return zones
 }

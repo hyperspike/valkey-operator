@@ -26,6 +26,7 @@ import (
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 	"hyperspike.io/valkey-operator/internal/resources"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -125,5 +126,49 @@ func TestMergeLabelsDoesNotMutate(t *testing.T) {
 	}
 	if got["team"] != "a" || got["x"] != "y" {
 		t.Fatalf("got %v", got)
+	}
+}
+
+// TestHostZonesForgetsAZone: a node that is gone has no zone, and one whose
+// reads keep failing loses the zone read before after zoneStale.
+func TestHostZonesForgetsAZone(t *testing.T) {
+	s := runtime.NewScheme()
+	if err := corev1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	var fail error
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(&corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "h1", Labels: map[string]string{corev1.LabelTopologyZone: "z1"}},
+	}).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if fail != nil {
+				return fail
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+	pods := []corev1.Pod{{Spec: corev1.PodSpec{NodeName: "h1"}}}
+	for _, tc := range []struct {
+		name string
+		err  error
+		age  time.Duration
+		want string
+	}{
+		{"read fails", errors.New("apiserver unavailable"), zoneTTL, "z1"},
+		{"read fails past zoneStale", errors.New("apiserver unavailable"), zoneStale, ""},
+		{"node gone", apierrors.NewNotFound(corev1.Resource("nodes"), "h1"), zoneTTL, ""},
+	} {
+		r := &ValkeyReconciler{Client: c, Scheme: s}
+		fail = nil
+		if got := r.hostZones(context.Background(), pods)["h1"]; got != "z1" {
+			t.Fatalf("%s: zone %q, want z1", tc.name, got)
+		}
+		e := r.zones.entries["h1"]
+		e.expires, e.read = time.Now().Add(-time.Second), time.Now().Add(-tc.age)
+		r.zones.entries["h1"] = e
+		fail = tc.err
+		if got := r.hostZones(context.Background(), pods)["h1"]; got != tc.want {
+			t.Errorf("%s: zone %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }

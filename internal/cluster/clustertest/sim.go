@@ -56,6 +56,8 @@ type Sim struct {
 	// replica still catching up does, until LandFailovers.
 	HoldFailovers bool
 	held          []*conn
+	// RefuseFailovers, when set, is what CLUSTER FAILOVER returns.
+	RefuseFailovers error
 }
 
 // Server is one simulated node.
@@ -422,6 +424,9 @@ func (c *conn) Failover(context.Context) error {
 		}
 		if c.sim.byID(c.srv.PrimaryID) == nil {
 			return errors.New("ERR Master is down or failed, please use CLUSTER FAILOVER FORCE")
+		}
+		if c.sim.RefuseFailovers != nil {
+			return c.sim.RefuseFailovers
 		}
 		if c.sim.HoldFailovers {
 			c.sim.held = append(c.sim.held, c)

@@ -786,3 +786,78 @@ func TestSpreadPrimariesWaitsThroughOtherWork(t *testing.T) {
 		t.Errorf("commands while waiting: %v", got)
 	}
 }
+
+// TestSpreadPrimariesWaitsThroughAScale: a scale arriving while a spread
+// failover lands no longer matches the snapshot, which spreadPrimaries
+// skips; the wait for the failover in flight must not be skipped with it.
+func TestSpreadPrimariesWaitsThroughAScale(t *testing.T) {
+	crowded := map[string]string{"vk-0": "a", "vk-1": "a", "vk-2": "a", "vk-3": "b", "vk-4": "c", "vk-5": "b"}
+	f := newTopology(t, "9.0.1", 3, 1)
+	f.settle()
+	f.placeOn(crowded)
+	f.sim.HoldFailovers = true
+	if err := f.pass(); !errors.Is(err, errSpreadWait) {
+		t.Fatalf("first pass: %v, want errSpreadWait", err)
+	}
+	f.scale(4)
+	before := len(f.sim.Commands)
+	if err := f.pass(); !errors.Is(err, errSpreadWait) {
+		t.Fatalf("with a scale arriving: %v, want errSpreadWait", err)
+	}
+	if got := f.sim.Commands[before:]; len(got) > 0 {
+		t.Errorf("commands while waiting: %v", got)
+	}
+}
+
+// TestSpreadPrimariesRefused: a spread failover Valkey refuses changes
+// nothing, so it neither fails the reconcile nor is sent again on the next.
+func TestSpreadPrimariesRefused(t *testing.T) {
+	crowded := map[string]string{"vk-0": "a", "vk-1": "a", "vk-2": "a", "vk-3": "b", "vk-4": "c", "vk-5": "b"}
+	f := newTopology(t, "9.0.1", 3, 1)
+	f.settle()
+	f.placeOn(crowded)
+	f.sim.RefuseFailovers = errors.New("ERR Master is down or failed, please use CLUSTER FAILOVER FORCE")
+	if err := f.pass(); err != nil {
+		t.Fatalf("pass with the failover refused: %v, want nil", err)
+	}
+	if _, _, ok := f.r.spreads.inFlight(f.vk); ok {
+		t.Error("a refused failover is waited for")
+	}
+	held := f.r.spreads.held(f.vk)
+	if len(held) != 1 {
+		t.Fatalf("held back %v, want the one replica refused", held)
+	}
+	for pod := range held {
+		if err := f.pass(); err != nil {
+			t.Fatalf("second pass: %v", err)
+		}
+		// Another replica may be tried; the held one is not.
+		if !f.r.spreads.held(f.vk)[pod] {
+			t.Errorf("%s no longer held back", pod)
+		}
+	}
+}
+
+func TestSpreadLanded(t *testing.T) {
+	primary := func(name string, connected bool, slots ...cluster.SlotRange) *cluster.Node {
+		return &cluster.Node{Name: name, Connected: connected, Flags: []string{cluster.RolePrimary}, Slots: slots}
+	}
+	replica := &cluster.Node{Name: "vk-3", Connected: true, Flags: []string{"slave"}}
+	shard := cluster.SlotRange{Start: 0, End: 5460}
+	for _, tc := range []struct {
+		name  string
+		nodes []*cluster.Node
+		want  bool
+	}{
+		{"still a replica", []*cluster.Node{primary("vk-0", true, shard), replica}, false},
+		{"promoted", []*cluster.Node{{Name: "vk-0", Connected: true, Flags: []string{"slave"}}, primary("vk-3", true, shard)}, true},
+		{"old primary still claims the slots", []*cluster.Node{primary("vk-0", true, shard), primary("vk-3", true, shard)}, false},
+		{"not answering", []*cluster.Node{primary("vk-0", true, shard), {Name: "vk-3"}}, false},
+		{"gone", []*cluster.Node{primary("vk-0", true, shard)}, true},
+		{"terminating", []*cluster.Node{primary("vk-0", true, shard), {Name: "vk-3", Terminating: true}}, true},
+	} {
+		if got := spreadLanded(&cluster.Snapshot{Nodes: tc.nodes}, "vk-3"); got != tc.want {
+			t.Errorf("%s: landed %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

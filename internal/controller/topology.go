@@ -94,6 +94,7 @@ func (r *ValkeyReconciler) reconcileTopology(ctx context.Context, valkey *hyperv
 		podAddrs: !externalLoadBalancer(valkey) && !global.loadBalancer(),
 	}
 	for _, step := range []func(context.Context, *topology) error{
+		r.awaitSpread,
 		r.announceAddresses,
 		r.meetNodes,
 		r.requireEveryPod,
@@ -535,43 +536,52 @@ func (r *ValkeyReconciler) attachReplicas(ctx context.Context, t *topology) erro
 	return nil
 }
 
+// awaitSpread waits for the failover spreadPrimaries sent last to land,
+// before any other step runs: until then the nodes may disagree on who the
+// shard's primary is, and choosePrimaries would read that as a shard to fail
+// over again. A rollout, scale or spec change arriving meanwhile waits too,
+// so nothing acts on a shard whose primary is changing hands. The wait ends
+// when the promoted replica is the only primary of its slots, when its pod is
+// gone, or after failoverTimeout; a promotion that did not land holds that
+// replica back (spreadTracker.missed), so the same failover is not sent again
+// every failoverTimeout.
+func (r *ValkeyReconciler) awaitSpread(_ context.Context, t *topology) error {
+	v := t.valkey
+	pod, at, ok := r.spreads.inFlight(v)
+	if !ok {
+		return nil
+	}
+	landed := spreadLanded(t.snap, pod)
+	if !landed && time.Since(at) < failoverTimeout {
+		return fmt.Errorf("%w to %s", errSpreadWait, pod)
+	}
+	if landed {
+		r.spreads.landed(v, pod)
+	} else {
+		hold := r.spreads.missed(v, pod)
+		r.Recorder.Eventf(v, nil, corev1.EventTypeWarning, "FailoverTimeout", "Failover", "%s",
+			fmt.Sprintf("Failover to %s to spread the primaries did not complete within %s; not trying it again for %s",
+				pod, failoverTimeout, hold))
+	}
+	r.spreads.clear(v)
+	return nil
+}
+
 // spreadPrimaries promotes a replica when that spreads the primaries over
 // the Kubernetes nodes and zones better (cluster.SpreadPrimaries), unless
 // spec.primaryPlacement is Any. Only a cluster with nothing else going on is
 // rebalanced: every slot owned, no slot migration, rollout, persistence
 // switch or shrink in progress, and nothing changed earlier in this
 // reconcile. One shard at a time: CLUSTER FAILOVER only starts a failover,
-// so until the promoted replica reports itself a primary (or failoverTimeout
-// passes) the nodes still show the old primaries, and nothing else is
-// started: errSpreadWait says so, also when a rollout or spec change arrives
-// meanwhile.
+// so the next passes wait for it in awaitSpread, and errSpreadWait says so.
 //
 // The cluster serves throughout, and its shape matches the spec, so neither
-// Ready nor Progressing changes for it. A promotion that does not land within
-// failoverTimeout holds that replica back (spreadTracker.missed), so the same
-// failover is not sent again every failoverTimeout.
+// Ready nor Progressing changes for it. A failover Valkey refuses changes
+// nothing either: that replica is held back, and the reconcile goes on.
 func (r *ValkeyReconciler) spreadPrimaries(ctx context.Context, t *topology) error {
 	v := t.valkey
 	if t.global != nil || len(t.snap.Nodes) != t.pods || !cluster.CoversAllSlots(t.primaries) {
 		return nil
-	}
-	// A failover already sent is waited for before anything that only
-	// keeps a new one from starting: a rollout or a spec change arriving
-	// meanwhile must not run on a shard whose primary is changing hands.
-	if pod, at, ok := r.spreads.inFlight(v); ok {
-		landed := spreadLanded(t, pod)
-		if !landed && time.Since(at) < failoverTimeout {
-			return fmt.Errorf("%w to %s", errSpreadWait, pod)
-		}
-		if landed {
-			r.spreads.landed(v, pod)
-		} else {
-			hold := r.spreads.missed(v, pod)
-			r.Recorder.Eventf(v, nil, corev1.EventTypeWarning, "FailoverTimeout", "Failover", "%s",
-				fmt.Sprintf("Failover to %s to spread the primaries did not complete within %s; not trying it again for %s",
-					pod, failoverTimeout, hold))
-		}
-		r.spreads.clear(v)
 	}
 	if v.Spec.PrimaryPlacement == hyperv1.PrimaryAny || t.reattached || sessionFrom(ctx).wasChanged() ||
 		v.Status.SlotMigration != nil || v.Status.PersistenceSwitch != nil {
@@ -594,7 +604,14 @@ func (r *ValkeyReconciler) spreadPrimaries(ctx context.Context, t *topology) err
 		return nil
 	}
 	if err := n.Failover(ctx); err != nil {
-		return fmt.Errorf("failing over %s to %s to spread the primaries: %w", from.Name, n.Name, err)
+		// Optional, and nothing changed: hold the replica back rather
+		// than fail the reconcile and send it again on the next one.
+		hold := r.spreads.missed(v, n.Name)
+		log.FromContext(ctx).Info("spreading primaries refused", "from", from.Name, "to", n.Name, "error", err.Error())
+		r.Recorder.Eventf(v, nil, corev1.EventTypeWarning, "FailoverFailed", "Failover", "%s",
+			fmt.Sprintf("Failover to %s to spread the primaries was refused: %v; not trying it again for %s",
+				n.Name, err, hold))
+		return nil
 	}
 	r.spreads.set(v, n.Name)
 	sessionFrom(ctx).changed()
@@ -683,16 +700,36 @@ func (t *spreadTracker) held(valkey *hyperv1.Valkey) map[string]bool {
 	return held
 }
 
-// spreadLanded reports whether the replica a spread failover promoted is one
-// of the shards' primaries now, or is gone: either way there is nothing left
-// to wait for.
-func spreadLanded(t *topology, pod string) bool {
-	for _, n := range t.nodes {
-		if n.Name == pod {
-			return slices.Contains(t.primaries, n)
+// spreadLanded reports whether the failover that promotes pod is over: the
+// pod is the only node that claims its slots as a primary, or its pod is gone
+// or going. A pod that does not answer has not landed: it may yet.
+func spreadLanded(snap *cluster.Snapshot, pod string) bool {
+	i := slices.IndexFunc(snap.Nodes, func(n *cluster.Node) bool { return n.Name == pod })
+	if i < 0 || snap.Nodes[i].Terminating {
+		return true
+	}
+	n := snap.Nodes[i]
+	if !n.Connected || !n.IsPrimary() || len(n.Slots) == 0 {
+		return false
+	}
+	for _, m := range snap.Nodes {
+		if m != n && m.Connected && m.IsPrimary() && slotsOverlap(m.Slots, n.Slots) {
+			return false
 		}
 	}
 	return true
+}
+
+// slotsOverlap reports whether a and b share a slot.
+func slotsOverlap(a, b []cluster.SlotRange) bool {
+	for _, x := range a {
+		for _, y := range b {
+			if x.Start <= y.End && y.Start <= x.End {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // replicateError explains a refused CLUSTER REPLICATE. A primary that was
