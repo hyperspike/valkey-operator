@@ -46,7 +46,10 @@ The cluster keeps serving throughout, so the Valkey stays `Ready` and does not
 turn `Progressing`. A promotion that has not happened within 30 seconds raises a
 `FailoverTimeout` warning, and that replica is passed over for 5 minutes,
 doubling with each further miss up to an hour, so the operator doesn't keep
-pausing the shard's writes for a failover that does not go through.
+pausing the shard's writes for a failover that does not go through. A
+`CLUSTER FAILOVER` that the replica refuses outright (its primary is down, say)
+raises a `FailoverFailed` warning instead, and holds the replica back the same
+way; the rest of the reconcile carries on.
 
 Each one raises a `Failover` event and counts in `valkey_failovers_total` with
 reason `spread`. To leave the primaries where failovers put them:
