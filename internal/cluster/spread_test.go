@@ -64,6 +64,19 @@ func TestSpreadPrimaries(t *testing.T) {
 			want: "<nil>",
 		},
 		{
+			name:    "a primary that doesn't answer isn't failed over",
+			hosts:   []string{"a", "a", "c", "b", "c", "a"},
+			prepare: func(n []*Node) { n[0].Connected = false },
+			// r1 would only move p1 to c, next to p2: no better.
+			want: "<nil>",
+		},
+		{
+			name:    "a primary whose pod is going away isn't failed over",
+			hosts:   []string{"a", "a", "c", "b", "c", "a"},
+			prepare: func(n []*Node) { n[0].Terminating = true },
+			want:    "<nil>",
+		},
+		{
 			name:    "a replica beyond the desired size isn't promoted",
 			hosts:   []string{"a", "a", "c", "b", "c", "a"},
 			prepare: func(n []*Node) { n[3].Index = 9 },

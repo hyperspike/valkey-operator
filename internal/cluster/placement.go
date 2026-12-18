@@ -386,7 +386,8 @@ func Converged(nodes []*Node, checkAddrs bool) error {
 // swap back and forth. The replica must be fully synced, and survive the
 // desired size (index < keep), not be held back (held, by name: a promotion
 // of it that failed lately), and no other replica of the shard may run on its
-// host, which would then share it with its primary.
+// host, which would then share it with its primary. The primary must answer,
+// and not be loading or going away: a plain CLUSTER FAILOVER needs its help.
 //
 // Nothing is picked while some nodes' zones are known and others' are not (a
 // Kubernetes node not labelled yet, or one whose labels could not be read):
@@ -428,6 +429,12 @@ func SpreadPrimaries(nodes, primaries []*Node, keep int, held map[string]bool) *
 	var best *Node
 	bestZone, bestHost := 0, 0
 	for _, p := range primaries {
+		// A plain CLUSTER FAILOVER needs the primary's help: one that
+		// doesn't answer, loads or is going away would leave it hanging,
+		// and hold a healthy replica back for nothing.
+		if !p.Connected || p.Terminating || p.Loading {
+			continue
+		}
 		for _, r := range survivors {
 			if r.Primary != p.ID || p.ID == "" || !r.Connected || r.Terminating || r.Loading || !r.Synced || held[r.Name] {
 				continue
