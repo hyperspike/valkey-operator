@@ -557,6 +557,15 @@ func (r *ValkeyReconciler) awaitSpread(_ context.Context, t *topology) error {
 	}
 	if landed {
 		r.spreads.landed(v, pod)
+		// One sent without an answer is recorded once it is known to
+		// have gone through: the pod is a primary now, not just gone.
+		if r.spreads.takeUnanswered(v) && slices.ContainsFunc(t.snap.Nodes, func(n *cluster.Node) bool {
+			return n.Name == pod && n.Connected && n.IsPrimary()
+		}) {
+			countFailover(v, failoverSpread)
+			r.Recorder.Eventf(v, nil, corev1.EventTypeNormal, "Failover", "Failover", "%s",
+				fmt.Sprintf("Promoted %s to spread the primaries over the nodes and zones (its CLUSTER FAILOVER had no answer, but went through)", pod))
+		}
 	} else {
 		hold := r.spreads.missed(v, pod)
 		r.Recorder.Eventf(v, nil, corev1.EventTypeWarning, "FailoverTimeout", "Failover", "%s",
@@ -564,6 +573,7 @@ func (r *ValkeyReconciler) awaitSpread(_ context.Context, t *topology) error {
 				pod, failoverTimeout, hold))
 	}
 	r.spreads.clear(v)
+	r.spreads.takeUnanswered(v)
 	return nil
 }
 
@@ -620,6 +630,7 @@ func (r *ValkeyReconciler) spreadPrimaries(ctx context.Context, t *topology) err
 		log.FromContext(ctx).Info("spreading primaries: no answer to the failover, waiting for it",
 			"from", from.Name, "to", n.Name, "error", err.Error())
 		r.spreads.set(v, n.Name)
+		r.spreads.setUnanswered(v)
 		sessionFrom(ctx).changed()
 		return fmt.Errorf("%w to %s (%v)", errSpreadWait, n.Name, err)
 	}
@@ -661,6 +672,29 @@ type spreadTracker struct {
 	failoverTracker
 	missMu sync.Mutex
 	misses map[types.NamespacedName]map[string]spreadMiss
+	// unanswered marks a Valkey whose failover in flight was sent without
+	// an answer: its event and count wait until it lands.
+	unanswered map[types.NamespacedName]bool
+}
+
+func (t *spreadTracker) setUnanswered(valkey *hyperv1.Valkey) {
+	t.missMu.Lock()
+	defer t.missMu.Unlock()
+	if t.unanswered == nil {
+		t.unanswered = map[types.NamespacedName]bool{}
+	}
+	t.unanswered[client.ObjectKeyFromObject(valkey)] = true
+}
+
+// takeUnanswered reports whether the failover in flight was sent without an
+// answer, and forgets it.
+func (t *spreadTracker) takeUnanswered(valkey *hyperv1.Valkey) bool {
+	t.missMu.Lock()
+	defer t.missMu.Unlock()
+	key := client.ObjectKeyFromObject(valkey)
+	was := t.unanswered[key]
+	delete(t.unanswered, key)
+	return was
 }
 
 type spreadMiss struct {
@@ -698,6 +732,7 @@ func (t *spreadTracker) forget(key types.NamespacedName) {
 	t.mu.Unlock()
 	t.missMu.Lock()
 	delete(t.misses, key)
+	delete(t.unanswered, key)
 	t.missMu.Unlock()
 }
 

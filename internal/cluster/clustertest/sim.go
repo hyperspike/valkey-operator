@@ -60,6 +60,9 @@ type Sim struct {
 	// cluster.Refusal for one the node refused, any other error for one
 	// whose answer was lost.
 	RefuseFailovers error
+	// LoseFailoverAnswers, when set, is what CLUSTER FAILOVER returns after
+	// it started all the same: an answer lost on the way back.
+	LoseFailoverAnswers error
 }
 
 // Server is one simulated node.
@@ -432,10 +435,10 @@ func (c *conn) Failover(context.Context) error {
 		}
 		if c.sim.HoldFailovers {
 			c.sim.held = append(c.sim.held, c)
-			return nil
+		} else {
+			c.promote()
 		}
-		c.promote()
-		return nil
+		return c.sim.LoseFailoverAnswers
 	})
 }
 

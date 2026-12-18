@@ -884,6 +884,55 @@ func TestSpreadPrimariesNoAnswer(t *testing.T) {
 	}
 }
 
+// TestSpreadPrimariesNoAnswerLands: a spread failover whose answer was lost
+// but which went through raises its Failover event once it lands, as one
+// that was answered does.
+func TestSpreadPrimariesNoAnswerLands(t *testing.T) {
+	crowded := map[string]string{"vk-0": "a", "vk-1": "a", "vk-2": "a", "vk-3": "b", "vk-4": "c", "vk-5": "b"}
+	f := newTopology(t, "9.0.1", 3, 1)
+	f.settle()
+	f.placeOn(crowded)
+	f.sim.HoldFailovers = true
+	f.sim.LoseFailoverAnswers = errors.New("i/o timeout")
+	if err := f.pass(); !errors.Is(err, errSpreadWait) {
+		t.Fatalf("pass with no answer: %v, want errSpreadWait", err)
+	}
+	pod, _, _ := f.r.spreads.inFlight(f.vk)
+	rec := f.r.Recorder.(*events.FakeRecorder)
+	drain := func() (out []string) {
+		for {
+			select {
+			case e := <-rec.Events:
+				out = append(out, e)
+			default:
+				return out
+			}
+		}
+	}
+	for _, e := range drain() {
+		if strings.Contains(e, "spread the primaries") {
+			t.Errorf("event before the failover landed: %s", e)
+		}
+	}
+	f.sim.HoldFailovers, f.sim.LoseFailoverAnswers = false, nil
+	f.sim.LandFailovers()
+	if err := f.pass(); err != nil && !errors.Is(err, errSpreadWait) {
+		t.Fatalf("pass after landing: %v", err)
+	}
+	if f.r.spreads.held(f.vk)[pod] {
+		t.Errorf("%s held back though its failover landed", pod)
+	}
+	found := 0
+	for _, e := range drain() {
+		if strings.Contains(e, "Promoted "+pod+" to spread the primaries") {
+			found++
+		}
+	}
+	if found != 1 {
+		t.Errorf("%d Failover events for %s once it landed, want 1", found, pod)
+	}
+}
+
 func TestSpreadLanded(t *testing.T) {
 	primary := func(name string, connected bool, slots ...cluster.SlotRange) *cluster.Node {
 		return &cluster.Node{Name: name, Connected: connected, Flags: []string{cluster.RolePrimary}, Slots: slots}
