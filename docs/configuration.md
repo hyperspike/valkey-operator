@@ -63,8 +63,11 @@ these directives.
 ## Changes made outside the operator
 
 A `CONFIG SET` made by hand, or by another tool, to one of these directives
-is drift. The operator checks every node for it on each reconcile, and at
-least every five minutes:
+is drift. The operator checks every node for it on each reconcile. A healthy
+cluster is reconciled again every 5 minutes, so drift is found then at the
+latest; set `nodeStatusRefresh` in the operator's config ConfigMap to a Go
+duration to change that, or to `0` to check only when something else
+reconciles the Valkey (see [Monitoring](monitoring.md#node-status)):
 
 - **A directive `extraConfig` sets** is set back to the value `extraConfig`
   gives it, and a `ConfigDrift` warning event names the pods and the value

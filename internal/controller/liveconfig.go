@@ -38,10 +38,6 @@ const ConfigDriftCondition = "ConfigDrift"
 // tried again.
 const liveConfigRetry = 30 * time.Second
 
-// driftCheckInterval is how often the nodes' live directives are checked for
-// changes made outside the operator while nothing else reconciles the Valkey.
-const driftCheckInterval = 5 * time.Minute
-
 // configMapLag is how long after the ConfigMap changes a node that starts may
 // still read the old valkey.conf: the kubelet refreshes its copy of a
 // mounted ConfigMap about once a minute, through a cache of its own.
@@ -57,7 +53,9 @@ const configMapLag = 3 * time.Minute
 //
 // It also reports drift: a node running a live directive with a value the
 // operator did not give it. A directive extraConfig sets is set back; one
-// it doesn't set is only reported (see ConfigDriftCondition).
+// it doesn't set is only reported (see ConfigDriftCondition). A healthy
+// Valkey is reconciled again every nodeStatusRefresh, which checks for drift
+// while nothing else changes.
 func (r *ValkeyReconciler) liveConfigPhase(ctx context.Context, s *scope) (ctrl.Result, error) {
 	valkey := s.valkey
 	settings := resources.LiveSettings(valkey.Spec.ExtraConfig)
@@ -168,7 +166,7 @@ func (r *ValkeyReconciler) liveConfigPhase(ctx context.Context, s *scope) (ctrl.
 		setConfigCondition(valkey, metav1.ConditionTrue, "Applied",
 			fmt.Sprintf("%d live settings applied on %d nodes", len(settings), len(clients)))
 	}
-	return ctrl.Result{RequeueAfter: driftCheckInterval}, nil
+	return ctrl.Result{}, nil
 }
 
 // eventNote cuts a message to what an event holds, 1024 characters; the

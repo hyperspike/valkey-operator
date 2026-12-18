@@ -8,7 +8,7 @@ var (
 	DefaultValkeyImage  string
 	DefaultNodes        int32 = 3
 	// DefaultNodeStatusRefresh is how often a healthy Valkey is reconciled
-	// again to refresh status.nodes.
+	// again to refresh status.nodes and check for config drift.
 	DefaultNodeStatusRefresh = 5 * time.Minute
 	// DefaultMaxConcurrentUpgrades is how many Valkeys at a time take a
 	// change to their pods that comes with the operator.
@@ -22,8 +22,9 @@ type Config struct {
 	ValkeyImage string `json:"valkeyImage"`
 	// The default number of nodes to use
 	Nodes int32 `json:"nodes"`
-	// How often a healthy Valkey is reconciled again so status.nodes picks
-	// up changes that raise no Kubernetes event; 0 turns it off.
+	// How often a healthy Valkey is reconciled again so status.nodes and
+	// status.configDrift pick up changes that raise no Kubernetes event; 0
+	// turns it off.
 	NodeStatusRefresh time.Duration `json:"nodeStatusRefresh"`
 	// How many Valkeys at a time replace their pods because the operator (or
 	// one of the default images) changed, rather than their spec; 0 is no
