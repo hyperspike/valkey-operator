@@ -2279,6 +2279,16 @@ spec:
 		By("leaving them be with primaryPlacement Any")
 		_, err = kubectl("patch", "valkey", name, "--type", "merge", "-p", `{"spec":{"primaryPlacement":"Any"}}`)
 		Expect(err).NotTo(HaveOccurred())
+		// Crowd them only once the operator has read Any: a reconcile still
+		// on the old spec would spread them again.
+		Eventually(func(g Gomega) {
+			out, err := kubectl("get", "valkey", name, "-o",
+				"jsonpath={.metadata.generation} {.status.observedGeneration}")
+			g.Expect(err).NotTo(HaveOccurred())
+			f := strings.Fields(out)
+			g.Expect(f).To(HaveLen(2))
+			g.Expect(f[1]).To(Equal(f[0]))
+		}, time.Minute, time.Second).Should(Succeed())
 		crowd()
 		Eventually(func(g Gomega) {
 			g.Expect(primaryHosts(g)).To(HaveLen(1))
