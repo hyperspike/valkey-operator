@@ -94,7 +94,8 @@ only reports the last health check. It stays `true` through a rollout unless
 the cluster stops serving, but is
 `false` while the cluster changes shape, even if it is `Available`. The feature conditions (`PersistenceApplied`,
 `Hibernated`, `StorageSynced`, `PVCRetentionPolicyApplied`) are unchanged.
-`ConfigApplied` reports the [settings applied without a restart](configuration.md#which-changes-restart-the-pods).
+`ConfigApplied` reports the [settings applied without a restart](configuration.md#which-changes-restart-the-pods),
+and `ConfigDrift` the [changes made to them outside the operator](configuration.md#changes-made-outside-the-operator).
 `UsersApplied` reports whether every node runs the [ACL users](users.md#how-it-works).
 
 Two more appear only while they are true: `Paused`, while the operator
@@ -118,7 +119,8 @@ kubectl get valkey my-valkey -o jsonpath='{range .status.nodes[*]}{.name}{"\t"}{
 It is refreshed on each health check of a healthy cluster, and at most every
 30 seconds while the cluster isn't ready or a surge rollout runs. A healthy
 cluster is also checked again every 5 minutes, so a failover that raises no
-Kubernetes event still shows up; set `nodeStatusRefresh` in the operator's
+Kubernetes event still shows up, as does
+[config drift](configuration.md#changes-made-outside-the-operator); set `nodeStatusRefresh` in the operator's
 config ConfigMap to a Go duration to change that, or to `0` to turn it off.
 A node the operator can't query is listed with `reachable: false`, and the
 list is cleared as soon as the Valkey starts to hibernate. It leaves out values

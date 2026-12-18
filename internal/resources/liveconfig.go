@@ -6,51 +6,75 @@ import (
 	"strings"
 )
 
+// liveDirective is a directive the operator applies live.
+type liveDirective struct {
+	name string
+	// size is set for a directive that takes a size, which CONFIG GET
+	// reports in bytes.
+	size bool
+	// builtin is Valkey's own default, as CONFIG GET reports it on Valkey
+	// 8.0 and later.
+	builtin string
+	// valkey7 is the default on Valkey 7, where 8.0 changed it.
+	valkey7 string
+}
+
+// liveTable lists the directives the operator applies live (see
+// LiveDirectives).
+var liveTable = []liveDirective{
+	{name: "active-expire-effort", builtin: "1"},
+	{name: "activedefrag", builtin: "no"},
+	{name: "busy-reply-threshold", builtin: "5000"},
+	{name: "client-query-buffer-limit", size: true, builtin: "1073741824"},
+	{name: "hash-max-listpack-entries", builtin: "512"},
+	{name: "hash-max-listpack-value", builtin: "64"},
+	{name: "hz", builtin: "10"},
+	{name: "latency-monitor-threshold", builtin: "0"},
+	{name: "lazyfree-lazy-eviction", builtin: envYes, valkey7: "no"},
+	{name: "lazyfree-lazy-expire", builtin: envYes, valkey7: "no"},
+	{name: "lazyfree-lazy-server-del", builtin: envYes, valkey7: "no"},
+	{name: "lazyfree-lazy-user-del", builtin: envYes, valkey7: "no"},
+	{name: "lazyfree-lazy-user-flush", builtin: envYes, valkey7: "no"},
+	{name: "list-max-listpack-size", builtin: "-2"},
+	{name: "maxclients", builtin: "10000"},
+	{name: "maxmemory", size: true, builtin: "0"},
+	{name: "maxmemory-eviction-tenacity", builtin: "10"},
+	{name: "maxmemory-policy", builtin: "noeviction"},
+	{name: "maxmemory-samples", builtin: "5"},
+	{name: "notify-keyspace-events", builtin: ""},
+	{name: "proto-max-bulk-len", size: true, builtin: "536870912"},
+	{name: "repl-backlog-size", size: true, builtin: "10485760", valkey7: "1048576"},
+	{name: "set-max-intset-entries", builtin: "512"},
+	{name: "set-max-listpack-entries", builtin: "128"},
+	{name: "slowlog-log-slower-than", builtin: "10000"},
+	{name: "slowlog-max-len", builtin: "128"},
+	{name: "tcp-keepalive", builtin: "300"},
+	{name: "timeout", builtin: "0"},
+	{name: "zset-max-listpack-entries", builtin: "128"},
+	{name: "zset-max-listpack-value", builtin: "64"},
+}
+
 // LiveDirectives are the valkey.conf directives that the operator applies to
 // running nodes with CONFIG SET when spec.extraConfig adds them or changes
 // their value, instead of rolling the pods. Each takes a single value,
 // is mutable at runtime on every supported Valkey version, and touches
 // nothing the operator relies on (ports, TLS, cluster membership, the data
 // directory, persistence or authentication).
-var LiveDirectives = []string{
-	"active-expire-effort",
-	"activedefrag",
-	"busy-reply-threshold",
-	"client-query-buffer-limit",
-	"hash-max-listpack-entries",
-	"hash-max-listpack-value",
-	"hz",
-	"latency-monitor-threshold",
-	"lazyfree-lazy-eviction",
-	"lazyfree-lazy-expire",
-	"lazyfree-lazy-server-del",
-	"lazyfree-lazy-user-del",
-	"lazyfree-lazy-user-flush",
-	"list-max-listpack-size",
-	"maxclients",
-	"maxmemory",
-	"maxmemory-eviction-tenacity",
-	"maxmemory-policy",
-	"maxmemory-samples",
-	"notify-keyspace-events",
-	"proto-max-bulk-len",
-	"repl-backlog-size",
-	"set-max-intset-entries",
-	"set-max-listpack-entries",
-	"slowlog-log-slower-than",
-	"slowlog-max-len",
-	"tcp-keepalive",
-	"timeout",
-	"zset-max-listpack-entries",
-	"zset-max-listpack-value",
-}
+var LiveDirectives = func() []string {
+	out := make([]string, len(liveTable))
+	for i, d := range liveTable {
+		out[i] = d.name
+	}
+	return out
+}()
 
-// memoryDirectives take a size, which CONFIG GET reports in bytes.
-var memoryDirectives = []string{
-	"client-query-buffer-limit",
-	"maxmemory",
-	"proto-max-bulk-len",
-	"repl-backlog-size",
+// lookupLive returns the entry of liveTable for directive.
+func lookupLive(directive string) (liveDirective, bool) {
+	i := slices.IndexFunc(liveTable, func(d liveDirective) bool { return d.name == directive })
+	if i < 0 {
+		return liveDirective{}, false
+	}
+	return liveTable[i], true
 }
 
 // LiveSetting is one directive of extraConfig the operator applies live.
@@ -144,7 +168,7 @@ func SameLiveValue(directive, live, want string) bool {
 		slices.Sort(w)
 		return string(l) == string(w)
 	}
-	if slices.Contains(memoryDirectives, directive) {
+	if d, _ := lookupLive(directive); d.size {
 		l, lok := memToBytes(live)
 		w, wok := memToBytes(want)
 		return lok && wok && l == w
@@ -175,4 +199,53 @@ func memToBytes(s string) (uint64, bool) {
 		return 0, false
 	}
 	return n * mul, true
+}
+
+// confLive is what the operator's valkey.conf, before extraConfig, sets the
+// live directives to. None of those lines depends on the spec.
+var confLive = func() map[string]string {
+	tmpl, err := scripts.ReadFile("scripts/valkey.conf")
+	if err != nil {
+		panic(err)
+	}
+	m := map[string]string{}
+	for _, s := range LiveSettings(string(tmpl)) {
+		m[s.Directive] = s.Value
+	}
+	return m
+}()
+
+// StartValue returns the value a node starts with for a live directive that
+// extraConfig doesn't set: the one the operator's valkey.conf gives it, or
+// else Valkey's built-in default for the node's major version. It reports
+// false for a directive whose default changed between versions when the
+// version is unknown (0).
+func StartValue(directive string, major int) (string, bool) {
+	if v, ok := confLive[directive]; ok {
+		return v, true
+	}
+	d, ok := lookupLive(directive)
+	switch {
+	case !ok:
+		return "", false
+	case d.valkey7 == "":
+		return d.builtin, true
+	case major == 0:
+		return "", false
+	case major < 8:
+		return d.valkey7, true
+	}
+	return d.builtin, true
+}
+
+// SetsDirective reports whether a line of extraConfig sets directive, live
+// or not: one in a form LiveSettings doesn't take still ends up in
+// valkey.conf.
+func SetsDirective(extraConfig, directive string) bool {
+	for _, line := range strings.Split(extraConfig, "\n") {
+		if f := strings.Fields(line); len(f) > 0 && strings.EqualFold(f[0], directive) {
+			return true
+		}
+	}
+	return false
 }

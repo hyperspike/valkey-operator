@@ -757,7 +757,7 @@ type ValkeyStatus struct {
 	// Conditions are the Valkey's standard conditions (Ready, Available,
 	// Progressing, Degraded) and the feature conditions (PersistenceApplied,
 	// Hibernated, Paused, UpgradePending, StorageSynced,
-	// PVCRetentionPolicyApplied, ConfigApplied, UsersApplied).
+	// PVCRetentionPolicyApplied, ConfigApplied, ConfigDrift, UsersApplied).
 	// +optional
 	// +listType=map
 	// +listMapKey=type
@@ -814,6 +814,69 @@ type ValkeyStatus struct {
 	// +listType=map
 	// +listMapKey=name
 	Nodes []NodeStatus `json:"nodes,omitempty"`
+
+	// LiveConfig is what the operator last set each live directive of
+	// spec.extraConfig to, once every node ran it (see the ConfigApplied
+	// condition). A node that runs another value was changed by something
+	// else: see ConfigDrift.
+	// +optional
+	// +listType=map
+	// +listMapKey=directive
+	LiveConfig []LiveConfigValue `json:"liveConfig,omitempty"`
+
+	// ConfigDrift lists the live directives a node runs with a value the
+	// operator did not give it and has not set back: one that
+	// spec.extraConfig doesn't set, which the operator only reports, or
+	// one the node refused to have set back. The ConfigDrift condition
+	// sums it up, and a ConfigDrift event is raised when an entry appears.
+	// +optional
+	// +listType=map
+	// +listMapKey=pod
+	// +listMapKey=directive
+	ConfigDrift []ConfigDrift `json:"configDrift,omitempty"`
+}
+
+// LiveConfigValue is the value the operator set a live directive to.
+type LiveConfigValue struct {
+	// Directive is the valkey.conf directive, e.g. maxmemory-policy.
+	// +required
+	Directive string `json:"directive"`
+
+	// Value is the value spec.extraConfig gives it.
+	// +required
+	Value string `json:"value"`
+
+	// AppliedAt is when every node first ran Value.
+	// +required
+	AppliedAt metav1.Time `json:"appliedAt"`
+}
+
+// ConfigDrift is a live directive that a node runs with a value the operator
+// did not give it.
+type ConfigDrift struct {
+	// Pod is the node's pod.
+	// +required
+	Pod string `json:"pod"`
+
+	// Directive is the valkey.conf directive, e.g. maxmemory-policy.
+	// +required
+	Directive string `json:"directive"`
+
+	// Expected is the value the node should run: the one spec.extraConfig
+	// gives the directive, or else the one the node started with, from the
+	// operator's valkey.conf or Valkey's built-in default.
+	// +required
+	Expected string `json:"expected"`
+
+	// Live is the value the node runs.
+	// +required
+	Live string `json:"live"`
+
+	// Declared is true when spec.extraConfig sets the directive. The
+	// operator sets a declared directive back; one stays listed only while
+	// the node refuses that.
+	// +optional
+	Declared bool `json:"declared,omitempty"`
 }
 
 // NodeStatus is one Valkey server's view of itself.

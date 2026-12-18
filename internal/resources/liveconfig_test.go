@@ -138,3 +138,61 @@ func TestCompareUserConfigShape(t *testing.T) {
 		})
 	}
 }
+
+func TestStartValue(t *testing.T) {
+	cases := []struct {
+		directive string
+		major     int
+		want      string
+		ok        bool
+	}{
+		{"maxmemory-policy", 9, "noeviction", true},
+		{"maxmemory-policy", 0, "noeviction", true},
+		// Set by the operator's valkey.conf, whatever the version.
+		{"timeout", 9, "0", true},
+		{"lazyfree-lazy-eviction", 9, "no", true},
+		{"notify-keyspace-events", 9, "", true},
+		// Changed in Valkey 8.0.
+		{"repl-backlog-size", 9, "10485760", true},
+		{"repl-backlog-size", 7, "1048576", true},
+		{"repl-backlog-size", 0, "", false},
+		{"io-threads", 9, "", false},
+	}
+	for _, c := range cases {
+		got, ok := StartValue(c.directive, c.major)
+		if got != c.want || ok != c.ok {
+			t.Errorf("StartValue(%s, %d) = %q, %v; want %q, %v", c.directive, c.major, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+func TestConfLiveMatchesRenderedConf(t *testing.T) {
+	// The template's live lines are outside its conditionals: every spec
+	// renders them the same.
+	for _, v := range []*hyperv1.Valkey{
+		{},
+		{Spec: hyperv1.ValkeySpec{Standalone: true}},
+		{Spec: hyperv1.ValkeySpec{TLS: true}},
+	} {
+		conf, err := ValkeyConf(v, PersistenceConf{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]string{}
+		for _, s := range LiveSettings(conf) {
+			got[s.Directive] = s.Value
+		}
+		if !reflect.DeepEqual(got, confLive) {
+			t.Errorf("rendered live values %v, want %v", got, confLive)
+		}
+	}
+}
+
+func TestSetsDirective(t *testing.T) {
+	extra := "maxmemory 2gb\n  Maxmemory-Policy   \"allkeys-lru\" extra\n# hz 20"
+	for d, want := range map[string]bool{"maxmemory": true, "maxmemory-policy": true, "hz": false, "timeout": false} {
+		if got := SetsDirective(extra, d); got != want {
+			t.Errorf("SetsDirective(%s) = %v, want %v", d, got, want)
+		}
+	}
+}

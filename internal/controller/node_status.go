@@ -85,7 +85,8 @@ func (r *ValkeyReconciler) refreshNodeStatus(ctx context.Context, valkey *hyperv
 
 // nodeStatusRefresh is how often a healthy Valkey is reconciled again so
 // status.nodes picks up changes that raise no Kubernetes event, such as a
-// failover where every pod stays ready. 0 turns it off.
+// failover where every pod stays ready, and status.configDrift a CONFIG SET
+// made by hand. 0 turns it off.
 func (r *ValkeyReconciler) nodeStatusRefresh() time.Duration {
 	if r.GlobalConfig == nil {
 		return globalcfg.DefaultNodeStatusRefresh
