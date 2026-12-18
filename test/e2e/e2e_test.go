@@ -739,10 +739,14 @@ func buildImages() {
 		cmd.Dir = projectDir
 		_, err = utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred())
-		cmd = exec.Command("make", "docker-build-valkey", "IMG_VALKEY="+valkeyImage) // #nosec G204
-		cmd.Dir = projectDir
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred())
+		// The Valkey image is built from source, which takes minutes: CI
+		// builds it beforehand from cached layers.
+		if os.Getenv("E2E_SKIP_VALKEY_BUILD") == "" {
+			cmd = exec.Command("make", "docker-build-valkey", "IMG_VALKEY="+valkeyImage) // #nosec G204
+			cmd.Dir = projectDir
+			_, err = utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+		}
 	}
 
 	By("loading images into the cluster")
@@ -829,7 +833,7 @@ var _ = Describe("valkey-operator", Ordered, func() {
 		}
 	})
 
-	It("applies its own CRD at startup", Label("pr"), func() {
+	It("applies its own CRD at startup", Label("pr", "shard1", "shard2", "shard3"), func() {
 		crd, err := kubectl("get", "crd", "valkeys.hyperspike.io", "-o",
 			`jsonpath={.metadata.annotations.hyperspike\.io/operator-version} {.metadata.managedFields[*].manager}`)
 		Expect(err).NotTo(HaveOccurred())
@@ -838,7 +842,7 @@ var _ = Describe("valkey-operator", Ordered, func() {
 		Expect(f[1:]).To(ContainElement("valkey-operator"))
 	})
 
-	It("forms a cluster from an unlabeled CR", Label("pr"), func() {
+	It("forms a cluster from an unlabeled CR", Label("pr", "shard1"), func() {
 		manifest := fmt.Sprintf(`apiVersion: hyperspike.io/v1
 kind: Valkey
 metadata:
@@ -859,7 +863,7 @@ spec:
 		expectAllKeys(password())
 	})
 
-	It("reports its status through observedGeneration and conditions", Label("pr"), func() {
+	It("reports its status through observedGeneration and conditions", Label("pr", "shard1"), func() {
 		gen, err := kubectl("get", "valkey", clusterName, "-o", "jsonpath={.metadata.generation}")
 		Expect(err).NotTo(HaveOccurred())
 		Eventually(func(g Gomega) {
@@ -878,7 +882,7 @@ spec:
 	// The operator writes the status only when it changes, its own status
 	// writes don't reconcile it again, and it doesn't rewrite children that
 	// already match: a settled cluster's objects keep their resourceVersions.
-	It("leaves a settled cluster's objects alone", Label("pr"), func() {
+	It("leaves a settled cluster's objects alone", Label("pr", "shard1"), func() {
 		rvs := func() string {
 			var b strings.Builder
 			for _, obj := range []string{"valkey/" + clusterName, "service/" + clusterName, "configmap/" + clusterName,
@@ -898,7 +902,7 @@ spec:
 		Consistently(rvs, 30*time.Second, 5*time.Second).Should(Equal(before))
 	})
 
-	It("repairs a deleted child at once", Label("pr"), func() {
+	It("repairs a deleted child at once", Label("pr", "shard1"), func() {
 		uid, err := kubectl("get", "service", clusterName, "-o", "jsonpath={.metadata.uid}")
 		Expect(err).NotTo(HaveOccurred())
 		_, err = kubectl("delete", "service", clusterName, "--wait=true")
@@ -913,7 +917,7 @@ spec:
 		}, 30*time.Second, 2*time.Second).Should(Succeed())
 	})
 
-	It("keeps the password off the server's command line", Label("pr"), func() {
+	It("keeps the password off the server's command line", Label("pr", "shard1"), func() {
 		pw := password()
 		cmd, err := kubectl("get", "sts", clusterName, "-o", "jsonpath={.spec.template.spec.containers[0].command}")
 		Expect(err).NotTo(HaveOccurred())
@@ -924,7 +928,7 @@ spec:
 		Expect(out).NotTo(ContainSubstring(pw))
 	})
 
-	It("keeps every key when scaling up", Label("pr"), func() {
+	It("keeps every key when scaling up", Label("pr", "shard1"), func() {
 		scaleTo(4)
 		expectAllKeys(password())
 		scaleTo(5)
@@ -932,13 +936,13 @@ spec:
 		expectNodeStatus(clusterName, 5, 0, false)
 	})
 
-	It("keeps every key when scaling down", Label("pr"), func() {
+	It("keeps every key when scaling down", Label("pr", "shard1"), func() {
 		scaleTo(3)
 		expectAllKeys(password())
 		expectNodeStatus(clusterName, 3, 0, false)
 	})
 
-	It("rolls a cluster without replicas through surge pods", Label("pr"), func() {
+	It("rolls a cluster without replicas through surge pods", Label("pr", "shard1"), func() {
 		pw := password()
 		startWriter(clusterName, pw)
 
@@ -977,7 +981,7 @@ spec:
 		Expect(eventReasons(clusterName)).NotTo(ContainSubstring("FailoverTimeout"))
 	})
 
-	It("starts a surge rollout over once a bad image is corrected", Label("pr"), func() {
+	It("starts a surge rollout over once a bad image is corrected", Label("pr", "shard1"), func() {
 		pw := password()
 		startWriter(clusterName, pw)
 		// The surge pods take the new image first.
@@ -994,7 +998,7 @@ spec:
 		expectAllKeys(pw)
 	})
 
-	It("resumes a surge rollout after the operator restarts", Label("pr"), func() {
+	It("resumes a surge rollout after the operator restarts", Label("pr", "shard1"), func() {
 		pw := password()
 		startWriter(clusterName, pw)
 		watch := watchPrimaries(clusterName, pw, 3)
@@ -1114,7 +1118,7 @@ spec:
 		Expect(strings.TrimSpace(out)).To(Equal("100"))
 	})
 
-	It("rolls a cluster with replicas without failing writes", Label("pr"), func() {
+	It("rolls a cluster with replicas without failing writes", Label("pr", "shard2"), func() {
 		manifest := fmt.Sprintf(`apiVersion: hyperspike.io/v1
 kind: Valkey
 metadata:
@@ -1287,7 +1291,7 @@ spec:
 
 	// The pod the bad image breaks is neither Ready nor the StatefulSet
 	// controller's to replace: the operator has to.
-	It("goes on with a rollout once a bad image is corrected", Label("pr"), func() {
+	It("goes on with a rollout once a bad image is corrected", Label("pr", "shard2"), func() {
 		pw := crPassword(rolloutName)
 		startWriter(rolloutName, pw)
 		before := breakImage(rolloutName, rolloutName+"-5")
@@ -1709,7 +1713,7 @@ spec:
 		Expect(cond).To(Equal("True False"))
 	})
 
-	It("runs a ValkeyUser on every node, through rotations, restarts and deletion", Label("pr"), func() {
+	It("runs a ValkeyUser on every node, through rotations, restarts and deletion", Label("pr", "shard3"), func() {
 		const name = "e2e-users"
 		Expect(apply(fmt.Sprintf(`apiVersion: hyperspike.io/v1
 kind: Valkey
@@ -1852,7 +1856,7 @@ spec:
 		Expect(cond).To(Equal("True False"))
 	})
 
-	It("forms a cluster whose first image was bad", Label("pr"), func() {
+	It("forms a cluster whose first image was bad", Label("pr", "shard3"), func() {
 		const name = "e2e-typo"
 		DeferCleanup(func() {
 			_, _ = kubectl("delete", "valkey", name, "--ignore-not-found", "--wait=true")
@@ -1876,7 +1880,7 @@ spec:
 		waitForReady(name, 3)
 	})
 
-	It("backs a cluster up to S3 and restores it into a new Valkey", Label("pr"), func() {
+	It("backs a cluster up to S3 and restores it into a new Valkey", Label("pr", "shard3"), func() {
 		By("running an S3-compatible store (RustFS)")
 		Expect(apply(fmt.Sprintf(`apiVersion: v1
 kind: Secret
@@ -2040,7 +2044,7 @@ spec:
 	})
 
 	// docs/design/per-node-workloads.md: one StatefulSet per node.
-	It("runs, rolls, scales and hibernates a PerNode cluster", Label("pr"), func() {
+	It("runs, rolls, scales and hibernates a PerNode cluster", Label("pr", "shard2"), func() {
 		const name = "e2e-pernode"
 		Expect(apply(fmt.Sprintf(`apiVersion: hyperspike.io/v1
 kind: Valkey
@@ -2164,7 +2168,7 @@ spec:
 		Expect(eventReasons(name)).NotTo(ContainSubstring("FailoverTimeout"))
 	})
 
-	It("never panics", Label("pr"), func() {
+	It("never panics", Label("pr", "shard1", "shard2", "shard3"), func() {
 		expectNoOperatorPanics()
 	})
 })
