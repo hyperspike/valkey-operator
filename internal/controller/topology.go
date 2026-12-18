@@ -543,7 +543,8 @@ func (r *ValkeyReconciler) attachReplicas(ctx context.Context, t *topology) erro
 // reconcile. One shard at a time: CLUSTER FAILOVER only starts a failover,
 // so until the promoted replica reports itself a primary (or failoverTimeout
 // passes) the nodes still show the old primaries, and nothing else is
-// started: errSpreadWait says so.
+// started: errSpreadWait says so, also when a rollout or spec change arrives
+// meanwhile.
 //
 // The cluster serves throughout, and its shape matches the spec, so neither
 // Ready nor Progressing changes for it. A promotion that does not land within
@@ -551,14 +552,12 @@ func (r *ValkeyReconciler) attachReplicas(ctx context.Context, t *topology) erro
 // failover is not sent again every failoverTimeout.
 func (r *ValkeyReconciler) spreadPrimaries(ctx context.Context, t *topology) error {
 	v := t.valkey
-	if v.Spec.PrimaryPlacement == hyperv1.PrimaryAny || t.global != nil || t.reattached ||
-		sessionFrom(ctx).wasChanged() || v.Status.SlotMigration != nil || v.Status.PersistenceSwitch != nil ||
-		len(t.snap.Nodes) != t.pods || !cluster.CoversAllSlots(t.primaries) {
+	if t.global != nil || len(t.snap.Nodes) != t.pods || !cluster.CoversAllSlots(t.primaries) {
 		return nil
 	}
-	if tr := trackerFrom(ctx); tr != nil && ptr.Deref(tr.rolloutPods, 0) > 0 {
-		return nil
-	}
+	// A failover already sent is waited for before anything that only
+	// keeps a new one from starting: a rollout or a spec change arriving
+	// meanwhile must not run on a shard whose primary is changing hands.
 	if pod, at, ok := r.spreads.inFlight(v); ok {
 		landed := spreadLanded(t, pod)
 		if !landed && time.Since(at) < failoverTimeout {
@@ -573,6 +572,13 @@ func (r *ValkeyReconciler) spreadPrimaries(ctx context.Context, t *topology) err
 					pod, failoverTimeout, hold))
 		}
 		r.spreads.clear(v)
+	}
+	if v.Spec.PrimaryPlacement == hyperv1.PrimaryAny || t.reattached || sessionFrom(ctx).wasChanged() ||
+		v.Status.SlotMigration != nil || v.Status.PersistenceSwitch != nil {
+		return nil
+	}
+	if tr := trackerFrom(ctx); tr != nil && ptr.Deref(tr.rolloutPods, 0) > 0 {
+		return nil
 	}
 	n := cluster.SpreadPrimaries(t.nodes, t.primaries, t.pods, r.spreads.held(v))
 	if n == nil {

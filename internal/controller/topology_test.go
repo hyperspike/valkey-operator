@@ -758,3 +758,31 @@ func TestSpreadPrimariesKeepsReady(t *testing.T) {
 		}
 	}
 }
+
+// TestSpreadPrimariesWaitsThroughOtherWork: a failover already sent is
+// waited for even when a rollout, a spec change or primaryPlacement Any
+// arrives meanwhile, so the rollout phase never acts on a shard whose
+// primary is changing hands.
+func TestSpreadPrimariesWaitsThroughOtherWork(t *testing.T) {
+	crowded := map[string]string{"vk-0": "a", "vk-1": "a", "vk-2": "a", "vk-3": "b", "vk-4": "c", "vk-5": "b"}
+	f := newTopology(t, "9.0.1", 3, 1)
+	f.settle()
+	f.placeOn(crowded)
+	f.sim.HoldFailovers = true
+	if err := f.pass(); !errors.Is(err, errSpreadWait) {
+		t.Fatalf("first pass: %v, want errSpreadWait", err)
+	}
+	f.vk.Spec.PrimaryPlacement = hyperv1.PrimaryAny
+	ctx, done := withSession(context.Background())
+	defer done()
+	sessionFrom(ctx).changed()
+	ctx, tr := withStatusTracker(ctx, f.vk)
+	tr.rolloutPods = ptr.To(int32(2))
+	before := len(f.sim.Commands)
+	if err := f.r.reconcileTopology(ctx, f.vk); !errors.Is(err, errSpreadWait) {
+		t.Fatalf("with a rollout starting: %v, want errSpreadWait", err)
+	}
+	if got := f.sim.Commands[before:]; len(got) > 0 {
+		t.Errorf("commands while waiting: %v", got)
+	}
+}
