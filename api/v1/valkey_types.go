@@ -274,6 +274,17 @@ type ValkeySpec struct {
 	// +optional
 	TakeoverPolicy TakeoverPolicy `json:"takeoverPolicy,omitempty"`
 
+	// PrimaryPlacement says whether the operator spreads the shards'
+	// primaries over the Kubernetes nodes and zones. Spread, the default,
+	// promotes a synced replica with CLUSTER FAILOVER, one shard at a time,
+	// while two primaries share a node (or a zone, when the nodes'
+	// topology.kubernetes.io/zone labels are known) and a replica elsewhere
+	// would spread them better. Each one pauses the shard's writes for about
+	// a second. Any leaves the primaries wherever failovers put them.
+	// Neither applies to a member of a global Valkey.
+	// +optional
+	PrimaryPlacement PrimaryPlacement `json:"primaryPlacement,omitempty"`
+
 	// Global makes this Valkey a member of the ValkeyGlobal with the same
 	// name: one Valkey Cluster spanning several Kubernetes clusters. Its
 	// nodes, tls, servicePassword and anonymousAuth must match the
@@ -1027,6 +1038,17 @@ type ValkeyList struct {
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []Valkey `json:"items"`
 }
+
+// PrimaryPlacement says whether the operator spreads the primaries.
+// +kubebuilder:validation:Enum=Spread;Any
+type PrimaryPlacement string
+
+const (
+	// PrimarySpread spreads the primaries over the nodes and zones.
+	PrimarySpread PrimaryPlacement = "Spread"
+	// PrimaryAny leaves the primaries where they are.
+	PrimaryAny PrimaryPlacement = "Any"
+)
 
 // TakeoverPolicy says who decides on a CLUSTER FAILOVER TAKEOVER.
 // +kubebuilder:validation:Enum=Automatic;Manual

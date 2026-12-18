@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
@@ -526,6 +527,118 @@ func TestMigrationOfAFormerHomeEnds(t *testing.T) {
 			}
 			if m := f.vk.Status.SlotMigration; m != nil {
 				t.Errorf("status.slotMigration stays after the migration: %+v", m)
+			}
+		})
+	}
+}
+
+// placeOn puts each pod on a Kubernetes node, by pod name.
+func (f *topologyFixture) placeOn(hosts map[string]string) {
+	f.t.Helper()
+	for name, host := range hosts {
+		pod := f.pod(name)
+		pod.Spec.NodeName = host
+		if err := f.c.Update(context.Background(), pod); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+}
+
+// primaryHosts is the Kubernetes node of each shard's primary, in pod order.
+func (f *topologyFixture) primaryHosts() []string {
+	f.t.Helper()
+	snap, err := f.r.observeAfresh(context.Background(), f.vk, resources.Valkey)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	var out []string
+	for _, n := range snap.Nodes {
+		if n.OwnsSlots() {
+			out = append(out, n.Host)
+		}
+	}
+	return out
+}
+
+func TestTopologySpreadsPrimaries(t *testing.T) {
+	// Every primary on a, as failovers can leave them; the replicas on b
+	// and c.
+	crowded := map[string]string{"vk-0": "a", "vk-1": "a", "vk-2": "a", "vk-3": "b", "vk-4": "c", "vk-5": "b"}
+	for _, placement := range []hyperv1.PrimaryPlacement{"", hyperv1.PrimarySpread, hyperv1.PrimaryAny} {
+		t.Run(string(placement), func(t *testing.T) {
+			f := newTopology(t, "9.0.1", 3, 1)
+			f.vk.Spec.PrimaryPlacement = placement
+			f.settle()
+			f.placeOn(crowded)
+			f.settle()
+			got := f.primaryHosts()
+			slices.Sort(got)
+			want := []string{"a", "b", "c"}
+			if placement == hyperv1.PrimaryAny {
+				want = []string{"a", "a", "a"}
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("primaries on %v, want %v\ncommands: %s", got, want, strings.Join(f.sim.Commands, "\n"))
+			}
+			failovers := 0
+			for _, c := range f.sim.Commands {
+				if strings.Contains(c, "failover") {
+					failovers++
+				}
+			}
+			if placement != hyperv1.PrimaryAny && failovers != 2 {
+				t.Errorf("%d failovers, want 2: one per primary moved", failovers)
+			}
+		})
+	}
+}
+
+func TestSpreadPrimariesWaitsForAQuietCluster(t *testing.T) {
+	crowded := map[string]string{"vk-0": "a", "vk-1": "a", "vk-2": "a", "vk-3": "b", "vk-4": "c", "vk-5": "b"}
+	reattached := false
+	for name, busy := range map[string]func(*topologyFixture, context.Context) context.Context{
+		"replicas pointed elsewhere in this pass": func(f *topologyFixture, ctx context.Context) context.Context {
+			reattached = true
+			return ctx
+		},
+		"a slot migration": func(f *topologyFixture, ctx context.Context) context.Context {
+			f.vk.Status.SlotMigration = &hyperv1.SlotMigrationStatus{Name: "m"}
+			return ctx
+		},
+		"a rollout": func(f *topologyFixture, ctx context.Context) context.Context {
+			ctx, tr := withStatusTracker(ctx, f.vk)
+			tr.rolloutPods = ptr.To(int32(2))
+			return ctx
+		},
+		"a change earlier in the reconcile": func(f *topologyFixture, ctx context.Context) context.Context {
+			sessionFrom(ctx).changed()
+			return ctx
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newTopology(t, "9.0.1", 3, 1)
+			f.settle()
+			f.placeOn(crowded)
+			ctx, done := withSession(context.Background())
+			defer done()
+			ctx = busy(f, ctx)
+			snap, err := f.r.observeAfresh(ctx, f.vk, resources.Valkey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tp := &topology{valkey: f.vk, snap: snap, nodes: snap.Connected(), pods: 6, reattached: reattached}
+			reattached = false
+			for _, n := range tp.nodes {
+				if n.OwnsSlots() {
+					tp.primaries = append(tp.primaries, n)
+				}
+			}
+			before := len(f.sim.Commands)
+			if err := f.r.spreadPrimaries(ctx, tp); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.sim.Commands[before:]; len(got) > 0 {
+				t.Errorf("spread during %s: %v", name, got)
 			}
 		})
 	}

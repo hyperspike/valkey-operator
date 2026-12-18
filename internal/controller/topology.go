@@ -56,6 +56,9 @@ type topology struct {
 	claims  map[string]homeClaim
 	// primaries are the shards' primaries, chosen among nodes.
 	primaries []*cluster.Node
+	// reattached is set when attachReplicas pointed a node at a new primary:
+	// what the nodes said no longer holds.
+	reattached bool
 
 	// done ends the pass early: the member of a global Valkey leaves the
 	// rest to the others.
@@ -96,6 +99,7 @@ func (r *ValkeyReconciler) reconcileTopology(ctx context.Context, valkey *hyperv
 		r.choosePrimaries,
 		r.reshard,
 		r.attachReplicas,
+		r.spreadPrimaries,
 	} {
 		if err := step(ctx, t); err != nil || t.done {
 			return err
@@ -517,12 +521,62 @@ func (r *ValkeyReconciler) attachReplicas(ctx context.Context, t *topology) erro
 		if err := n.Replicate(ctx, primary.ID); err != nil {
 			return replicateError(ctx, n, primary, err)
 		}
+		t.reattached = true
 		log.FromContext(ctx).Info("configured replica", "primary", primary.Name, "node", n.Name)
 		r.Recorder.Eventf(t.valkey, nil, corev1.EventTypeNormal, "Setting", "Configure", "%s",
 			fmt.Sprintf("Configured %s as a replica of %s for %s/%s", n.Name, primary.Name,
 				t.valkey.Namespace, t.valkey.Name))
 	}
 	return nil
+}
+
+// spreadPrimaries promotes a replica when that spreads the primaries over
+// the Kubernetes nodes and zones better (cluster.SpreadPrimaries), unless
+// spec.primaryPlacement is Any. Only a cluster with nothing else going on is
+// rebalanced: every slot owned, no slot migration, rollout, persistence
+// switch or shrink in progress, and nothing changed earlier in this
+// reconcile. One shard at a time: the next pass looks again once the
+// failover is done.
+func (r *ValkeyReconciler) spreadPrimaries(ctx context.Context, t *topology) error {
+	v := t.valkey
+	if v.Spec.PrimaryPlacement == hyperv1.PrimaryAny || t.global != nil || t.reattached ||
+		sessionFrom(ctx).wasChanged() || v.Status.SlotMigration != nil || v.Status.PersistenceSwitch != nil ||
+		len(t.snap.Nodes) != t.pods || !cluster.CoversAllSlots(t.primaries) {
+		return nil
+	}
+	if tr := trackerFrom(ctx); tr != nil && ptr.Deref(tr.rolloutPods, 0) > 0 {
+		return nil
+	}
+	n := cluster.SpreadPrimaries(t.nodes, t.primaries, t.pods)
+	if n == nil {
+		return nil
+	}
+	var from *cluster.Node
+	for _, p := range t.primaries {
+		if p.ID == n.Primary {
+			from = p
+		}
+	}
+	if from == nil {
+		return nil
+	}
+	if err := n.Failover(ctx); err != nil {
+		return fmt.Errorf("failing over %s to %s to spread the primaries: %w", from.Name, n.Name, err)
+	}
+	sessionFrom(ctx).changed()
+	countFailover(v, failoverSpread)
+	where := func(x *cluster.Node) string {
+		if x.Zone != "" {
+			return x.Host + " (" + x.Zone + ")"
+		}
+		return x.Host
+	}
+	msg := fmt.Sprintf("Promoted %s on %s in place of %s on %s, which shares its node or zone with another primary",
+		n.Name, where(n), from.Name, where(from))
+	log.FromContext(ctx).Info("spreading primaries", "from", from.Name, "to", n.Name)
+	r.Recorder.Eventf(v, nil, corev1.EventTypeNormal, "Failover", "Failover", "%s", msg)
+	markProgressing(ctx, "SpreadingPrimaries", msg)
+	return notReadyf("waiting for failover to %s", n.Name)
 }
 
 // replicateError explains a refused CLUSTER REPLICATE. A primary that was

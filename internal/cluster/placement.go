@@ -372,3 +372,71 @@ func Converged(nodes []*Node, checkAddrs bool) error {
 	}
 	return nil
 }
+
+// SpreadPrimaries picks a replica to promote so that the shards' primaries
+// are spread more evenly over the Kubernetes nodes (hosts) and zones, or nil
+// when no promotion would. Losing a host or a zone then fails over as few
+// shards at once as it can, and the write load is shared.
+//
+// How crowded the primaries are is the sum, over the zones and over the
+// hosts, of the square of how many primaries each has: zones first, when
+// every node's zone is known, then hosts. A promotion moves one primary from
+// its host to its replica's; only one that makes that strictly smaller is
+// picked, the one that makes it smallest, so the primaries settle and never
+// swap back and forth. The replica must be fully synced, and survive the
+// desired size (index < keep), and no other replica of the shard may run on
+// its host, which would then share it with its primary.
+func SpreadPrimaries(nodes, primaries []*Node, keep int) *Node {
+	survivors := survivorsOf(nodes, keep)
+	zones := true
+	for _, n := range survivors {
+		if n.Host == "" {
+			return nil
+		}
+		zones = zones && n.Zone != ""
+	}
+	hostCount := map[string]int{}
+	zoneCount := map[string]int{}
+	for _, p := range primaries {
+		if p == nil {
+			return nil
+		}
+		hostCount[p.Host]++
+		if zones {
+			zoneCount[p.Zone]++
+		}
+	}
+	// The change in a sum of squares when one moves from a to b.
+	delta := func(count map[string]int, a, b string) int {
+		if a == b {
+			return 0
+		}
+		return 2*(count[b]-count[a]) + 2
+	}
+	var best *Node
+	bestZone, bestHost := 0, 0
+	for _, p := range primaries {
+		for _, r := range survivors {
+			if r.Primary != p.ID || p.ID == "" || !r.Connected || r.Terminating || r.Loading || !r.Synced {
+				continue
+			}
+			shared := slices.ContainsFunc(survivors, func(o *Node) bool {
+				return o != r && o.Primary == p.ID && o.Host == r.Host
+			})
+			if shared {
+				continue
+			}
+			dz, dh := 0, delta(hostCount, p.Host, r.Host)
+			if zones {
+				dz = delta(zoneCount, p.Zone, r.Zone)
+			}
+			if dz > 0 || dz == 0 && dh >= 0 {
+				continue
+			}
+			if best == nil || dz < bestZone || dz == bestZone && dh < bestHost {
+				best, bestZone, bestHost = r, dz, dh
+			}
+		}
+	}
+	return best
+}
