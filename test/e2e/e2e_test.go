@@ -1183,6 +1183,51 @@ spec:
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rev).To(Equal(rolled), "a live setting rolled the pods")
 
+		By("changing live settings by hand, which the operator reports, and sets back where extraConfig has them")
+		declared, undeclared := rolloutName+"-1", rolloutName+"-2"
+		out, err := valkeyCLI(declared, pw, "", "config", "set", "maxmemory-policy", "volatile-lru")
+		Expect(err).NotTo(HaveOccurred(), out)
+		out, err = valkeyCLI(undeclared, pw, "", "config", "set", "hz", "50")
+		Expect(err).NotTo(HaveOccurred(), out)
+		poke := func() {
+			_, err := kubectl("annotate", "valkey", rolloutName, "--overwrite",
+				fmt.Sprintf("e2e.hyperspike.io/poke=%d", time.Now().UnixNano()))
+			Expect(err).NotTo(HaveOccurred())
+		}
+		poke()
+		Eventually(func(g Gomega) {
+			out, err := valkeyCLI(declared, pw, "", "config", "get", "maxmemory-policy")
+			g.Expect(err).NotTo(HaveOccurred(), out)
+			g.Expect(out).To(ContainSubstring("allkeys-lru"), "the declared value wasn't set back")
+			drift, err := kubectl("get", "valkey", rolloutName, "-o",
+				`jsonpath={range .status.configDrift[*]}{.pod} {.directive} {.expected} {.live}{"\n"}{end}`)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(strings.TrimSpace(drift)).To(Equal(undeclared + " hz 10 50"))
+			cond, err := kubectl("get", "valkey", rolloutName, "-o",
+				`jsonpath={.status.conditions[?(@.type=="ConfigDrift")].reason}`)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(cond).To(Equal("Drifted"))
+			events, err := kubectl("get", "events", "--field-selector",
+				"reason=ConfigDrift,involvedObject.name="+rolloutName, "-o", "jsonpath={.items[*].message}")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(events).To(ContainSubstring(`maxmemory-policy was "volatile-lru" on ` + declared))
+			g.Expect(events).To(ContainSubstring(`hz is "50" on ` + undeclared))
+		}, 2*time.Minute, 2*time.Second).Should(Succeed())
+
+		By("setting the undeclared value back by hand, which clears the drift")
+		out, err = valkeyCLI(undeclared, pw, "", "config", "set", "hz", "10")
+		Expect(err).NotTo(HaveOccurred(), out)
+		poke()
+		Eventually(func(g Gomega) {
+			cond, err := kubectl("get", "valkey", rolloutName, "-o",
+				`jsonpath={.status.conditions[?(@.type=="ConfigDrift")].status}`)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(cond).To(Equal("False"))
+			drift, err := kubectl("get", "valkey", rolloutName, "-o", "jsonpath={.status.configDrift}")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(drift).To(BeEmpty())
+		}, 2*time.Minute, 2*time.Second).Should(Succeed())
+
 		By("deleting a primary's pod, which hands its slots over in preStop")
 		var primary string
 		for i := 0; i < 6; i++ {
@@ -1227,7 +1272,7 @@ spec:
 		primary = primaryPod(rolloutName, pw, 6)
 		// The server is PID 1: signalling it directly skips the preStop hook,
 		// as when a mesh or a failed hook leaves only the signal.
-		out, err := kubectl("exec", primary, "-c", "valkey", "--", "sh", "-c", "kill -TERM 1")
+		out, err = kubectl("exec", primary, "-c", "valkey", "--", "sh", "-c", "kill -TERM 1")
 		Expect(err).NotTo(HaveOccurred(), out)
 		Eventually(func(g Gomega) {
 			out, err := valkeyCLI(primary, pw, "", "role")

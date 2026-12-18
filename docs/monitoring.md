@@ -94,7 +94,8 @@ only reports the last health check. It stays `true` through a rollout unless
 the cluster stops serving, but is
 `false` while the cluster changes shape, even if it is `Available`. The feature conditions (`PersistenceApplied`,
 `Hibernated`, `StorageSynced`, `PVCRetentionPolicyApplied`) are unchanged.
-`ConfigApplied` reports the [settings applied without a restart](configuration.md#which-changes-restart-the-pods).
+`ConfigApplied` reports the [settings applied without a restart](configuration.md#which-changes-restart-the-pods),
+and `ConfigDrift` the [changes made to them outside the operator](configuration.md#changes-made-outside-the-operator).
 `UsersApplied` reports whether every node runs the [ACL users](users.md#how-it-works).
 
 Two more appear only while they are true: `Paused`, while the operator

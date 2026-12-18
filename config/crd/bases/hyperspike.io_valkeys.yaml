@@ -2890,7 +2890,7 @@ spec:
                   Conditions are the Valkey's standard conditions (Ready, Available,
                   Progressing, Degraded) and the feature conditions (PersistenceApplied,
                   Hibernated, Paused, UpgradePending, StorageSynced,
-                  PVCRetentionPolicyApplied, ConfigApplied, UsersApplied).
+                  PVCRetentionPolicyApplied, ConfigApplied, ConfigDrift, UsersApplied).
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -2948,6 +2948,79 @@ spec:
                 type: array
                 x-kubernetes-list-map-keys:
                 - type
+                x-kubernetes-list-type: map
+              configDrift:
+                description: |-
+                  ConfigDrift lists the live directives a node runs with a value the
+                  operator did not give it and has not set back: one that
+                  spec.extraConfig doesn't set, which the operator only reports, or
+                  one the node refused to have set back. The ConfigDrift condition
+                  sums it up, and a ConfigDrift event is raised when an entry appears.
+                items:
+                  description: |-
+                    ConfigDrift is a live directive that a node runs with a value the operator
+                    did not give it.
+                  properties:
+                    declared:
+                      description: |-
+                        Declared is true when spec.extraConfig sets the directive. The
+                        operator sets a declared directive back; one stays listed only while
+                        the node refuses that.
+                      type: boolean
+                    directive:
+                      description: Directive is the valkey.conf directive, e.g. maxmemory-policy.
+                      type: string
+                    expected:
+                      description: |-
+                        Expected is the value the node should run: the one spec.extraConfig
+                        gives the directive, or else the one the node started with, from the
+                        operator's valkey.conf or Valkey's built-in default.
+                      type: string
+                    live:
+                      description: Live is the value the node runs.
+                      type: string
+                    pod:
+                      description: Pod is the node's pod.
+                      type: string
+                  required:
+                  - directive
+                  - expected
+                  - live
+                  - pod
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - pod
+                - directive
+                x-kubernetes-list-type: map
+              liveConfig:
+                description: |-
+                  LiveConfig is what the operator last set each live directive of
+                  spec.extraConfig to, once every node ran it (see the ConfigApplied
+                  condition). A node that runs another value was changed by something
+                  else: see ConfigDrift.
+                items:
+                  description: LiveConfigValue is the value the operator set a live
+                    directive to.
+                  properties:
+                    appliedAt:
+                      description: AppliedAt is when every node first ran Value.
+                      format: date-time
+                      type: string
+                    directive:
+                      description: Directive is the valkey.conf directive, e.g. maxmemory-policy.
+                      type: string
+                    value:
+                      description: Value is the value spec.extraConfig gives it.
+                      type: string
+                  required:
+                  - appliedAt
+                  - directive
+                  - value
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - directive
                 x-kubernetes-list-type: map
               networkPolicy:
                 description: |-
