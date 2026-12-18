@@ -23,8 +23,6 @@
     `spec.affinity` and `spec.topologySpreadConstraints` control placement.
   * ~~Primaries should be evenly distributed across K8s workers.~~ Done: a primary sharing a worker or zone with
     another is failed over to a replica on a less loaded one (`spec.primaryPlacement`, Spread by default).
-* Changing `spec.nodeSelector` or `spec.tolerations` should roll the pods. Today only an unrelated template
-  change carries them to the StatefulSet.
 * K8s worker upgrade, without service impact. Similar to upgrading Valkey, this is done without any reduced redundancy.
   1. Add a new worker.
   2. Add replicas to it.

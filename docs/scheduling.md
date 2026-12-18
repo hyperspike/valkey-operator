@@ -13,8 +13,9 @@ spec:
       whenUnsatisfiable: ScheduleAnyway
 ```
 
-Changing either one rolls the pods. `spec.nodeSelector` and `spec.tolerations`
-are also available.
+`spec.nodeSelector` and `spec.tolerations` are also available. Changing any
+of the four, including removing one, rolls the pods onto the new placement,
+one at a time, as described in [Rollouts](rollouts.md).
 
 Wherever the pods land, the operator never leaves a replica on the same node as
 its primary if it can avoid it. It pairs each replica with a primary on another
