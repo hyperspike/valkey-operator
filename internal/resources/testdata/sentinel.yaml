@@ -686,7 +686,7 @@ spec:
   template:
     metadata:
       annotations:
-        hyperspike.io/sentinel-config-hash: c4871e99fd519bac
+        hyperspike.io/sentinel-config-version: "101"
       labels:
         app.kubernetes.io/component: valkey-sentinel
         app.kubernetes.io/instance: vk
@@ -1091,7 +1091,7 @@ spec:
   template:
     metadata:
       annotations:
-        hyperspike.io/haproxy-config-hash: bbcb7f1337256cad
+        hyperspike.io/haproxy-config-version: "102"
       labels:
         app.kubernetes.io/component: valkey-haproxy
         app.kubernetes.io/instance: vk

@@ -161,8 +161,8 @@ func objects(t *testing.T, vk *hyperv1.Valkey, c goldenCase) []any {
 		haproxy := HAProxyConfigSecret(vk, "sentinel-pw")
 		cfg := &globalcfg.Config{ValkeyImage: "valkey:default", SidecarImage: "sidecar:default"}
 		out = append(out, SentinelService(vk), SentinelHeadlessService(vk), conf,
-			SentinelStatefulSet(vk, cfg, SecretHash(conf)),
-			SentinelPodDisruptionBudget(vk), ReplicasService(vk), haproxy, HAProxyDeployment(vk, SecretHash(haproxy)),
+			SentinelStatefulSet(vk, cfg, "101"),
+			SentinelPodDisruptionBudget(vk), ReplicasService(vk), haproxy, HAProxyDeployment(vk, "102"),
 			HAProxyPodDisruptionBudget(vk), SentinelMetricsService(vk), HAProxyMetricsService(vk),
 			SentinelStateConfigMap(vk, ServerHost(vk, 1)))
 	}

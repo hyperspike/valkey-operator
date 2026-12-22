@@ -1,6 +1,8 @@
 package resources
 
 import (
+	"bytes"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -119,11 +121,11 @@ func TestSentinelConfig(t *testing.T) {
 			}
 		})
 	}
-	// A password change restarts the Sentinels: their template carries the
-	// config's hash.
+	// A password change restarts the Sentinels: it changes the Secret,
+	// whose resourceVersion their template carries.
 	vk := sentinelValkey(false, false)
-	if SecretHash(SentinelConfigSecret(vk, "a", "", "s", "e")) == SecretHash(SentinelConfigSecret(vk, "b", "", "s", "e")) {
-		t.Error("the config hash does not change with the password")
+	if maps.EqualFunc(SentinelConfigSecret(vk, "a", "", "s", "e").Data, SentinelConfigSecret(vk, "b", "", "s", "e").Data, bytes.Equal) {
+		t.Error("the config does not change with the password")
 	}
 	// While a rotation is under way, the Sentinels take both passwords, as
 	// the servers do.
@@ -135,8 +137,8 @@ func TestSentinelConfig(t *testing.T) {
 	// restarts them too: sentinel.sh writes it in the monitor line at start.
 	five := vk.DeepCopy()
 	five.Spec.Sentinel.Replicas = ptr.To[int32](5)
-	if SecretHash(SentinelConfigSecret(vk, "a", "", "s", "e")) == SecretHash(SentinelConfigSecret(five, "a", "", "s", "e")) {
-		t.Error("the config hash does not change with the quorum")
+	if maps.EqualFunc(SentinelConfigSecret(vk, "a", "", "s", "e").Data, SentinelConfigSecret(five, "a", "", "s", "e").Data, bytes.Equal) {
+		t.Error("the config does not change with the quorum")
 	}
 	if q := string(SentinelConfigSecret(five, "a", "", "s", "e").Data["quorum"]); q != "3" {
 		t.Errorf("quorum = %q, want 3", q)
@@ -204,8 +206,8 @@ func TestSentinelWorkloads(t *testing.T) {
 		t.Errorf("sentinel selector = %v", sts.Spec.Selector.MatchLabels)
 	}
 	c := sts.Spec.Template.Spec.Containers[0]
-	if c.Image != "valkey:test" || sts.Spec.Template.Annotations[SentinelConfigHashAnnotation] != "h1" {
-		t.Errorf("sentinel image %q, hash %q", c.Image, sts.Spec.Template.Annotations[SentinelConfigHashAnnotation])
+	if c.Image != "valkey:test" || sts.Spec.Template.Annotations[SentinelConfigVersionAnnotation] != "h1" {
+		t.Errorf("sentinel image %q, hash %q", c.Image, sts.Spec.Template.Annotations[SentinelConfigVersionAnnotation])
 	}
 	if !hasEnv(c.Env, "SENTINEL_ID_SALT", "uid-1") || !hasEnv(c.Env, "VALKEY_TLS_ENABLED", "yes") {
 		t.Errorf("sentinel env = %v", c.Env)

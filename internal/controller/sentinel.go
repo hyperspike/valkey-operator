@@ -31,6 +31,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -100,17 +101,25 @@ func (r *ValkeyReconciler) upsertSentinel(ctx context.Context, valkey *hyperv1.V
 	if err != nil {
 		return err
 	}
-	conf := resources.SentinelConfigSecret(valkey, pw.password, pw.previous, pw.sentinel, pw.exporter)
-	haproxy := resources.HAProxyConfigSecret(valkey, pw.sentinel)
+	// The Sentinels and HAProxy read their config Secrets only when they
+	// start: each Secret goes first, and its resourceVersion on the pod
+	// template restarts them when it changes.
+	confVersion, err := r.applyConfigSecret(ctx, valkey,
+		resources.SentinelConfigSecret(valkey, pw.password, pw.previous, pw.sentinel, pw.exporter))
+	if err != nil {
+		return err
+	}
+	haproxyVersion, err := r.applyConfigSecret(ctx, valkey, resources.HAProxyConfigSecret(valkey, pw.sentinel))
+	if err != nil {
+		return err
+	}
 	objs := []client.Object{
 		resources.SentinelService(valkey),
 		resources.SentinelHeadlessService(valkey),
-		conf,
-		resources.SentinelStatefulSet(valkey, r.GlobalConfig, resources.SecretHash(conf)),
+		resources.SentinelStatefulSet(valkey, r.GlobalConfig, confVersion),
 		resources.SentinelPodDisruptionBudget(valkey),
 		resources.ReplicasService(valkey),
-		haproxy,
-		resources.HAProxyDeployment(valkey, resources.SecretHash(haproxy)),
+		resources.HAProxyDeployment(valkey, haproxyVersion),
 		resources.HAProxyPodDisruptionBudget(valkey),
 	}
 	if valkey.Spec.ServiceMonitor {
@@ -123,6 +132,21 @@ func (r *ValkeyReconciler) upsertSentinel(ctx context.Context, valkey *hyperv1.V
 		}
 	}
 	return nil
+}
+
+// applyConfigSecret applies secret and returns its resourceVersion, which
+// changes only when the apply changed it.
+func (r *ValkeyReconciler) applyConfigSecret(ctx context.Context, valkey *hyperv1.Valkey, secret *corev1.Secret) (string, error) {
+	if _, err := r.applyChild(ctx, valkey, secret); err != nil {
+		return "", err
+	}
+	// The Secrets are uncached, so this reads the version just applied.
+	applied := &metav1.PartialObjectMetadata{}
+	applied.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Secret"))
+	if err := r.Get(ctx, client.ObjectKeyFromObject(secret), applied); err != nil {
+		return "", fmt.Errorf("reading %s back: %w", secret.Name, err)
+	}
+	return applied.GetResourceVersion(), nil
 }
 
 // recordSentinelPrimary writes host, a ServerHost, to the state ConfigMap as

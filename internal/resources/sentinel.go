@@ -18,10 +18,8 @@ package resources
 
 import (
 	"crypto/sha1" // #nosec G505 -- a Sentinel ID is 40 hex digits, not a secret
-	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
@@ -87,11 +85,13 @@ const (
 	// restarting them.
 	SentinelEnvKey = "sentinel.env"
 
-	// SentinelConfigHashAnnotation is the hash of the Sentinels' config
-	// Secret on their pod template: a change restarts them on it.
-	SentinelConfigHashAnnotation = "hyperspike.io/sentinel-config-hash"
-	// HAProxyConfigHashAnnotation is the same for HAProxy.
-	HAProxyConfigHashAnnotation = "hyperspike.io/haproxy-config-hash"
+	// SentinelConfigVersionAnnotation is the resourceVersion of the
+	// Sentinels' config Secret on their pod template: a change to the
+	// Secret restarts them on it. Not a hash of it, which would put a
+	// digest of its passwords where anyone who can read pods sees it.
+	SentinelConfigVersionAnnotation = "hyperspike.io/sentinel-config-version"
+	// HAProxyConfigVersionAnnotation is the same for HAProxy.
+	HAProxyConfigVersionAnnotation = "hyperspike.io/haproxy-config-version"
 
 	// haproxyUID is the haproxy user of the official image.
 	haproxyUID int64 = 99
@@ -340,19 +340,6 @@ func SentinelConfigSecret(valkey *hyperv1.Valkey, password, previous, sentinelPa
 	}
 }
 
-// SecretHash is a short hash of a Secret's data, for the pod template of a
-// workload that only reads it at start.
-func SecretHash(secret *corev1.Secret) string {
-	h := sha256.New()
-	for _, k := range slices.Sorted(maps.Keys(secret.Data)) {
-		h.Write([]byte(k))
-		h.Write([]byte{0})
-		h.Write(secret.Data[k])
-		h.Write([]byte{0})
-	}
-	return hex.EncodeToString(h.Sum(nil))[:16]
-}
-
 // sentinelAuthEnv are the variables the servers' and Sentinels' scripts log in
 // to the others with, and the TLS files they use.
 func sentinelAuthEnv(valkey *hyperv1.Valkey) []corev1.EnvVar {
@@ -444,9 +431,10 @@ func componentSecurityContext(valkey *hyperv1.Valkey, uid *int64) *corev1.Securi
 	return sc
 }
 
-// SentinelStatefulSet runs the Sentinels. configHash is SecretHash of
-// SentinelConfigSecret: they read it only when they start.
-func SentinelStatefulSet(valkey *hyperv1.Valkey, cfg *globalcfg.Config, configHash string) *appsv1.StatefulSet {
+// SentinelStatefulSet runs the Sentinels. configVersion is the
+// resourceVersion of SentinelConfigSecret as applied: they read it only when
+// they start.
+func SentinelStatefulSet(valkey *hyperv1.Valkey, cfg *globalcfg.Config, configVersion string) *appsv1.StatefulSet {
 	valkey = valkey.DeepCopy()
 	selector := ComponentSelector(valkey, ValkeySentinel)
 	env := make([]corev1.EnvVar, 0, 9)
@@ -530,7 +518,7 @@ func SentinelStatefulSet(valkey *hyperv1.Valkey, cfg *globalcfg.Config, configHa
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels:      componentLabels(valkey, ValkeySentinel),
-					Annotations: map[string]string{SentinelConfigHashAnnotation: configHash},
+					Annotations: map[string]string{SentinelConfigVersionAnnotation: configVersion},
 				},
 				Spec: corev1.PodSpec{
 					ServiceAccountName:           valkey.Name,
@@ -832,10 +820,10 @@ backend primary
 	}
 }
 
-// HAProxyDeployment runs HAProxy. configHash is SecretHash of
-// HAProxyConfigSecret: HAProxy reads it only when it starts. A pod is
-// Ready while it has a primary to send clients to.
-func HAProxyDeployment(valkey *hyperv1.Valkey, configHash string) *appsv1.Deployment {
+// HAProxyDeployment runs HAProxy. configVersion is the resourceVersion of
+// HAProxyConfigSecret as applied: HAProxy reads it only when it starts. A
+// pod is Ready while it has a primary to send clients to.
+func HAProxyDeployment(valkey *hyperv1.Valkey, configVersion string) *appsv1.Deployment {
 	valkey = valkey.DeepCopy()
 	selector := ComponentSelector(valkey, ValkeyHAProxy)
 	mounts := []corev1.VolumeMount{{Name: "haproxy-conf", MountPath: haproxyConfigDir, ReadOnly: true}}
@@ -872,7 +860,7 @@ func HAProxyDeployment(valkey *hyperv1.Valkey, configHash string) *appsv1.Deploy
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels:      componentLabels(valkey, ValkeyHAProxy),
-					Annotations: map[string]string{HAProxyConfigHashAnnotation: configHash},
+					Annotations: map[string]string{HAProxyConfigVersionAnnotation: configVersion},
 				},
 				Spec: corev1.PodSpec{
 					AutomountServiceAccountToken: ptr.To(false),
