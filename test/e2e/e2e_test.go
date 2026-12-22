@@ -1203,8 +1203,15 @@ spec:
 				g.Expect(to).To(HavePrefix(haName + "-"))
 			}, 3*time.Minute, 2*time.Second).Should(Succeed())
 			// A failover the Sentinels make while the pods all stay up
-			// reaches status.nodes at the operator's next look.
-			Eventually(primary, 2*time.Minute, 2*time.Second).Should(Equal(to))
+			// raises no Kubernetes event, so it reaches status.nodes only at
+			// the operator's next look: the periodic one is nodeStatusRefresh
+			// (5m) away, so poke the Valkey for one.
+			Eventually(func() string {
+				_, err := kubectl("annotate", "valkey", haName, "--overwrite",
+					fmt.Sprintf("e2e.hyperspike.io/poke=%d", time.Now().UnixNano()))
+				Expect(err).NotTo(HaveOccurred())
+				return primary()
+			}, 2*time.Minute, 5*time.Second).Should(Equal(to))
 			waitForReady(haName, 3)
 			expectNodeStatus(haName, 1, 2, true)
 			Expect(primary()).To(Equal(to))
