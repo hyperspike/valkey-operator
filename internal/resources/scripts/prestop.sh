@@ -72,7 +72,13 @@ if [ "$VALKEY_SENTINEL" = "yes" ]; then
     if [ "$VALKEY_TLS_ENABLED" = "yes" ]; then
       set -- --tls --cacert "$VALKEY_TLS_CA_FILE" --cert "$VALKEY_TLS_CERT_FILE" --key "$VALKEY_TLS_KEY_FILE" "$@"
     fi
-    out=$(REDISCLI_AUTH="$VALKEY_SENTINEL_PASSWORD" timeout -s 15 5 valkey-cli "$@" 2>&1 | tr -d '\r')
+    # With anonymousAuth there is no password: an empty REDISCLI_AUTH
+    # would send AUTH "", which a Sentinel without one refuses.
+    out=$(
+      unset REDISCLI_AUTH
+      if [ -n "$VALKEY_SENTINEL_PASSWORD" ]; then export REDISCLI_AUTH="$VALKEY_SENTINEL_PASSWORD"; fi
+      timeout -s 15 5 valkey-cli "$@" 2>&1 | tr -d '\r'
+    )
     # INPROG: a failover is under way already.
     if [ "$out" = "OK" ] || echo "$out" | grep -q INPROG; then
       echo "asked $s to fail this primary over"

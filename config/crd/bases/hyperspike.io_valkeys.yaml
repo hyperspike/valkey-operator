@@ -2160,7 +2160,8 @@ spec:
                   quorum:
                     description: |-
                       Quorum is how many Sentinels must find the primary down before a
-                      failover is attempted. Defaults to a majority of replicas.
+                      failover is attempted. Defaults to a majority of replicas. Changing
+                      it rolls the Sentinels.
                     format: int32
                     minimum: 1
                     type: integer
@@ -2169,7 +2170,8 @@ spec:
                     description: |-
                       Replicas is the number of Sentinels. A failover needs a majority of
                       them to agree, so run an odd number, on as many Kubernetes nodes.
-                      Changing it rolls the Sentinels.
+                      Changing it adds or removes Sentinels, and rolls them when it moves
+                      the default quorum.
                     format: int32
                     minimum: 1
                     type: integer

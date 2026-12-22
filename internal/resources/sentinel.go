@@ -274,10 +274,13 @@ func metricsEnabled(valkey *hyperv1.Valkey) bool {
 // lines sentinel.sh adds for each pod: sentinel.conf has the settings that
 // come before the primary is named, monitor.conf the ones about it, which
 // Sentinel only reads after it. The Sentinels take clients' AUTH with
-// password, the Valkey's own, and the other Sentinels' and HAProxy's as
-// _sentinel, which they log in to the servers as too. With metrics, the
-// exporter beside each Sentinel reads it as _exporter, with exporterPassword.
-func SentinelConfigSecret(valkey *hyperv1.Valkey, password, sentinelPassword, exporterPassword string) *corev1.Secret {
+// password, the Valkey's own, and previous too while a rotation is under way
+// (as the servers do, until every pod has restarted), and the other
+// Sentinels' and HAProxy's as _sentinel, which they log in to the servers as
+// too. With metrics, the exporter beside each Sentinel reads it as
+// _exporter, with exporterPassword. quorum holds the quorum sentinel.sh
+// writes into the monitor line, so that a change to it rolls the Sentinels.
+func SentinelConfigSecret(valkey *hyperv1.Valkey, password, previous, sentinelPassword, exporterPassword string) *corev1.Secret {
 	var conf strings.Builder
 	conf.WriteString("bind * -::*\n")
 	conf.WriteString("protected-mode no\n")
@@ -298,7 +301,11 @@ func SentinelConfigSecret(valkey *hyperv1.Valkey, password, sentinelPassword, ex
 	conf.WriteString("sentinel announce-hostnames yes\n")
 	fmt.Fprintf(&conf, "sentinel announce-port %d\n", SentinelPort)
 	if !valkey.Spec.AnonymousAuth {
-		conf.WriteString("requirepass " + quoteConfValue(password) + "\n")
+		defaultUser := "user default on " + PasswordHash(password)
+		if previous != "" && previous != password {
+			defaultUser += " " + PasswordHash(previous)
+		}
+		conf.WriteString(defaultUser + " ~* &* +@all\n")
 		conf.WriteString("user " + SentinelUser + " on " + PasswordHash(sentinelPassword) + " ~* &* +@all\n")
 		conf.WriteString("sentinel sentinel-user " + SentinelUser + "\n")
 		conf.WriteString("sentinel sentinel-pass " + quoteConfValue(sentinelPassword) + "\n")
@@ -328,6 +335,7 @@ func SentinelConfigSecret(valkey *hyperv1.Valkey, password, sentinelPassword, ex
 		Data: map[string][]byte{
 			"sentinel.conf": []byte(conf.String()),
 			"monitor.conf":  []byte(mon.String()),
+			"quorum":        []byte(fmt.Sprint(SentinelQuorum(valkey))),
 		},
 	}
 }
@@ -488,6 +496,17 @@ func SentinelStatefulSet(valkey *hyperv1.Valkey, cfg *globalcfg.Config, configHa
 		Ports: []corev1.ContainerPort{{
 			Name: SentinelPortName, ContainerPort: SentinelPort, Protocol: corev1.ProtocolTCP,
 		}},
+		// sentinel.sh waits up to 120s for the primary's name to resolve
+		// before the Sentinel listens: the startup probe covers that, so
+		// the liveness probe doesn't restart it while it waits.
+		StartupProbe: &corev1.Probe{
+			PeriodSeconds:    5,
+			TimeoutSeconds:   5,
+			FailureThreshold: 30,
+			ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{
+				Command: []string{"sh", "-c", "/scripts/sentinel_ping.sh 3"},
+			}},
+		},
 		LivenessProbe:   probe(15),
 		ReadinessProbe:  probe(5),
 		Resources:       sentinelResources(valkey),
@@ -769,7 +788,7 @@ backend primary
   tcp-check expect string role:master
   tcp-check send "QUIT\r\n"
   tcp-check expect string +OK
-  default-server check inter 1s fall 1 rise 1 resolvers k8s init-addr none on-marked-down shutdown-sessions` + ssl + "\n")
+  default-server check inter 1s fall 2 rise 1 resolvers k8s init-addr none on-marked-down shutdown-sessions` + ssl + "\n")
 	quorum := SentinelQuorum(valkey)
 	pods := int(PodCount(valkey))
 	for i := range pods {
@@ -786,7 +805,7 @@ backend primary
   tcp-check expect rstring "role:slave[^#]*master_link_status:up"
   tcp-check send "QUIT\r\n"
   tcp-check expect string +OK
-  default-server check inter 2s fall 1 rise 2 resolvers k8s init-addr none on-marked-down shutdown-sessions` + ssl + "\n")
+  default-server check inter 2s fall 2 rise 2 resolvers k8s init-addr none on-marked-down shutdown-sessions` + ssl + "\n")
 	for i := range pods {
 		fmt.Fprintf(&b, "  server R%d %s:%d\n", i, ServerHost(valkey, i), ValkeyPort)
 	}

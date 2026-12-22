@@ -67,6 +67,9 @@ func (r *ValkeyReconciler) sentinelPhase(ctx context.Context, s *scope) (ctrl.Re
 type sentinelSecrets struct {
 	// password is the Valkey's, which the Sentinels take from clients.
 	password string
+	// previous is the Valkey's previous password while a rotation is
+	// under way, which the Sentinels accept as long as the servers do.
+	previous string
 	// sentinel is _sentinel's, which the Sentinels and HAProxy log in as.
 	sentinel string
 	// exporter is _exporter's, which the exporter beside each Sentinel
@@ -89,7 +92,7 @@ func (r *ValkeyReconciler) sentinelPasswords(ctx context.Context, valkey *hyperv
 	if err != nil {
 		return sentinelSecrets{}, err
 	}
-	return sentinelSecrets{password: password, sentinel: st.internal.Sentinel, exporter: st.internal.Exporter}, nil
+	return sentinelSecrets{password: password, previous: st.previous, sentinel: st.internal.Sentinel, exporter: st.internal.Exporter}, nil
 }
 
 func (r *ValkeyReconciler) upsertSentinel(ctx context.Context, valkey *hyperv1.Valkey) error {
@@ -97,7 +100,7 @@ func (r *ValkeyReconciler) upsertSentinel(ctx context.Context, valkey *hyperv1.V
 	if err != nil {
 		return err
 	}
-	conf := resources.SentinelConfigSecret(valkey, pw.password, pw.sentinel, pw.exporter)
+	conf := resources.SentinelConfigSecret(valkey, pw.password, pw.previous, pw.sentinel, pw.exporter)
 	haproxy := resources.HAProxyConfigSecret(valkey, pw.sentinel)
 	objs := []client.Object{
 		resources.SentinelService(valkey),

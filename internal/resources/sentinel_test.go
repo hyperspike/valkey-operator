@@ -85,18 +85,18 @@ func TestSentinelConfig(t *testing.T) {
 		want, absent   []string
 	}{
 		{name: "auth", want: []string{
-			"port 26379\n", `requirepass "pw"`, "user _sentinel on " + PasswordHash("spw") + " ",
+			"port 26379\n", "user default on " + PasswordHash("pw") + " ~* &* +@all\n", "user _sentinel on " + PasswordHash("spw") + " ",
 			"sentinel sentinel-user _sentinel\n", `sentinel sentinel-pass "spw"`,
 			"sentinel resolve-hostnames yes\n", "sentinel announce-hostnames yes\n",
 		}, absent: []string{"tls-port"}},
-		{name: "anonymous", anonymous: true, absent: []string{"requirepass", "user _sentinel", "sentinel-pass"}},
+		{name: "anonymous", anonymous: true, absent: []string{"user default", "user _sentinel", "sentinel-pass"}},
 		{name: "tls", tls: true, want: []string{
 			"port 0\ntls-port 26379\n", "tls-replication yes\n", "tls-auth-clients no\n", "tls-ca-cert-file /etc/valkey/certs/ca.crt\n",
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			vk := sentinelValkey(tc.tls, tc.anonymous)
-			sec := SentinelConfigSecret(vk, "pw", "spw", "epw")
+			sec := SentinelConfigSecret(vk, "pw", "", "spw", "epw")
 			conf, mon := string(sec.Data["sentinel.conf"]), string(sec.Data["monitor.conf"])
 			for _, w := range tc.want {
 				if !strings.Contains(conf, w) {
@@ -122,8 +122,24 @@ func TestSentinelConfig(t *testing.T) {
 	// A password change restarts the Sentinels: their template carries the
 	// config's hash.
 	vk := sentinelValkey(false, false)
-	if SecretHash(SentinelConfigSecret(vk, "a", "s", "e")) == SecretHash(SentinelConfigSecret(vk, "b", "s", "e")) {
+	if SecretHash(SentinelConfigSecret(vk, "a", "", "s", "e")) == SecretHash(SentinelConfigSecret(vk, "b", "", "s", "e")) {
 		t.Error("the config hash does not change with the password")
+	}
+	// While a rotation is under way, the Sentinels take both passwords, as
+	// the servers do.
+	conf := string(SentinelConfigSecret(vk, "new", "old", "s", "e").Data["sentinel.conf"])
+	if !strings.Contains(conf, "user default on "+PasswordHash("new")+" "+PasswordHash("old")+" ~* &* +@all\n") {
+		t.Errorf("sentinel.conf does not take the previous password:\n%s", conf)
+	}
+	// A change to the quorum, here by a change to the Sentinels' count,
+	// restarts them too: sentinel.sh writes it in the monitor line at start.
+	five := vk.DeepCopy()
+	five.Spec.Sentinel.Replicas = ptr.To[int32](5)
+	if SecretHash(SentinelConfigSecret(vk, "a", "", "s", "e")) == SecretHash(SentinelConfigSecret(five, "a", "", "s", "e")) {
+		t.Error("the config hash does not change with the quorum")
+	}
+	if q := string(SentinelConfigSecret(five, "a", "", "s", "e").Data["quorum"]); q != "3" {
+		t.Errorf("quorum = %q, want 3", q)
 	}
 }
 
@@ -298,7 +314,7 @@ func TestSentinelMetrics(t *testing.T) {
 		if n := len(SentinelStatefulSet(vk, cfg, "h").Spec.Template.Spec.Containers); n != 1 {
 			t.Fatalf("without metrics, %d containers", n)
 		}
-		if strings.Contains(string(SentinelConfigSecret(vk, "pw", "spw", "epw").Data["sentinel.conf"]), ExporterUser) {
+		if strings.Contains(string(SentinelConfigSecret(vk, "pw", "", "spw", "epw").Data["sentinel.conf"]), ExporterUser) {
 			t.Error("without metrics, the Sentinels have an exporter user")
 		}
 		if strings.Contains(string(HAProxyConfigSecret(vk, "spw").Data["haproxy.cfg"]), "prometheus-exporter") {
@@ -326,7 +342,7 @@ func TestSentinelMetrics(t *testing.T) {
 		if !hasEnv(containers[1].Env, "REDIS_USER", ExporterUser) {
 			t.Error("the exporter does not read as _exporter")
 		}
-		conf := string(SentinelConfigSecret(vk, "pw", "spw", "epw").Data["sentinel.conf"])
+		conf := string(SentinelConfigSecret(vk, "pw", "", "spw", "epw").Data["sentinel.conf"])
 		want := "user " + ExporterUser + " on " + PasswordHash("epw") + " " + strings.Join(SentinelExporterRules, " ") + "\n"
 		if !strings.Contains(conf, want) {
 			t.Errorf("sentinel.conf has no %q:\n%s", want, conf)

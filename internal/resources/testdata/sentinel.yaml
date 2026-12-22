@@ -3,10 +3,10 @@
 data:
   ping_liveness_local.sh: (987 bytes)
   ping_readiness_local.sh: (4007 bytes)
-  prestop.sh: (11432 bytes)
-  replication.sh: (5277 bytes)
+  prestop.sh: (11665 bytes)
+  replication.sh: (5431 bytes)
   sentinel.env: (649 bytes)
-  sentinel.sh: (3166 bytes)
+  sentinel.sh: (3713 bytes)
   sentinel_ping.sh: (664 bytes)
   start.sh: (11629 bytes)
   valkey.conf: |
@@ -642,6 +642,7 @@ stringData:
     sentinel down-after-milliseconds mymaster 10000
     sentinel failover-timeout mymaster 180000
     sentinel parallel-syncs mymaster 1
+  quorum: "2"
   sentinel.conf: |
     bind * -::*
     protected-mode no
@@ -657,7 +658,7 @@ stringData:
     sentinel resolve-hostnames yes
     sentinel announce-hostnames yes
     sentinel announce-port 26379
-    requirepass "pw"
+    user default on #30c952fab122c3f9759f02a6d95c3758b246b4fee239957b2d4fee46e26170c4 ~* &* +@all
     user _sentinel on #b6037ea2bed11b6e95481611822c0ba38acb38a5b8879d3cd4991d2ed659d26d ~* &* +@all
     sentinel sentinel-user _sentinel
     sentinel sentinel-pass "sentinel-pw"
@@ -685,7 +686,7 @@ spec:
   template:
     metadata:
       annotations:
-        hyperspike.io/sentinel-config-hash: 499b941656e98aa1
+        hyperspike.io/sentinel-config-hash: c4871e99fd519bac
       labels:
         app.kubernetes.io/component: valkey-sentinel
         app.kubernetes.io/instance: vk
@@ -778,6 +779,15 @@ spec:
           seLinuxOptions: {}
           seccompProfile:
             type: RuntimeDefault
+        startupProbe:
+          exec:
+            command:
+            - sh
+            - -c
+            - /scripts/sentinel_ping.sh 3
+          failureThreshold: 30
+          periodSeconds: 5
+          timeoutSeconds: 5
         volumeMounts:
         - mountPath: /scripts
           name: scripts
@@ -998,7 +1008,7 @@ stringData:
       tcp-check expect string role:master
       tcp-check send "QUIT\r\n"
       tcp-check expect string +OK
-      default-server check inter 1s fall 1 rise 1 resolvers k8s init-addr none on-marked-down shutdown-sessions check-ssl verify required ca-file /etc/valkey/certs/ca.crt
+      default-server check inter 1s fall 2 rise 1 resolvers k8s init-addr none on-marked-down shutdown-sessions check-ssl verify required ca-file /etc/valkey/certs/ca.crt
       use-server S0 if { srv_is_up(S0) } { nbsrv(named_0) ge 2 }
       use-server S1 if { srv_is_up(S1) } { nbsrv(named_1) ge 2 }
       use-server S2 if { srv_is_up(S2) } { nbsrv(named_2) ge 2 }
@@ -1016,7 +1026,7 @@ stringData:
       tcp-check expect rstring "role:slave[^#]*master_link_status:up"
       tcp-check send "QUIT\r\n"
       tcp-check expect string +OK
-      default-server check inter 2s fall 1 rise 2 resolvers k8s init-addr none on-marked-down shutdown-sessions check-ssl verify required ca-file /etc/valkey/certs/ca.crt
+      default-server check inter 2s fall 2 rise 2 resolvers k8s init-addr none on-marked-down shutdown-sessions check-ssl verify required ca-file /etc/valkey/certs/ca.crt
       server R0 vk-0.vk-headless.ns.svc.cluster.local:6379
       server R1 vk-1.vk-headless.ns.svc.cluster.local:6379
       server R2 vk-2.vk-headless.ns.svc.cluster.local:6379
@@ -1081,7 +1091,7 @@ spec:
   template:
     metadata:
       annotations:
-        hyperspike.io/haproxy-config-hash: 4ad2413d8faa3cc1
+        hyperspike.io/haproxy-config-hash: bbcb7f1337256cad
       labels:
         app.kubernetes.io/component: valkey-haproxy
         app.kubernetes.io/instance: vk

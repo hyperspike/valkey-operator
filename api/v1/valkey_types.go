@@ -378,14 +378,16 @@ type ValkeySpec struct {
 type SentinelSpec struct {
 	// Replicas is the number of Sentinels. A failover needs a majority of
 	// them to agree, so run an odd number, on as many Kubernetes nodes.
-	// Changing it rolls the Sentinels.
+	// Changing it adds or removes Sentinels, and rolls them when it moves
+	// the default quorum.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:default:=3
 	// +optional
 	Replicas *int32 `json:"replicas,omitempty"`
 
 	// Quorum is how many Sentinels must find the primary down before a
-	// failover is attempted. Defaults to a majority of replicas.
+	// failover is attempted. Defaults to a majority of replicas. Changing
+	// it rolls the Sentinels.
 	// +kubebuilder:validation:Minimum=1
 	// +optional
 	Quorum *int32 `json:"quorum,omitempty"`

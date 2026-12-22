@@ -96,8 +96,11 @@ The servers are replaced one at a time, as a cluster's are (see
 [Rollouts](rollouts.md)): only while every replica is in sync, and the
 primary last, once the Sentinels have failed it over to a replica. The
 Sentinels and HAProxy are replaced by their StatefulSet and Deployment, one
-pod at a time. A new password, or a change to `quorum`,
-`downAfterMilliseconds` or `failoverTimeout`, restarts the Sentinels on it.
+pod at a time. A new password, or a change to `quorum` (or to `replicas`,
+while `quorum` is left to its default), `downAfterMilliseconds` or
+`failoverTimeout`, restarts the Sentinels on it. While a password rotation
+is under way the Sentinels, like the servers, take the previous password
+too.
 
 ## Hibernation
 

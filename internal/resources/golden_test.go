@@ -157,7 +157,7 @@ func objects(t *testing.T, vk *hyperv1.Valkey, c goldenCase) []any {
 		out = append(out, SurgeService(vk), SurgeStatefulSet(vk, &sts.Spec.Template, 3))
 	}
 	if Sentinel(vk) {
-		conf := SentinelConfigSecret(vk, "pw", "sentinel-pw", "exporter-pw")
+		conf := SentinelConfigSecret(vk, "pw", "", "sentinel-pw", "exporter-pw")
 		haproxy := HAProxyConfigSecret(vk, "sentinel-pw")
 		cfg := &globalcfg.Config{ValkeyImage: "valkey:default", SidecarImage: "sidecar:default"}
 		out = append(out, SentinelService(vk), SentinelHeadlessService(vk), conf,

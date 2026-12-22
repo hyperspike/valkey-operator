@@ -60,12 +60,14 @@ cli() {
   timeout -s 15 2 valkey-cli "$@" 2>/dev/null | tr -d '\r'
 }
 
-# named prints the server most of the Sentinels that answer name the
-# primary, or nothing.
+# named prints the server at least a quorum of the Sentinels name the
+# primary, or nothing: fewer, a Sentinel cut off from the rest, say, may
+# name one the others have since failed over.
 named() {
   for s in $VALKEY_SENTINEL_HOSTS; do
     cli "$s" "$sport" SENTINEL get-master-addr-by-name "$VALKEY_SENTINEL_MASTER" | head -n 1
-  done | awk 'NF == 1 && /\./' | sort | uniq -c | sort -rn | awk 'NR == 1 { print $2 }'
+  done | awk 'NF == 1 && /\./' | sort | uniq -c | sort -rn |
+    awk -v need="${VALKEY_SENTINEL_QUORUM:-1}" 'NR == 1 && $1 >= need { print $2 }'
 }
 
 # replicas prints how many replicas of the primary the Sentinels list.
