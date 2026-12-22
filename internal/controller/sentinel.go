@@ -62,43 +62,59 @@ func (r *ValkeyReconciler) sentinelPhase(ctx context.Context, s *scope) (ctrl.Re
 	return ctrl.Result{}, nil
 }
 
-// sentinelPasswords are the Valkey's password, which the Sentinels take
-// from clients, and _sentinel's. Both are "" with anonymousAuth.
-func (r *ValkeyReconciler) sentinelPasswords(ctx context.Context, valkey *hyperv1.Valkey) (string, string, error) {
+// sentinelSecrets are the passwords the Sentinels and HAProxy are written
+// with, all "" with anonymousAuth.
+type sentinelSecrets struct {
+	// password is the Valkey's, which the Sentinels take from clients.
+	password string
+	// sentinel is _sentinel's, which the Sentinels and HAProxy log in as.
+	sentinel string
+	// exporter is _exporter's, which the exporter beside each Sentinel
+	// reads it as.
+	exporter string
+}
+
+func (r *ValkeyReconciler) sentinelPasswords(ctx context.Context, valkey *hyperv1.Valkey) (sentinelSecrets, error) {
 	if valkey.Spec.AnonymousAuth {
-		return "", "", nil
+		return sentinelSecrets{}, nil
 	}
 	st, err := r.readAuthConf(ctx, valkey)
 	if err != nil {
-		return "", "", err
+		return sentinelSecrets{}, err
 	}
 	if st.internal.Sentinel == "" {
-		return "", "", notReadyf("the %s user has no password yet", resources.SentinelUser)
+		return sentinelSecrets{}, notReadyf("the %s user has no password yet", resources.SentinelUser)
 	}
 	password, err := r.GetPassword(ctx, valkey)
 	if err != nil {
-		return "", "", err
+		return sentinelSecrets{}, err
 	}
-	return password, st.internal.Sentinel, nil
+	return sentinelSecrets{password: password, sentinel: st.internal.Sentinel, exporter: st.internal.Exporter}, nil
 }
 
 func (r *ValkeyReconciler) upsertSentinel(ctx context.Context, valkey *hyperv1.Valkey) error {
-	password, sentinelPassword, err := r.sentinelPasswords(ctx, valkey)
+	pw, err := r.sentinelPasswords(ctx, valkey)
 	if err != nil {
 		return err
 	}
-	conf := resources.SentinelConfigSecret(valkey, password, sentinelPassword)
-	haproxy := resources.HAProxyConfigSecret(valkey, sentinelPassword)
-	for _, obj := range []client.Object{
+	conf := resources.SentinelConfigSecret(valkey, pw.password, pw.sentinel, pw.exporter)
+	haproxy := resources.HAProxyConfigSecret(valkey, pw.sentinel)
+	objs := []client.Object{
 		resources.SentinelService(valkey),
 		resources.SentinelHeadlessService(valkey),
 		conf,
 		resources.SentinelStatefulSet(valkey, r.GlobalConfig, resources.SecretHash(conf)),
 		resources.SentinelPodDisruptionBudget(valkey),
+		resources.ReplicasService(valkey),
 		haproxy,
 		resources.HAProxyDeployment(valkey, resources.SecretHash(haproxy)),
 		resources.HAProxyPodDisruptionBudget(valkey),
-	} {
+	}
+	if valkey.Spec.ServiceMonitor {
+		// The Valkey's ServiceMonitor selects them with the servers'.
+		objs = append(objs, resources.SentinelMetricsService(valkey), resources.HAProxyMetricsService(valkey))
+	}
+	for _, obj := range objs {
 		if _, err := r.applyChild(ctx, valkey, obj); err != nil {
 			return err
 		}
@@ -106,36 +122,100 @@ func (r *ValkeyReconciler) upsertSentinel(ctx context.Context, valkey *hyperv1.V
 	return nil
 }
 
-// hibernateSentinel stops the Sentinels and HAProxy of a hibernating
-// Valkey: with no server to watch, a Sentinel would only find it down.
-// sentinelPhase scales them up again once the Valkey wakes.
-func (r *ValkeyReconciler) hibernateSentinel(ctx context.Context, valkey *hyperv1.Valkey) error {
-	if !resources.Sentinel(valkey) {
+// recordSentinelPrimary writes host, a ServerHost, to the state ConfigMap as
+// the last known primary, unless it says so already.
+func (r *ValkeyReconciler) recordSentinelPrimary(ctx context.Context, valkey *hyperv1.Valkey, host string) error {
+	cm := &corev1.ConfigMap{}
+	err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: resources.SentinelStateName(valkey)}, cm)
+	if client.IgnoreNotFound(err) != nil {
+		return err
+	}
+	if err == nil && cm.Data[resources.SentinelStateKey] == host {
 		return nil
+	}
+	if _, err := r.applyChild(ctx, valkey, resources.SentinelStateConfigMap(valkey, host)); err != nil {
+		return fmt.Errorf("recording the primary: %w", err)
+	}
+	log.FromContext(ctx).Info("recorded the primary", "primary", host)
+	return nil
+}
+
+// hibernateSentinel stops the Sentinels and HAProxy of a hibernating
+// Valkey, before the servers, and returns how many Sentinel pods are still
+// running: the servers stop only once there are none. With a Sentinel up, a
+// primary stopping would be failed over (its preStop hook asks for it) to a
+// replica that stops too, and the primary could be any of them on waking.
+// Before they stop, the primary they name is recorded, which the servers
+// start from when they wake (see replication.sh). sentinelPhase scales the
+// Sentinels and HAProxy up again once the Valkey wakes.
+func (r *ValkeyReconciler) hibernateSentinel(ctx context.Context, valkey *hyperv1.Valkey) (int, error) {
+	if !resources.Sentinel(valkey) {
+		return 0, nil
 	}
 	key := types.NamespacedName{Namespace: valkey.Namespace, Name: resources.SentinelName(valkey)}
 	sts := &appsv1.StatefulSet{}
 	if err := r.Get(ctx, key, sts); client.IgnoreNotFound(err) != nil {
-		return err
+		return 0, err
 	} else if err == nil && ptr.Deref(sts.Spec.Replicas, 1) != 0 {
+		if err := r.recordNamedPrimary(ctx, valkey); err != nil {
+			return 0, err
+		}
 		patch := client.MergeFrom(sts.DeepCopy())
 		sts.Spec.Replicas = ptr.To[int32](0)
 		if err := r.Patch(ctx, sts, patch); err != nil {
-			return fmt.Errorf("stopping the Sentinels: %w", err)
+			return 0, fmt.Errorf("stopping the Sentinels: %w", err)
 		}
 	}
 	key.Name = resources.HAProxyName(valkey)
 	deploy := &appsv1.Deployment{}
 	if err := r.Get(ctx, key, deploy); client.IgnoreNotFound(err) != nil {
-		return err
+		return 0, err
 	} else if err == nil && ptr.Deref(deploy.Spec.Replicas, 1) != 0 {
 		patch := client.MergeFrom(deploy.DeepCopy())
 		deploy.Spec.Replicas = ptr.To[int32](0)
 		if err := r.Patch(ctx, deploy, patch); err != nil {
-			return fmt.Errorf("stopping HAProxy: %w", err)
+			return 0, fmt.Errorf("stopping HAProxy: %w", err)
 		}
 	}
+	list := &corev1.PodList{}
+	if err := r.List(ctx, list, client.InNamespace(valkey.Namespace),
+		client.MatchingLabels(resources.ComponentSelector(valkey, resources.ValkeySentinel))); err != nil {
+		return 0, fmt.Errorf("listing the Sentinels: %w", err)
+	}
+	return len(list.Items), nil
+}
+
+// recordNamedPrimary records the server a quorum of the Sentinels name as
+// the primary. When they don't agree, or don't answer, the record kept is
+// the one made while the Valkey was last healthy.
+func (r *ValkeyReconciler) recordNamedPrimary(ctx context.Context, valkey *hyperv1.Valkey) error {
+	views, err := r.observeSentinels(ctx, valkey)
+	if err != nil {
+		return err
+	}
+	defer closeSentinels(views)
+	named := map[string]int{}
+	for _, v := range views {
+		if v.err == nil && v.primary != "" {
+			named[v.primary]++
+		}
+	}
+	for host, n := range named {
+		if n >= int(resources.SentinelQuorum(valkey)) && slices.ContainsFunc(serverHosts(valkey), func(h string) bool { return h == host }) {
+			return r.recordSentinelPrimary(ctx, valkey, host)
+		}
+	}
+	log.FromContext(ctx).Info("no quorum of the Sentinels names a primary; keeping the recorded one", "named", named)
 	return nil
+}
+
+// serverHosts are every server's ServerHost.
+func serverHosts(valkey *hyperv1.Valkey) []string {
+	hosts := make([]string, resources.PodCount(valkey))
+	for i := range hosts {
+		hosts[i] = resources.ServerHost(valkey, i)
+	}
+	return hosts
 }
 
 // sentinelConn is what the operator asks of, and tells, one Sentinel.
@@ -194,11 +274,11 @@ func (r *ValkeyReconciler) dialSentinel(ctx context.Context, valkey *hyperv1.Val
 	}
 	opt.Username, opt.Password = "", ""
 	if !valkey.Spec.AnonymousAuth {
-		_, sentinelPassword, err := r.sentinelPasswords(ctx, valkey)
+		pw, err := r.sentinelPasswords(ctx, valkey)
 		if err != nil {
 			return nil, err
 		}
-		opt.Username, opt.Password = resources.SentinelUser, sentinelPassword
+		opt.Username, opt.Password = resources.SentinelUser, pw.sentinel
 	}
 	opt.InitAddress = []string{addr}
 	opt.ForceSingleClient = true
@@ -366,7 +446,9 @@ func (r *ValkeyReconciler) sentinelUnhealthy(ctx context.Context, valkey *hyperv
 	if deploy.Status.ReadyReplicas < 1 {
 		return "no HAProxy pod is Ready", nil
 	}
-	return "", nil
+	// Every server and Sentinel agrees: the one to start from if they all
+	// stop at once.
+	return "", r.recordSentinelPrimary(ctx, valkey, host)
 }
 
 // sentinelResetWait is how long after a Sentinel is reset the operator waits

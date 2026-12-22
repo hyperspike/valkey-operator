@@ -7,7 +7,9 @@
 # restarts asks them which server is the primary, the one most of those that
 # answer name, and starts as its replica, or as the primary if they name this
 # server. When no Sentinel answers (on the first start, or with every Sentinel
-# down), a server that says it is a primary is taken, else the first pod.
+# down), a server that says it is a primary is taken, else the one the
+# operator last recorded as the primary (STATE: on waking from hibernation,
+# the one that had every write), else the first pod.
 #
 # A primary whose container crashed (OOM, a kill) is restarted by the kubelet
 # within seconds, before the Sentinels find it down. Started at once, it would
@@ -29,6 +31,7 @@ HOLD=/tmp/valkey-holding
 RAN=/tmp/valkey-replication-ran
 CONF=/valkey/etc/valkey.conf
 ENV=/scripts/sentinel.env
+STATE=/sentinel/state/primary
 
 [ -r "$ENV" ] && . "$ENV"
 
@@ -77,6 +80,19 @@ replicas() {
   echo 0
 }
 
+# recorded prints the server the operator last recorded as the primary, if it
+# is still one of the servers, else the first pod.
+recorded() {
+  r=$(cat "$STATE" 2>/dev/null)
+  for h in $VALKEY_SERVER_HOSTS; do
+    if [ "$h" = "$r" ]; then
+      echo "$r"
+      return
+    fi
+  done
+  echo "$VALKEY_PRIMARY_DEFAULT"
+}
+
 # confval NAME DEFAULT prints NAME's last value in valkey.conf (extraConfig
 # comes after the defaults), unquoted.
 confval() {
@@ -94,7 +110,10 @@ if [ -z "$primary" ]; then
       break
     fi
   done
-  [ -n "$primary" ] || primary=$VALKEY_PRIMARY_DEFAULT
+  if [ -z "$primary" ]; then
+    by=record
+    primary=$(recorded)
+  fi
 fi
 
 aof=no

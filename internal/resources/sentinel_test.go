@@ -96,7 +96,7 @@ func TestSentinelConfig(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			vk := sentinelValkey(tc.tls, tc.anonymous)
-			sec := SentinelConfigSecret(vk, "pw", "spw")
+			sec := SentinelConfigSecret(vk, "pw", "spw", "epw")
 			conf, mon := string(sec.Data["sentinel.conf"]), string(sec.Data["monitor.conf"])
 			for _, w := range tc.want {
 				if !strings.Contains(conf, w) {
@@ -122,7 +122,7 @@ func TestSentinelConfig(t *testing.T) {
 	// A password change restarts the Sentinels: their template carries the
 	// config's hash.
 	vk := sentinelValkey(false, false)
-	if SecretHash(SentinelConfigSecret(vk, "a", "s")) == SecretHash(SentinelConfigSecret(vk, "b", "s")) {
+	if SecretHash(SentinelConfigSecret(vk, "a", "s", "e")) == SecretHash(SentinelConfigSecret(vk, "b", "s", "e")) {
 		t.Error("the config hash does not change with the password")
 	}
 }
@@ -287,4 +287,137 @@ func TestSentinelUser(t *testing.T) {
 
 func hasEnv(env []corev1.EnvVar, name, value string) bool {
 	return slices.ContainsFunc(env, func(e corev1.EnvVar) bool { return e.Name == name && e.Value == value })
+}
+
+// TestSentinelMetrics: with metrics, an exporter beside each Sentinel reads
+// it as _exporter, which may only read, and HAProxy serves its own metrics.
+func TestSentinelMetrics(t *testing.T) {
+	cfg := &globalcfg.Config{ValkeyImage: "valkey:1", SidecarImage: "sidecar:1"}
+	for _, tls := range []bool{false, true} {
+		vk := sentinelValkey(tls, false)
+		if n := len(SentinelStatefulSet(vk, cfg, "h").Spec.Template.Spec.Containers); n != 1 {
+			t.Fatalf("without metrics, %d containers", n)
+		}
+		if strings.Contains(string(SentinelConfigSecret(vk, "pw", "spw", "epw").Data["sentinel.conf"]), ExporterUser) {
+			t.Error("without metrics, the Sentinels have an exporter user")
+		}
+		if strings.Contains(string(HAProxyConfigSecret(vk, "spw").Data["haproxy.cfg"]), "prometheus-exporter") {
+			t.Error("without metrics, HAProxy serves metrics")
+		}
+
+		vk.Spec.Prometheus = true
+		containers := SentinelStatefulSet(vk, cfg, "h").Spec.Template.Spec.Containers
+		if len(containers) != 2 || containers[1].Name != Metrics {
+			t.Fatalf("with metrics, containers %v", containers)
+		}
+		addr := "redis://localhost:26379"
+		if tls {
+			addr = "rediss://localhost:26379"
+		}
+		var addrs []string
+		for _, e := range containers[1].Env {
+			if e.Name == "REDIS_ADDR" || e.Name == "VALKEY_ADDR" {
+				addrs = append(addrs, e.Name+"="+e.Value)
+			}
+		}
+		if !slices.Equal(addrs, []string{"REDIS_ADDR=" + addr}) {
+			t.Errorf("tls=%v: the exporter reads %v, want REDIS_ADDR=%s", tls, addrs, addr)
+		}
+		if !hasEnv(containers[1].Env, "REDIS_USER", ExporterUser) {
+			t.Error("the exporter does not read as _exporter")
+		}
+		conf := string(SentinelConfigSecret(vk, "pw", "spw", "epw").Data["sentinel.conf"])
+		want := "user " + ExporterUser + " on " + PasswordHash("epw") + " " + strings.Join(SentinelExporterRules, " ") + "\n"
+		if !strings.Contains(conf, want) {
+			t.Errorf("sentinel.conf has no %q:\n%s", want, conf)
+		}
+		for _, r := range SentinelExporterRules {
+			if r == "+@all" || strings.Contains(r, "failover") || strings.Contains(r, "config") || strings.Contains(r, "reset") {
+				t.Errorf("_exporter may run %s", r)
+			}
+		}
+		if !strings.Contains(string(HAProxyConfigSecret(vk, "spw").Data["haproxy.cfg"]), "bind :9121\n") {
+			t.Error("HAProxy serves no metrics")
+		}
+		if !slices.ContainsFunc(HAProxyDeployment(vk, "h").Spec.Template.Spec.Containers[0].Ports,
+			func(p corev1.ContainerPort) bool { return p.Name == metricsPortName && p.ContainerPort == 9121 }) {
+			t.Error("HAProxy's container has no metrics port")
+		}
+	}
+
+	vk := sentinelValkey(false, false)
+	for _, svc := range []*corev1.Service{SentinelMetricsService(vk), HAProxyMetricsService(vk)} {
+		for k, v := range ComponentSelector(vk, Metrics) {
+			if svc.Labels[k] != v {
+				t.Errorf("%s: the ServiceMonitor's selector %s=%s does not match it", svc.Name, k, v)
+			}
+		}
+	}
+	if got := SentinelMetricsService(vk).Spec.Selector["app.kubernetes.io/component"]; got != ValkeySentinel {
+		t.Errorf("the Sentinels' metrics Service selects %s", got)
+	}
+	if got := HAProxyMetricsService(vk).Spec.Selector["app.kubernetes.io/component"]; got != ValkeyHAProxy {
+		t.Errorf("HAProxy's metrics Service selects %s", got)
+	}
+}
+
+// TestReplicasService: read-only clients reach HAProxy's replicas port,
+// which the certificate names.
+func TestReplicasService(t *testing.T) {
+	vk := sentinelValkey(true, false)
+	svc := ReplicasService(vk)
+	if svc.Name != "vk-replicas" || svc.Spec.Ports[0].Port != 6379 || svc.Spec.Ports[0].TargetPort.StrVal != haproxyReplicaPortName {
+		t.Errorf("replicas Service %s: %+v", svc.Name, svc.Spec.Ports)
+	}
+	if !slices.ContainsFunc(HAProxyDeployment(vk, "h").Spec.Template.Spec.Containers[0].Ports,
+		func(p corev1.ContainerPort) bool {
+			return p.Name == haproxyReplicaPortName && p.ContainerPort == HAProxyReplicaPort
+		}) {
+		t.Error("HAProxy's container has no replicas port")
+	}
+	cfg := string(HAProxyConfigSecret(vk, "spw").Data["haproxy.cfg"])
+	for _, want := range []string{
+		"bind :6380\n  use_backend replicas if { nbsrv(replicas) ge 1 }\n  default_backend primary\n",
+		"tcp-check expect rstring \"role:slave[^#]*master_link_status:up\"\n",
+		"  server R2 vk-2.vk-headless.ns.svc.cluster.local:6379\n",
+	} {
+		if !strings.Contains(cfg, want) {
+			t.Errorf("haproxy.cfg has no %q", want)
+		}
+	}
+	if names := Certificate(vk).Spec.DNSNames; !slices.Contains(names, "vk-replicas.ns.svc.cluster.local") {
+		t.Errorf("the certificate does not name the replicas Service: %v", names)
+	}
+}
+
+// TestSentinelState: the servers and Sentinels mount the recorded primary,
+// which may not be there yet.
+func TestSentinelState(t *testing.T) {
+	vk := sentinelValkey(false, false)
+	cfg := &globalcfg.Config{ValkeyImage: "valkey:1"}
+	for name, spec := range map[string]corev1.PodSpec{
+		"servers":   StatefulSet(vk, StatefulSetOptions{Config: cfg}).Spec.Template.Spec,
+		"sentinels": SentinelStatefulSet(vk, cfg, "h").Spec.Template.Spec,
+	} {
+		i := slices.IndexFunc(spec.Volumes, func(v corev1.Volume) bool { return v.Name == "sentinel-state" })
+		if i < 0 {
+			t.Fatalf("%s: no state volume", name)
+		}
+		if cm := spec.Volumes[i].ConfigMap; cm == nil || cm.Name != "vk-sentinel-state" || !ptr.Deref(cm.Optional, false) {
+			t.Errorf("%s: state volume %+v", name, spec.Volumes[i])
+		}
+		if !slices.ContainsFunc(spec.Containers[0].VolumeMounts, func(m corev1.VolumeMount) bool {
+			return m.Name == "sentinel-state" && m.MountPath == sentinelStateDir
+		}) {
+			t.Errorf("%s: the state is not mounted at %s", name, sentinelStateDir)
+		}
+	}
+	if got := SentinelStateConfigMap(vk, ServerHost(vk, 2)).Data[SentinelStateKey]; got != "vk-2.vk-headless.ns.svc.cluster.local" {
+		t.Errorf("recorded %q", got)
+	}
+	plain := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "ns"}, Spec: hyperv1.ValkeySpec{Standalone: true}}
+	if slices.ContainsFunc(StatefulSet(plain, StatefulSetOptions{Config: cfg}).Spec.Template.Spec.Volumes,
+		func(v corev1.Volume) bool { return v.Name == "sentinel-state" }) {
+		t.Error("a standalone server without sentinel mounts the state")
+	}
 }

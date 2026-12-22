@@ -120,7 +120,7 @@ func MetricsService(valkey *hyperv1.Valkey) *corev1.Service {
 			Ports: []corev1.ServicePort{
 				{
 					Name:        metricsPortName,
-					Port:        9121,
+					Port:        metricsPort,
 					TargetPort:  intstr.FromString(metricsPortName),
 					Protocol:    corev1.ProtocolTCP,
 					AppProtocol: ptr.To(appProtocolHTTP),

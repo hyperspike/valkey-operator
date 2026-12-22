@@ -127,12 +127,20 @@ func (r *ValkeyReconciler) reconcileHibernation(ctx context.Context, valkey *hyp
 	if st.scale != 0 {
 		log.FromContext(ctx).Info("hibernating", "pods", st.scale)
 	}
+	// The Sentinels stop first, so that none fails the primary over as the
+	// servers stop.
+	sentinels, err := r.hibernateSentinel(ctx, valkey)
+	if err != nil {
+		return true, err
+	}
+	if sentinels > 0 {
+		r.setHibernated(valkey, metav1.ConditionFalse, "Hibernating",
+			fmt.Sprintf("waiting for %d Sentinels to stop before the servers", sentinels))
+		return true, nil
+	}
 	// Also when it is stopped already: an operator that hibernated it may
 	// have kept its place in an upgrade.
 	if err := w.hibernate(ctx, st); err != nil {
-		return true, err
-	}
-	if err := r.hibernateSentinel(ctx, valkey); err != nil {
 		return true, err
 	}
 	if st.scale != 0 {

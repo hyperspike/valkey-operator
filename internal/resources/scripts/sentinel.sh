@@ -4,7 +4,8 @@
 # Its configuration is written afresh on every start, from the operator's
 # (sentinel.conf and monitor.conf) and the primary it is to monitor: the one
 # most of the other Sentinels that answer name, else the server that says it
-# is a primary with the most replicas, else the first pod. Sentinel rewrites
+# is a primary with the most replicas, else the one the operator last
+# recorded as the primary, else the first pod. Sentinel rewrites
 # the file as it learns, so it is on the pod's emptyDir.
 #
 # Its ID is the same on every start (a hash of the Valkey's UID and the pod's
@@ -55,6 +56,13 @@ if [ -z "$primary" ]; then
       best=${n:-0}
       primary=$h
     fi
+  done
+fi
+if [ -z "$primary" ]; then
+  by=record
+  r=$(cat /sentinel/state/primary 2>/dev/null)
+  for h in $VALKEY_SERVER_HOSTS; do
+    [ "$h" = "$r" ] && primary=$r
   done
 fi
 if [ -z "$primary" ]; then

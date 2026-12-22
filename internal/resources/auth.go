@@ -136,9 +136,9 @@ func (p InternalPasswords) Users() []InternalUser {
 		// key. Its password is still apart from the clients'.
 		{ReplicationUser, p.Replication, []string{"~*", "&*", "+@all"}},
 		// What redis_exporter reads, as its documentation lists it.
-		{ExporterUser, p.Exporter, []string{"-@all", "+@connection", "+memory", "-readonly", "+strlen", "+config|get",
+		{ExporterUser, p.Exporter, []string{aclNoCommands, "+@connection", "+memory", "-readonly", "+strlen", "+config|get",
 			"+xinfo", "+pfcount", "-quit", "+zcard", "+type", "+xlen", "-readwrite", "-command", "+client", "-wait",
-			"+scard", "+llen", "+hlen", "+get", "+eval", "+slowlog", "+cluster|info", "-hello", "-echo", "+info",
+			"+scard", "+llen", "+hlen", "+get", "+eval", "+slowlog", "+cluster|info", "-hello", "-echo", aclInfo,
 			"+latency", "+scan", "-reset", "-auth", "-asking"}},
 	}
 	if p.Sentinel != "" {
@@ -150,8 +150,8 @@ func (p InternalPasswords) Users() []InternalUser {
 // SentinelRules are what a Sentinel runs on the servers, as Valkey's
 // documentation lists it (REPLICAOF is SLAVEOF's new name), and what
 // HAProxy's health checks run: PING, INFO and ROLE.
-var SentinelRules = []string{"-@all", "&*", "+multi", "+exec", "+slaveof", "+replicaof", "+ping", "+subscribe",
-	"+config|rewrite", "+role", "+publish", "+info", "+client|setname", "+client|kill", "+script|kill"}
+var SentinelRules = []string{aclNoCommands, "&*", "+multi", "+exec", "+slaveof", "+replicaof", "+ping", "+subscribe",
+	"+config|rewrite", "+role", "+publish", aclInfo, "+client|setname", "+client|kill", "+script|kill"}
 
 // InternalUsers reports whether the Valkey runs the internal users. The
 // members of a global Valkey don't: their replicas replicate across members,

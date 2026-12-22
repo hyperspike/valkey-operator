@@ -1133,6 +1133,7 @@ spec:
   standalone: true
   replicas: 2
   volumePermissions: true
+  prometheus: true
   sentinel:
     downAfterMilliseconds: 5000
 `, haName))).To(Succeed())
@@ -1201,6 +1202,9 @@ spec:
 				g.Expect(to).NotTo(Equal(from))
 				g.Expect(to).To(HavePrefix(haName + "-"))
 			}, 3*time.Minute, 2*time.Second).Should(Succeed())
+			// A failover the Sentinels make while the pods all stay up
+			// reaches status.nodes at the operator's next look.
+			Eventually(primary, 2*time.Minute, 2*time.Second).Should(Equal(to))
 			waitForReady(haName, 3)
 			expectNodeStatus(haName, 1, 2, true)
 			Expect(primary()).To(Equal(to))
@@ -1246,6 +1250,59 @@ spec:
 		Expect(err).NotTo(HaveOccurred())
 		Expect(logs).To(ContainSubstring("starting as a replica of " + third))
 		write("c")
+		expectKeys("a", "b", "c")
+
+		By("reading from a replica through the replicas Service, which refuses writes")
+		Eventually(func(g Gomega) {
+			out, err := via(haName+"-replicas", 6379, "ROLE")
+			g.Expect(err).NotTo(HaveOccurred(), out)
+			g.Expect(out).To(HavePrefix("slave"))
+			out, err = via(haName+"-replicas", 6379, "GET", "c:100")
+			g.Expect(err).NotTo(HaveOccurred(), out)
+			g.Expect(strings.TrimSpace(out)).To(Equal("100"))
+		}, time.Minute, 2*time.Second).Should(Succeed())
+		out, _ = via(haName+"-replicas", 6379, "SET", "x", "y")
+		Expect(out).To(ContainSubstring("READONLY"))
+
+		By("serving the Sentinels' and HAProxy's metrics")
+		metrics := func(component, want string) {
+			Eventually(func(g Gomega) {
+				ip, err := kubectl("get", "pods", "-l", "app.kubernetes.io/instance="+haName+",app.kubernetes.io/component="+component,
+					"-o", "jsonpath={.items[0].status.podIP}")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(ip).NotTo(BeEmpty())
+				out, err := kubectl("exec", readyPod(haName), "-c", "valkey", "--", "wget", "-qO-", "http://"+ip+":9121/metrics")
+				g.Expect(err).NotTo(HaveOccurred(), out)
+				g.Expect(out).To(ContainSubstring(want))
+			}, time.Minute, 5*time.Second).Should(Succeed())
+		}
+		metrics("valkey-sentinel", "redis_sentinel_masters 1")
+		metrics("valkey-sentinel", `redis_sentinel_master_status{master_address="`+third+".")
+		metrics("valkey-haproxy", "haproxy_backend_active_servers")
+
+		By("waking from hibernation with the primary it had, not the first pod")
+		before := primary()
+		if before == haName+"-0" {
+			out, err := via(haName+"-sentinel", 26379, "SENTINEL", "FAILOVER", "mymaster")
+			Expect(err).NotTo(HaveOccurred(), out)
+			before = waitForFailover(before)
+		}
+		_, err = kubectl("annotate", "valkey", haName, "hyperspike.io/hibernation=on", "--overwrite")
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func(g Gomega) {
+			cond, err := kubectl("get", "valkey", haName, "-o", `jsonpath={.status.conditions[?(@.type=="Hibernated")].status}`)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(cond).To(Equal("True"))
+		}, 5*time.Minute, 5*time.Second).Should(Succeed())
+		recorded, err := kubectl("get", "configmap", haName+"-sentinel-state", "-o", "jsonpath={.data.primary}")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(recorded).To(HavePrefix(before + "."))
+		_, err = kubectl("annotate", "valkey", haName, "hyperspike.io/hibernation-")
+		Expect(err).NotTo(HaveOccurred())
+		waitForReady(haName, 3)
+		expectNodeStatus(haName, 1, 2, true)
+		Expect(primary()).To(Equal(before))
+		Expect(named()).To(Equal(before))
 		expectKeys("a", "b", "c")
 		Expect(eventReasons(haName)).NotTo(ContainSubstring("SentinelReset"))
 	})

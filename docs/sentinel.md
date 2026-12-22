@@ -37,13 +37,20 @@ when the Valkey is created. `masterName` can't be changed after that.
 | StatefulSet `cache-sentinel` | the Sentinels |
 | Deployment `cache-haproxy` | HAProxy |
 | Service `cache` | port 6379, through HAProxy to the primary |
+| Service `cache-replicas` | port 6379, through HAProxy to a replica, for reads |
 | Service `cache-sentinel` | port 26379, the Sentinels, for Sentinel clients |
+| ConfigMap `cache-sentinel-state` | the server last known to be the primary |
 
 A plain client connects to `cache:6379`. HAProxy sends each connection to the
 server that says it is the primary (`role:master`) and that a quorum of the
 Sentinels name. When the primary changes, HAProxy closes the connections to
 the old one, and clients reconnect to the new one. `SUBSCRIBE`, `PUBLISH` and
 every other command pass through: HAProxy forwards TCP and reads none of it.
+
+A client that only reads can connect to `cache-replicas:6379`. HAProxy
+sends it to a replica that is in sync with the primary, and to the primary
+while no replica is. A replica refuses writes (`READONLY`), and it may be a
+moment behind the primary.
 
 A Sentinel client asks `cache-sentinel:26379` for the primary of `mymaster`.
 For Argo CD:
@@ -63,11 +70,13 @@ after `downAfterMilliseconds`, a quorum agree, and a majority of them elect
 the one that promotes the replica with the most data. Every other server is
 then made a replica of it.
 
-A server's role isn't kept anywhere but in the Sentinels. A server that
-starts asks them which server is the primary, and starts as its replica, or
-as the primary if they name it. When no Sentinel answers (on the first start,
-or with all of them down), it takes a server that says it is a primary, or
-else `cache-0`.
+A server's role is kept in the Sentinels. A server that starts asks them
+which server is the primary, and starts as its replica, or as the primary if
+they name it. When no Sentinel answers (on the first start, or with all of
+them down), it takes a server that says it is a primary. If no server does,
+it takes the one recorded in `cache-sentinel-state`, and on a new Valkey
+`cache-0`. The operator records the primary there whenever the Valkey is
+healthy.
 
 A primary whose server crashes comes back within seconds, before the
 Sentinels find it down. If it started at once it would still be the primary,
@@ -90,6 +99,16 @@ Sentinels and HAProxy are replaced by their StatefulSet and Deployment, one
 pod at a time. A new password, or a change to `quorum`,
 `downAfterMilliseconds` or `failoverTimeout`, restarts the Sentinels on it.
 
+## Hibernation
+
+A hibernating Valkey with sentinel (see [Hibernation](hibernation.md)) stops
+the Sentinels and HAProxy first, and the servers once the Sentinels are gone.
+With a Sentinel still up, the primary's preStop hook would have it fail over
+to a replica that is stopping too. Before the Sentinels stop, the primary
+they name is recorded in `cache-sentinel-state`. On waking, every server
+starts from it: the primary that had every write is the primary again, and
+the others resync from it.
+
 ## Health
 
 The Valkey is Ready while one server is the primary, every other server is a
@@ -106,10 +125,25 @@ count the Sentinels that are gone.
 ## What works with it
 
 TLS, passwords and ACL users, persistence, `extraConfig`, backups (taken
-from a synced replica), hibernation (the Sentinels and HAProxy stop too),
-Prometheus and the PodDisruptionBudgets all work as they do for a cluster.
-Sentinels and HAProxy log in to the servers as the `_sentinel` user, whose
-password is in the `<name>.auth-conf` Secret.
+from a synced replica), hibernation and the PodDisruptionBudgets all work as
+they do for a cluster. Sentinels and HAProxy log in to the servers as the
+`_sentinel` user, whose password is in the `<name>.auth-conf` Secret.
+
+With `prometheus` or `serviceMonitor`, every Sentinel pod runs the metrics
+exporter beside the Sentinel (the `redis_sentinel_*` metrics). The exporter
+reads the Sentinel as `_exporter`, which may run only the commands it reads
+with. HAProxy serves its own metrics (`haproxy_*`). Both serve on port 9121.
+`serviceMonitor` adds the `cache-sentinel-metrics` and `cache-haproxy-metrics`
+Services, which the Valkey's ServiceMonitor scrapes with the servers'.
+
+The [network policy](network-policies.md) guards the Sentinels and HAProxy
+too:
+
+* the Valkey's own pods reach each other on 6379, 16379 and 26379;
+* the operator reaches 6379 and 26379;
+* `clients` reach HAProxy (6379, and 6380 for `cache-replicas`) and the
+  Sentinels (26379);
+* `metrics` reach 9121.
 
 With TLS, HAProxy passes TLS through. Clients see the servers' certificate,
 which names the `cache` Service, and the servers see the clients' own
@@ -122,6 +156,3 @@ Not yet:
 * `tlsClientAuth` with mode `Required`: HAProxy's health checks present no
   certificate. `Optional` works.
 * `workloadModel: PerNode`.
-* The network policy guards the servers only. It lets the Sentinels and
-  HAProxy in, as the Valkey's own pods, but doesn't restrict who reaches
-  HAProxy or the Sentinels.

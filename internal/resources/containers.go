@@ -40,7 +40,7 @@ func Exporter(valkey *hyperv1.Valkey, cfg *globalcfg.Config) corev1.Container {
 		Ports: []corev1.ContainerPort{
 			{
 				Name:          metricsPortName,
-				ContainerPort: 9121,
+				ContainerPort: metricsPort,
 			},
 		},
 		Env: []corev1.EnvVar{
@@ -103,7 +103,7 @@ func Exporter(valkey *hyperv1.Valkey, cfg *globalcfg.Config) corev1.Container {
 
 		tlsExporterEnv := []corev1.EnvVar{
 			{
-				Name:  "REDIS_ADDR",
+				Name:  envExporterAddr,
 				Value: fmt.Sprintf("rediss://localhost:%d", ValkeyPort),
 			},
 			{

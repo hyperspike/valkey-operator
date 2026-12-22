@@ -67,10 +67,20 @@ const (
 	// default to.
 	DefaultSentinelMasterName = "mymaster"
 
-	haproxyHealthPort     = 8888
-	haproxyHealthPortName = "http-health"
-	haproxyConfigDir      = "/usr/local/etc/haproxy"
-	sentinelConfDir       = "/sentinel/conf"
+	// HAProxyReplicaPort is where HAProxy takes the read-only clients of
+	// the <name>-replicas Service, which it sends to a replica.
+	HAProxyReplicaPort     = 6380
+	haproxyReplicaPortName = "tcp-replicas"
+	haproxyHealthPort      = 8888
+	haproxyHealthPortName  = "http-health"
+	// SentinelStateKey is the state ConfigMap's key with the server last
+	// known to be the primary, which the servers and Sentinels start from
+	// when no Sentinel can tell them: on waking from hibernation, or after
+	// every pod stopped at once.
+	SentinelStateKey = "primary"
+	sentinelStateDir = "/sentinel/state"
+	haproxyConfigDir = "/usr/local/etc/haproxy"
+	sentinelConfDir  = "/sentinel/conf"
 	// SentinelEnvKey is the scripts ConfigMap's key with the topology the
 	// servers' and Sentinels' scripts read: the hosts, the master name and
 	// the quorum. A directory mount, so it changes in running pods without
@@ -99,6 +109,12 @@ func SentinelHeadlessName(valkey *hyperv1.Valkey) string { return valkey.Name + 
 
 // HAProxyName names HAProxy's Deployment, config Secret and budget.
 func HAProxyName(valkey *hyperv1.Valkey) string { return valkey.Name + "-haproxy" }
+
+// SentinelStateName names the ConfigMap with the last known primary.
+func SentinelStateName(valkey *hyperv1.Valkey) string { return valkey.Name + "-sentinel-state" }
+
+// ReplicasServiceName names the Service read-only clients connect to.
+func ReplicasServiceName(valkey *hyperv1.Valkey) string { return valkey.Name + "-replicas" }
 
 // SentinelPodName is Sentinel i's pod.
 func SentinelPodName(valkey *hyperv1.Valkey, i int) string {
@@ -242,13 +258,26 @@ func SentinelEnv(valkey *hyperv1.Valkey) string {
 // sentinel, beyond the ones every Valkey has.
 var sentinelScripts = []string{"replication.sh", "sentinel.sh", "sentinel_ping.sh"}
 
+// SentinelExporterRules are what _exporter may run on a Sentinel: what the
+// metrics exporter reads, and nothing that changes it.
+var SentinelExporterRules = []string{
+	aclNoCommands, aclInfo, "+ping", "+client|setname",
+	"+sentinel|masters", "+sentinel|sentinels", "+sentinel|slaves", "+sentinel|replicas", "+sentinel|ckquorum",
+}
+
+// metricsEnabled reports whether the Valkey's pods run a metrics exporter.
+func metricsEnabled(valkey *hyperv1.Valkey) bool {
+	return valkey.Spec.Prometheus || valkey.Spec.ServiceMonitor
+}
+
 // SentinelConfigSecret holds the Sentinels' configuration, but for the
 // lines sentinel.sh adds for each pod: sentinel.conf has the settings that
 // come before the primary is named, monitor.conf the ones about it, which
 // Sentinel only reads after it. The Sentinels take clients' AUTH with
 // password, the Valkey's own, and the other Sentinels' and HAProxy's as
-// _sentinel, which they log in to the servers as too.
-func SentinelConfigSecret(valkey *hyperv1.Valkey, password, sentinelPassword string) *corev1.Secret {
+// _sentinel, which they log in to the servers as too. With metrics, the
+// exporter beside each Sentinel reads it as _exporter, with exporterPassword.
+func SentinelConfigSecret(valkey *hyperv1.Valkey, password, sentinelPassword, exporterPassword string) *corev1.Secret {
 	var conf strings.Builder
 	conf.WriteString("bind * -::*\n")
 	conf.WriteString("protected-mode no\n")
@@ -273,6 +302,10 @@ func SentinelConfigSecret(valkey *hyperv1.Valkey, password, sentinelPassword str
 		conf.WriteString("user " + SentinelUser + " on " + PasswordHash(sentinelPassword) + " ~* &* +@all\n")
 		conf.WriteString("sentinel sentinel-user " + SentinelUser + "\n")
 		conf.WriteString("sentinel sentinel-pass " + quoteConfValue(sentinelPassword) + "\n")
+		if metricsEnabled(valkey) && exporterPassword != "" {
+			conf.WriteString("user " + ExporterUser + " on " + PasswordHash(exporterPassword) + " " +
+				strings.Join(SentinelExporterRules, " ") + "\n")
+		}
 	}
 
 	master := SentinelMasterName(valkey)
@@ -420,6 +453,7 @@ func SentinelStatefulSet(valkey *hyperv1.Valkey, cfg *globalcfg.Config, configHa
 		{Name: "sentinel-conf", MountPath: sentinelConfDir, ReadOnly: true},
 		{Name: emptyDirVolumeName, MountPath: "/data", SubPath: "data"},
 		{Name: emptyDirVolumeName, MountPath: tmpMountPath, SubPath: "tmp"},
+		sentinelStateMount(),
 	}
 	volumes := []corev1.Volume{
 		{Name: scriptsVolumeName, VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
@@ -428,6 +462,7 @@ func SentinelStatefulSet(valkey *hyperv1.Valkey, cfg *globalcfg.Config, configHa
 		}}},
 		{Name: "sentinel-conf", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: SentinelName(valkey)}}},
 		{Name: emptyDirVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		sentinelStateVolume(valkey),
 	}
 	if valkey.Spec.TLS {
 		mounts = append(mounts, corev1.VolumeMount{Name: tlsVolumeName, MountPath: tlsCertsMountPath, ReadOnly: true})
@@ -443,6 +478,24 @@ func SentinelStatefulSet(valkey *hyperv1.Valkey, cfg *globalcfg.Config, configHa
 				Command: []string{"sh", "-c", "/scripts/sentinel_ping.sh 3"},
 			}},
 		}
+	}
+	containers := []corev1.Container{{
+		Name:            "sentinel",
+		Image:           sentinelImage(valkey, cfg),
+		ImagePullPolicy: corev1.PullIfNotPresent,
+		Command:         []string{"sh", "/scripts/sentinel.sh"},
+		Env:             env,
+		Ports: []corev1.ContainerPort{{
+			Name: SentinelPortName, ContainerPort: SentinelPort, Protocol: corev1.ProtocolTCP,
+		}},
+		LivenessProbe:   probe(15),
+		ReadinessProbe:  probe(5),
+		Resources:       sentinelResources(valkey),
+		SecurityContext: componentSecurityContext(valkey, getRunAsUser(valkey)),
+		VolumeMounts:    mounts,
+	}}
+	if metricsEnabled(valkey) {
+		containers = append(containers, sentinelExporter(valkey, cfg))
 	}
 	return &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
@@ -474,24 +527,110 @@ func SentinelStatefulSet(valkey *hyperv1.Valkey, cfg *globalcfg.Config, configHa
 					Tolerations:      valkey.Spec.Tolerations,
 					NodeSelector:     valkey.Spec.NodeSelector,
 					ImagePullSecrets: imagePullSecrets(valkey),
-					Containers: []corev1.Container{{
-						Name:            "sentinel",
-						Image:           sentinelImage(valkey, cfg),
-						ImagePullPolicy: corev1.PullIfNotPresent,
-						Command:         []string{"sh", "/scripts/sentinel.sh"},
-						Env:             env,
-						Ports: []corev1.ContainerPort{{
-							Name: SentinelPortName, ContainerPort: SentinelPort, Protocol: corev1.ProtocolTCP,
-						}},
-						LivenessProbe:   probe(15),
-						ReadinessProbe:  probe(5),
-						Resources:       sentinelResources(valkey),
-						SecurityContext: componentSecurityContext(valkey, getRunAsUser(valkey)),
-						VolumeMounts:    mounts,
-					}},
-					Volumes: volumes,
+					Containers:       containers,
+					Volumes:          volumes,
 				},
 			},
+		},
+	}
+}
+
+// sentinelExporter is the metrics exporter beside a Sentinel: the servers'
+// exporter, pointed at the Sentinel's port.
+func sentinelExporter(valkey *hyperv1.Valkey, cfg *globalcfg.Config) corev1.Container {
+	c := Exporter(valkey, cfg)
+	scheme := "redis"
+	if valkey.Spec.TLS {
+		scheme = "rediss"
+	}
+	c.Env = slices.DeleteFunc(c.Env, func(e corev1.EnvVar) bool {
+		return e.Name == "VALKEY_ADDR" || e.Name == envExporterAddr
+	})
+	c.Env = append(c.Env, corev1.EnvVar{Name: envExporterAddr, Value: fmt.Sprintf("%s://localhost:%d", scheme, SentinelPort)})
+	return c
+}
+
+// sentinelStateVolume is the state ConfigMap, which may not exist yet.
+func sentinelStateVolume(valkey *hyperv1.Valkey) corev1.Volume {
+	return corev1.Volume{Name: "sentinel-state", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+		LocalObjectReference: corev1.LocalObjectReference{Name: SentinelStateName(valkey)},
+		Optional:             ptr.To(true),
+	}}}
+}
+
+func sentinelStateMount() corev1.VolumeMount {
+	return corev1.VolumeMount{Name: "sentinel-state", MountPath: sentinelStateDir, ReadOnly: true}
+}
+
+// SentinelStateConfigMap records primary, a ServerHost, as the server last
+// known to be the primary. The operator updates it while the Valkey is
+// healthy and before it hibernates; replication.sh and sentinel.sh read it
+// when they start, and only when no Sentinel names a primary.
+func SentinelStateConfigMap(valkey *hyperv1.Valkey, primary string) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      SentinelStateName(valkey),
+			Namespace: valkey.Namespace,
+			Labels:    componentLabels(valkey, ValkeySentinel),
+		},
+		Data: map[string]string{SentinelStateKey: primary},
+	}
+}
+
+// ReplicasService is the Service read-only clients connect to: HAProxy
+// sends them to a replica in sync, or to the primary while there is none.
+func ReplicasService(valkey *hyperv1.Valkey) *corev1.Service {
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      ReplicasServiceName(valkey),
+			Namespace: valkey.Namespace,
+			Labels:    componentLabels(valkey, ValkeyHAProxy),
+		},
+		Spec: corev1.ServiceSpec{
+			Type: corev1.ServiceTypeClusterIP,
+			Ports: []corev1.ServicePort{{
+				Name:        PortName,
+				Port:        ValkeyPort,
+				TargetPort:  intstr.FromString(haproxyReplicaPortName),
+				Protocol:    corev1.ProtocolTCP,
+				AppProtocol: ptr.To(appProtocolTCP),
+			}},
+			Selector: ComponentSelector(valkey, ValkeyHAProxy),
+		},
+	}
+}
+
+// SentinelMetricsService and HAProxyMetricsService are the headless
+// Services Prometheus scrapes the Sentinels' and HAProxy's metrics through.
+// They carry the metrics component, as the servers' does, so the Valkey's
+// ServiceMonitor selects them too.
+func SentinelMetricsService(valkey *hyperv1.Valkey) *corev1.Service {
+	return componentMetricsService(valkey, SentinelName(valkey)+"-metrics", ValkeySentinel)
+}
+
+// HAProxyMetricsService: see SentinelMetricsService.
+func HAProxyMetricsService(valkey *hyperv1.Valkey) *corev1.Service {
+	return componentMetricsService(valkey, HAProxyName(valkey)+"-metrics", ValkeyHAProxy)
+}
+
+func componentMetricsService(valkey *hyperv1.Valkey, name, component string) *corev1.Service {
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: valkey.Namespace,
+			Labels:    componentLabels(valkey, Metrics),
+		},
+		Spec: corev1.ServiceSpec{
+			Type:      corev1.ServiceTypeClusterIP,
+			ClusterIP: corev1.ClusterIPNone,
+			Ports: []corev1.ServicePort{{
+				Name:        metricsPortName,
+				Port:        metricsPort,
+				TargetPort:  intstr.FromString(metricsPortName),
+				Protocol:    corev1.ProtocolTCP,
+				AppProtocol: ptr.To(appProtocolHTTP),
+			}},
+			Selector: ComponentSelector(valkey, component),
 		},
 	}
 }
@@ -604,6 +743,21 @@ frontend valkey
   bind :` + fmt.Sprint(ValkeyPort) + `
   default_backend primary
 
+frontend valkey_replicas
+  bind :` + fmt.Sprint(HAProxyReplicaPort) + `
+  use_backend replicas if { nbsrv(replicas) ge 1 }
+  default_backend primary
+`)
+	if metricsEnabled(valkey) {
+		b.WriteString(`
+frontend metrics
+  mode http
+  bind :` + fmt.Sprint(metricsPort) + `
+  timeout client 10s
+  http-request use-service prometheus-exporter if { path /metrics }
+`)
+	}
+	b.WriteString(`
 backend primary
   option tcp-check
   tcp-check connect
@@ -623,6 +777,18 @@ backend primary
 	}
 	for i := range pods {
 		fmt.Fprintf(&b, "  server S%d %s:%d\n", i, ServerHost(valkey, i), ValkeyPort)
+	}
+	// The replicas that are in sync with their primary. A replica
+	// promoted, or cut off from its primary, has its connections closed.
+	b.WriteString("\nbackend replicas\n  balance leastconn\n  option tcp-check\n  tcp-check connect\n")
+	b.WriteString(auth)
+	b.WriteString(`  tcp-check send "INFO replication\r\n"
+  tcp-check expect rstring "role:slave[^#]*master_link_status:up"
+  tcp-check send "QUIT\r\n"
+  tcp-check expect string +OK
+  default-server check inter 2s fall 1 rise 2 resolvers k8s init-addr none on-marked-down shutdown-sessions` + ssl + "\n")
+	for i := range pods {
+		fmt.Fprintf(&b, "  server R%d %s:%d\n", i, ServerHost(valkey, i), ValkeyPort)
 	}
 	for i := range pods {
 		// Each Sentinel that names server i as the primary is up here.
@@ -661,6 +827,14 @@ func HAProxyDeployment(valkey *hyperv1.Valkey, configHash string) *appsv1.Deploy
 		mounts = append(mounts, corev1.VolumeMount{Name: tlsVolumeName, MountPath: tlsCertsMountPath, ReadOnly: true})
 		volumes = append(volumes, tlsVolume(valkey))
 	}
+	ports := []corev1.ContainerPort{
+		{Name: PortName, ContainerPort: ValkeyPort, Protocol: corev1.ProtocolTCP},
+		{Name: haproxyReplicaPortName, ContainerPort: HAProxyReplicaPort, Protocol: corev1.ProtocolTCP},
+		{Name: haproxyHealthPortName, ContainerPort: haproxyHealthPort, Protocol: corev1.ProtocolTCP},
+	}
+	if metricsEnabled(valkey) {
+		ports = append(ports, corev1.ContainerPort{Name: metricsPortName, ContainerPort: metricsPort, Protocol: corev1.ProtocolTCP})
+	}
 	uid := haproxyUID
 	podSC := &corev1.PodSecurityContext{}
 	if !valkey.Spec.PlatformManagedSecurityContext {
@@ -694,10 +868,7 @@ func HAProxyDeployment(valkey *hyperv1.Valkey, configHash string) *appsv1.Deploy
 						Image:           haproxyImage(valkey),
 						ImagePullPolicy: corev1.PullIfNotPresent,
 						Command:         []string{"haproxy", "-db", "-f", haproxyConfigDir + "/haproxy.cfg"},
-						Ports: []corev1.ContainerPort{
-							{Name: PortName, ContainerPort: ValkeyPort, Protocol: corev1.ProtocolTCP},
-							{Name: haproxyHealthPortName, ContainerPort: haproxyHealthPort, Protocol: corev1.ProtocolTCP},
-						},
+						Ports:           ports,
 						ReadinessProbe: &corev1.Probe{
 							PeriodSeconds:    2,
 							FailureThreshold: 2,

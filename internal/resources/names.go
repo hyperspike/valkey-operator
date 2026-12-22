@@ -43,6 +43,7 @@ const (
 	PortName           = "tcp-valkey"
 	BusPortName        = "tcp-valkey-bus"
 	metricsPortName    = "valkey-metrics"
+	metricsPort        = 9121
 	tlsVolumeName      = "valkey-tls"
 	tlsCertsMountPath  = "/etc/valkey/certs"
 	DataVolumeName     = "valkey-data"
@@ -52,7 +53,12 @@ const (
 	// envYes is the truthy value the valkey container scripts expect in env vars.
 	envYes = "yes"
 	// envTLSEnabled tells the scripts whether to speak TLS.
-	envTLSEnabled     = "VALKEY_TLS_ENABLED"
+	envTLSEnabled = "VALKEY_TLS_ENABLED"
+	// envExporterAddr is the address the metrics exporter reads.
+	envExporterAddr = "REDIS_ADDR"
+	// ACL rules more than one internal user has.
+	aclNoCommands     = "-@all"
+	aclInfo           = "+info"
 	scriptsVolumeName = "scripts"
 	tmpMountPath      = "/tmp"
 )

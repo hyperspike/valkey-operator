@@ -27,6 +27,8 @@ The policy always lets in:
 
 * the Valkey's own pods (nodes, surge pods and the external access proxy) on
   6379 and the cluster bus port 16379;
+* with [`sentinel`](sentinel.md#what-works-with-it), the Sentinels' and
+  HAProxy's ports too, as the policy guards those pods as well;
 * the operator's namespace on 6379, so it can bootstrap and check the cluster;
 * `clients` on 6379, by default every pod in the Valkey's namespace;
 * `metrics` on the exporter port 9121, when `prometheus` or `serviceMonitor`

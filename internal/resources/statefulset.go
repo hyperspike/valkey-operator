@@ -405,7 +405,10 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 			authPasswordEnv(valkey, "VALKEY_PASSWORD"))
 	}
 	if Sentinel(valkey) {
-		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env, sentinelAuthEnv(valkey)...)
+		c := &sts.Spec.Template.Spec.Containers[0]
+		c.Env = append(c.Env, sentinelAuthEnv(valkey)...)
+		c.VolumeMounts = append(c.VolumeMounts, sentinelStateMount())
+		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, sentinelStateVolume(valkey))
 	}
 	if valkey.Spec.ExternalAccess != nil && valkey.Spec.ExternalAccess.Enabled {
 		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{
