@@ -11,6 +11,7 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	hyperv1 "hyperspike.io/valkey-operator/api/v1"
@@ -52,6 +53,27 @@ var _ = Describe("ValkeyGlobal CRD", func() {
 		Expect(got.Spec.Shards).To(Equal(int32(3)))
 		Expect(got.Spec.Network).To(Equal(hyperv1.GlobalNetworkClusterMesh))
 		Expect(got.Spec.ClusterSetDomain).To(Equal("clusterset.local"))
+		Expect(got.Spec.TLS).To(BeTrue())
+	})
+
+	// The plaintext cluster bus authenticates nothing. A typed client can't
+	// send tls: false (omitempty drops it and the default fills in true), so
+	// this sends it unstructured, as kubectl would.
+	It("rejects tls false", func() {
+		u := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "hyperspike.io/v1",
+			"kind":       "ValkeyGlobal",
+			"metadata":   map[string]any{"name": "plaintext", "namespace": "default"},
+			"spec": map[string]any{
+				"members":         []any{map[string]any{"name": "east"}, map[string]any{"name": "west"}},
+				"home":            "east",
+				"servicePassword": map[string]any{"name": "auth", "key": "password"},
+				"tls":             false,
+			},
+		}}
+		err := k8sClient.Create(ctx, u)
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, u) })
+		Expect(err).To(MatchError(ContainSubstring("tls is required")))
 	})
 
 	It("rejects invalid members, home and auth", func() {

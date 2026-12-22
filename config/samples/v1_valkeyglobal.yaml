@@ -18,6 +18,10 @@ spec:
   # shard i's primary in the i-th member by name, so Valkey's own failover
   # survives losing any one member.
   placement: Home
+  # Required: the plaintext cluster bus (16379) authenticates nothing. Every
+  # member Valkey needs spec.tls: true and an issuer chaining to one CA that
+  # signs only for these Valkeys.
+  tls: true
   servicePassword:
     name: valkey-sample-auth
     key: password

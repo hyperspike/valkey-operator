@@ -136,6 +136,7 @@ type GlobalMember struct {
 // name and namespace as the member spec.global.member names. Every node must
 // run Valkey 9 or later (GlobalMinMajorVersion).
 // +kubebuilder:validation:XValidation:rule="self.members.exists(m, m.name == self.home)",message="home must be one of the members"
+// +kubebuilder:validation:XValidation:rule="self.tls",message="tls is required: the plaintext cluster bus authenticates nothing, so any host that reaches port 16379 could join the cluster and take its slots"
 // +kubebuilder:validation:XValidation:rule="has(self.servicePassword) != (has(self.anonymousAuth) && self.anonymousAuth)",message="set servicePassword, or anonymousAuth: true; a generated password would differ per member"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.homeEpoch) || self.homeEpoch >= oldSelf.homeEpoch",message="homeEpoch must not decrease"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.home) || self.home == oldSelf.home || self.homeEpoch > oldSelf.homeEpoch",message="moving the home requires a higher homeEpoch"
@@ -203,9 +204,15 @@ type ValkeyGlobalSpec struct {
 	// +optional
 	ClusterSetDomain string `json:"clusterSetDomain,omitempty"`
 
-	// TLS must match every member's spec.tls. With TLS the members' issuers
-	// must chain to the same CA.
-	// +kubebuilder:default:=false
+	// TLS must be true and match every member's spec.tls. The cluster bus
+	// (port 16379) has no authentication of its own: without TLS any host
+	// that reaches it can join the cluster, take slots and drop keys, and a
+	// global cluster exposes the bus to other clusters (and, with network
+	// LoadBalancer, to whatever reaches the load balancers). With TLS, Valkey
+	// requires a certificate from every node on the bus, so the members'
+	// issuers must chain to the same CA, and that CA must sign certificates
+	// only for these Valkeys: anyone holding one it signed can join.
+	// +kubebuilder:default:=true
 	// +optional
 	TLS bool `json:"tls,omitempty"`
 
