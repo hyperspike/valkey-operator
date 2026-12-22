@@ -91,6 +91,11 @@ const (
 	AuthConfOperatorKey    = "operator-password"    // #nosec G101 -- a Secret key name, not a credential
 	AuthConfReplicationKey = "replication-password" // #nosec G101 -- a Secret key name, not a credential
 	AuthConfExporterKey    = "exporter-password"    // #nosec G101 -- a Secret key name, not a credential
+
+	// SentinelUser is the user the Sentinels and HAProxy log in to the
+	// servers, and to the Sentinels, as. Only a Valkey with sentinel has it.
+	SentinelUser        = "_sentinel"
+	AuthConfSentinelKey = "sentinel-password" // #nosec G101 -- a Secret key name, not a credential
 )
 
 // InternalPasswords are the passwords of the internal users, all "" before
@@ -99,6 +104,9 @@ type InternalPasswords struct {
 	Operator    string
 	Replication string
 	Exporter    string
+	// Sentinel is _sentinel's, "" but for a Valkey with sentinel. Set
+	// doesn't ask for it.
+	Sentinel string
 }
 
 // Set reports whether every internal user has a password.
@@ -117,7 +125,7 @@ type InternalUser struct {
 
 // Users lists the internal users with their rules.
 func (p InternalPasswords) Users() []InternalUser {
-	return []InternalUser{
+	users := []InternalUser{
 		// The operator runs the cluster: CLUSTER, CONFIG, MIGRATE and more.
 		{OperatorUser, p.Operator, []string{"~*", "&*", "+@all"}},
 		// Replicas sync from their primary as this user, and Valkey 9's
@@ -128,12 +136,22 @@ func (p InternalPasswords) Users() []InternalUser {
 		// key. Its password is still apart from the clients'.
 		{ReplicationUser, p.Replication, []string{"~*", "&*", "+@all"}},
 		// What redis_exporter reads, as its documentation lists it.
-		{ExporterUser, p.Exporter, []string{"-@all", "+@connection", "+memory", "-readonly", "+strlen", "+config|get",
+		{ExporterUser, p.Exporter, []string{aclNoCommands, "+@connection", "+memory", "-readonly", "+strlen", "+config|get",
 			"+xinfo", "+pfcount", "-quit", "+zcard", "+type", "+xlen", "-readwrite", "-command", "+client", "-wait",
-			"+scard", "+llen", "+hlen", "+get", "+eval", "+slowlog", "+cluster|info", "-hello", "-echo", "+info",
+			"+scard", "+llen", "+hlen", "+get", "+eval", "+slowlog", "+cluster|info", "-hello", "-echo", aclInfo,
 			"+latency", "+scan", "-reset", "-auth", "-asking"}},
 	}
+	if p.Sentinel != "" {
+		users = append(users, InternalUser{SentinelUser, p.Sentinel, SentinelRules})
+	}
+	return users
 }
+
+// SentinelRules are what a Sentinel runs on the servers, as Valkey's
+// documentation lists it (REPLICAOF is SLAVEOF's new name), and what
+// HAProxy's health checks run: PING, INFO and ROLE.
+var SentinelRules = []string{aclNoCommands, "&*", "+multi", "+exec", "+slaveof", "+replicaof", "+ping", "+subscribe",
+	"+config|rewrite", "+role", "+publish", aclInfo, "+client|setname", "+client|kill", "+script|kill"}
 
 // InternalUsers reports whether the Valkey runs the internal users. The
 // members of a global Valkey don't: their replicas replicate across members,
@@ -178,6 +196,9 @@ func AuthConfSecret(valkey *hyperv1.Valkey, password, previous, revision string,
 		secret.Data[AuthConfOperatorKey] = []byte(internal.Operator)
 		secret.Data[AuthConfReplicationKey] = []byte(internal.Replication)
 		secret.Data[AuthConfExporterKey] = []byte(internal.Exporter)
+		if internal.Sentinel != "" {
+			secret.Data[AuthConfSentinelKey] = []byte(internal.Sentinel)
+		}
 		// The previous password works until every pod has restarted with
 		// the new one, as on the pods that took it live.
 		file, rev := RenderACLFile([]string{password, previous}, internal, acl.Users)

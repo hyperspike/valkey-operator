@@ -97,6 +97,35 @@ type policyRules struct {
 	metrics []networkingv1.NetworkPolicyPeer
 	// hbone opens hbonePort to every source the policy lets in.
 	hbone bool
+	// sentinel adds the Sentinels' port, and HAProxy's port for the
+	// replicas Service, which a Service reaches the pod on.
+	sentinel bool
+}
+
+// peerPorts are the ports the Valkey's own pods reach each other on.
+func (r policyRules) peerPorts() []int32 {
+	if r.sentinel {
+		return r.ports(resources.ValkeyPort, valkeyBusPort, resources.SentinelPort)
+	}
+	return r.ports(resources.ValkeyPort, valkeyBusPort)
+}
+
+// operatorPorts are the ports the operator reaches the pods on.
+func (r policyRules) operatorPorts() []int32 {
+	if r.sentinel {
+		return r.ports(resources.ValkeyPort, resources.SentinelPort)
+	}
+	return r.ports(resources.ValkeyPort)
+}
+
+// clientPorts are the ports clients reach the pods on: with sentinel,
+// HAProxy's (for the Valkey's Service and the replicas Service) and the
+// Sentinels'.
+func (r policyRules) clientPorts() []int32 {
+	if r.sentinel {
+		return r.ports(resources.ValkeyPort, resources.HAProxyReplicaPort, resources.SentinelPort)
+	}
+	return r.ports(resources.ValkeyPort)
 }
 
 // ports are the ports a rule opens: the given ones, and hbonePort with
@@ -115,6 +144,7 @@ func desiredPolicyRules(valkey *hyperv1.Valkey, global *globalContext, operatorN
 		operatorNamespace: operatorNamespace,
 		clients:           np.Clients,
 		hbone:             np.ServiceMesh == hyperv1.ServiceMeshIstioAmbient,
+		sentinel:          resources.Sentinel(valkey),
 	}
 	if len(rules.clients) == 0 {
 		// Every pod in the Valkey's namespace.
@@ -141,14 +171,20 @@ func desiredPolicyRules(valkey *hyperv1.Valkey, global *globalContext, operatorN
 }
 
 // policyPodSelector selects the pods the policy protects: the StatefulSet's
-// and the surge StatefulSet's. The proxy pods are left alone.
+// and the surge StatefulSet's, and with sentinel the Sentinels and HAProxy.
+// The external access proxy's pods are left alone: their clients come
+// through a LoadBalancer, from anywhere.
 func policyPodSelector(valkey *hyperv1.Valkey) metav1.LabelSelector {
+	components := []string{resources.Valkey, resources.ValkeySurge}
+	if resources.Sentinel(valkey) {
+		components = append(components, resources.ValkeySentinel, resources.ValkeyHAProxy)
+	}
 	return metav1.LabelSelector{
 		MatchLabels: instanceLabels(valkey),
 		MatchExpressions: []metav1.LabelSelectorRequirement{{
 			Key:      componentLabel,
 			Operator: metav1.LabelSelectorOpIn,
-			Values:   []string{resources.Valkey, resources.ValkeySurge},
+			Values:   components,
 		}},
 	}
 }
@@ -174,20 +210,19 @@ func tcpPorts(ports ...int32) []networkingv1.NetworkPolicyPort {
 
 // kubernetesPolicySpec renders the rules as a networking.k8s.io/v1 policy.
 func kubernetesPolicySpec(valkey *hyperv1.Valkey, rules policyRules) networkingv1.NetworkPolicySpec {
-	clientPorts := tcpPorts(rules.ports(resources.ValkeyPort)...)
 	ingress := []networkingv1.NetworkPolicyIngressRule{{
 		From:  []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{MatchLabels: instanceLabels(valkey)}}},
-		Ports: tcpPorts(rules.ports(resources.ValkeyPort, valkeyBusPort)...),
+		Ports: tcpPorts(rules.peerPorts()...),
 	}}
 	if rules.operatorNamespace != "" {
 		ingress = append(ingress, networkingv1.NetworkPolicyIngressRule{
 			From: []networkingv1.NetworkPolicyPeer{{NamespaceSelector: &metav1.LabelSelector{
 				MatchLabels: map[string]string{namespaceNameLabel: rules.operatorNamespace},
 			}}},
-			Ports: clientPorts,
+			Ports: tcpPorts(rules.operatorPorts()...),
 		})
 	}
-	ingress = append(ingress, networkingv1.NetworkPolicyIngressRule{From: rules.clients, Ports: clientPorts})
+	ingress = append(ingress, networkingv1.NetworkPolicyIngressRule{From: rules.clients, Ports: tcpPorts(rules.clientPorts()...)})
 	if rules.metrics != nil {
 		ingress = append(ingress, networkingv1.NetworkPolicyIngressRule{From: rules.metrics, Ports: tcpPorts(rules.ports(metricsPort)...)})
 	}
@@ -275,23 +310,27 @@ func calicoSource(peer networkingv1.NetworkPolicyPeer) *calicoEntityRule {
 }
 
 func calicoPolicySpecFor(valkey *hyperv1.Valkey, rules policyRules) calicoPolicySpec {
-	rule := func(src *calicoEntityRule, ports ...int32) calicoRule {
+	// The ports come with hbonePort already, when it is open.
+	rulePorts := func(src *calicoEntityRule, ports []int32) calicoRule {
 		dst := calicoEntityRule{}
-		for _, p := range rules.ports(ports...) {
+		for _, p := range ports {
 			dst.Ports = append(dst.Ports, int64(p))
 		}
 		return calicoRule{Action: "Allow", Protocol: "TCP", Source: src, Destination: dst}
 	}
-	ingress := []calicoRule{rule(&calicoEntityRule{
+	rule := func(src *calicoEntityRule, ports ...int32) calicoRule {
+		return rulePorts(src, rules.ports(ports...))
+	}
+	ingress := []calicoRule{rulePorts(&calicoEntityRule{
 		Selector: calicoSelector(&metav1.LabelSelector{MatchLabels: instanceLabels(valkey)}),
-	}, resources.ValkeyPort, valkeyBusPort)}
+	}, rules.peerPorts())}
 	if rules.operatorNamespace != "" {
-		ingress = append(ingress, rule(&calicoEntityRule{
+		ingress = append(ingress, rulePorts(&calicoEntityRule{
 			NamespaceSelector: fmt.Sprintf("projectcalico.org/name == '%s'", rules.operatorNamespace),
-		}, resources.ValkeyPort))
+		}, rules.operatorPorts()))
 	}
 	for _, peer := range rules.clients {
-		ingress = append(ingress, rule(calicoSource(peer), resources.ValkeyPort))
+		ingress = append(ingress, rulePorts(calicoSource(peer), rules.clientPorts()))
 	}
 	for _, peer := range rules.metrics {
 		ingress = append(ingress, rule(calicoSource(peer), metricsPort))
@@ -409,15 +448,15 @@ func ciliumPolicySpecFor(valkey *hyperv1.Valkey, rules policyRules) ciliumPolicy
 		// The members share the namespace; their pods are in other clusters.
 		own = anyCluster(own)
 	}
-	ingress := []ciliumRule{{FromEndpoints: []metav1.LabelSelector{own}, ToPorts: ciliumPorts(rules.ports(resources.ValkeyPort, valkeyBusPort)...)}}
+	ingress := []ciliumRule{{FromEndpoints: []metav1.LabelSelector{own}, ToPorts: ciliumPorts(rules.peerPorts()...)}}
 	if rules.operatorNamespace != "" {
 		op := metav1.LabelSelector{MatchLabels: map[string]string{ciliumNamespaceLabel: rules.operatorNamespace}}
 		if rules.multiCluster {
 			op = anyCluster(op)
 		}
-		ingress = append(ingress, ciliumRule{FromEndpoints: []metav1.LabelSelector{op}, ToPorts: ciliumPorts(rules.ports(resources.ValkeyPort)...)})
+		ingress = append(ingress, ciliumRule{FromEndpoints: []metav1.LabelSelector{op}, ToPorts: ciliumPorts(rules.operatorPorts()...)})
 	}
-	ingress = append(ingress, ciliumPeerRules(rules.clients, rules.ports(resources.ValkeyPort)...)...)
+	ingress = append(ingress, ciliumPeerRules(rules.clients, rules.clientPorts()...)...)
 	ingress = append(ingress, ciliumPeerRules(rules.metrics, rules.ports(metricsPort)...)...)
 	if rules.open {
 		ingress = append(ingress, ciliumRule{FromEntities: []string{"all"}, ToPorts: ciliumPorts(rules.ports(resources.ValkeyPort, valkeyBusPort)...)})

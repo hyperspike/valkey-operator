@@ -826,6 +826,11 @@ func (r *ValkeyReconciler) checkHealth(ctx context.Context, valkey *hyperv1.Valk
 		known = -1
 	}
 	reason := snap.Unhealthy(pods, known)
+	if reason == "" && resources.Sentinel(valkey) {
+		if reason, err = r.sentinelUnhealthy(ctx, valkey, snap); err != nil {
+			return err
+		}
+	}
 	if reason == "" && global != nil && !valkey.Spec.Standalone {
 		_, reason = globalKnownNodesOK(snap.KnownNodes(), pods, global.home())
 	}

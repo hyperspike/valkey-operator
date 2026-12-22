@@ -30,12 +30,15 @@ import (
 // always a replica.
 //
 // A standalone server on a volume is left to the StatefulSet: it has no
-// replica to wait for or hand over to.
+// replica to wait for or hand over to. The servers of a Valkey with sentinel
+// are paced as a cluster's are, and its primary is failed over by the
+// Sentinels before it is replaced.
 
 // gatedRollout reports whether the operator paces template rollouts itself:
-// for every cluster, and for a standalone server whose data is on an emptyDir.
+// for every cluster, for a Valkey with sentinel, and for a standalone server
+// whose data is on an emptyDir.
 func gatedRollout(valkey *hyperv1.Valkey) bool {
-	return !valkey.Spec.Standalone || valkey.Spec.EmptyDir != nil
+	return !valkey.Spec.Standalone || valkey.Spec.EmptyDir != nil || resources.Sentinel(valkey)
 }
 
 // liveStrategy is the update strategy to apply while the pod template stays
@@ -159,7 +162,12 @@ func (r *ValkeyReconciler) advanceRollout(ctx context.Context, valkey *hyperv1.V
 // released. It returns why it may not do so yet, or "".
 func (r *ValkeyReconciler) stepRollout(ctx context.Context, valkey *hyperv1.Valkey, w workload, st *workloadState) (string, error) {
 	next := max(st.partition-1, 0)
-	if !valkey.Spec.Standalone {
+	switch {
+	case resources.Sentinel(valkey):
+		if reason, err := r.handOffSentinelPrimary(ctx, valkey, next); err != nil || reason != "" {
+			return reason, err
+		}
+	case !valkey.Spec.Standalone:
 		if reason, err := r.handOffPrimary(ctx, valkey, st, next); err != nil || reason != "" {
 			return reason, err
 		}
@@ -169,7 +177,7 @@ func (r *ValkeyReconciler) stepRollout(ctx context.Context, valkey *hyperv1.Valk
 	}
 	pod := resources.PodName(valkey, next)
 	switch {
-	case valkey.Spec.Standalone:
+	case valkey.Spec.Standalone && !resources.Sentinel(valkey):
 		// There is no replica to resync from: the new pod starts empty.
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeWarning, "Rolling", "Rollout", "%s",
 			fmt.Sprintf("Replacing pod %s; standalone with emptyDir has no replica, so its data is lost", pod))

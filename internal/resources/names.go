@@ -43,6 +43,7 @@ const (
 	PortName           = "tcp-valkey"
 	BusPortName        = "tcp-valkey-bus"
 	metricsPortName    = "valkey-metrics"
+	metricsPort        = 9121
 	tlsVolumeName      = "valkey-tls"
 	tlsCertsMountPath  = "/etc/valkey/certs"
 	DataVolumeName     = "valkey-data"
@@ -51,6 +52,15 @@ const (
 	ValkeyConfPath     = "/valkey/etc/valkey.conf"
 	// envYes is the truthy value the valkey container scripts expect in env vars.
 	envYes = "yes"
+	// envTLSEnabled tells the scripts whether to speak TLS.
+	envTLSEnabled = "VALKEY_TLS_ENABLED"
+	// envExporterAddr is the address the metrics exporter reads.
+	envExporterAddr = "REDIS_ADDR"
+	// ACL rules more than one internal user has.
+	aclNoCommands     = "-@all"
+	aclInfo           = "+info"
+	scriptsVolumeName = "scripts"
+	tmpMountPath      = "/tmp"
 )
 
 // ShardCount is the number of primaries the Valkey runs. A standalone server
@@ -62,9 +72,10 @@ func ShardCount(valkey *hyperv1.Valkey) int32 {
 	return valkey.Spec.Shards
 }
 
-// ReplicaCount is the number of replicas per shard; 0 for standalone.
+// ReplicaCount is the number of replicas per shard; 0 for standalone, but
+// with sentinel, whose primary has replicas.
 func ReplicaCount(valkey *hyperv1.Valkey) int32 {
-	if valkey.Spec.Standalone {
+	if valkey.Spec.Standalone && valkey.Spec.Sentinel == nil {
 		return 0
 	}
 	return valkey.Spec.Replicas

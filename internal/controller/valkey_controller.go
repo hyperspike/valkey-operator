@@ -125,6 +125,10 @@ type ValkeyReconciler struct {
 	places placeClaims
 	// dial replaces the connections to the nodes in tests.
 	dial cluster.Dialer
+	// sentinelDial replaces the connections to the Sentinels in tests.
+	sentinelDial sentinelDialer
+	// sentinelResets times the Sentinels' resets (see resetSentinel).
+	sentinelResets sentinelResets
 }
 
 // zoneTTL is how long a node's zone label is trusted before it is read again.

@@ -66,6 +66,8 @@ func goldenCases() map[string]goldenCase {
 		"global": {global: &Global{LocalDomain: "east.vk-headless.ns.svc.clusterset.local"},
 			domains: []string{"*.east.vk-headless.ns.svc.clusterset.local", "*.west.vk-headless.ns.svc.clusterset.local"},
 			spec:    hyperv1.ValkeySpec{Shards: 3, TLS: true, Global: &hyperv1.GlobalMembership{Member: "east"}}},
+		"sentinel": {spec: hyperv1.ValkeySpec{Standalone: true, Replicas: 2, TLS: true, IssuerRef: &hyperv1.IssuerRef{Name: "ca"},
+			ServiceMonitor: true, Sentinel: &hyperv1.SentinelSpec{Replicas: ptr.To[int32](3)}}},
 		"global-loadbalancer": {global: &Global{LocalDomain: "east.vk-headless.ns.svc.clusterset.local", LoadBalancer: true},
 			spec: hyperv1.ValkeySpec{Shards: 3, Global: &hyperv1.GlobalMembership{Member: "east"}}},
 	}
@@ -153,6 +155,16 @@ func objects(t *testing.T, vk *hyperv1.Valkey, c goldenCase) []any {
 	}
 	if c.surge {
 		out = append(out, SurgeService(vk), SurgeStatefulSet(vk, &sts.Spec.Template, 3))
+	}
+	if Sentinel(vk) {
+		conf := SentinelConfigSecret(vk, "pw", "", "sentinel-pw", "exporter-pw")
+		haproxy := HAProxyConfigSecret(vk, "sentinel-pw")
+		cfg := &globalcfg.Config{ValkeyImage: "valkey:default", SidecarImage: "sidecar:default"}
+		out = append(out, SentinelService(vk), SentinelHeadlessService(vk), conf,
+			SentinelStatefulSet(vk, cfg, "101"),
+			SentinelPodDisruptionBudget(vk), ReplicasService(vk), haproxy, HAProxyDeployment(vk, "102"),
+			HAProxyPodDisruptionBudget(vk), SentinelMetricsService(vk), HAProxyMetricsService(vk),
+			SentinelStateConfigMap(vk, ServerHost(vk, 1)))
 	}
 	return out
 }

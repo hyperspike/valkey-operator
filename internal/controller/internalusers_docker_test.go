@@ -11,6 +11,7 @@ import (
 
 	valkeyClient "github.com/valkey-io/valkey-go"
 
+	hyperv1 "hyperspike.io/valkey-operator/api/v1"
 	"hyperspike.io/valkey-operator/internal/resources"
 )
 
@@ -86,7 +87,7 @@ func TestInternalUsersLiveDocker(t *testing.T) { // nolint:gocyclo
 	}
 	waitLink("before the users")
 
-	internal, err := newInternalPasswords()
+	internal, err := newInternalPasswords(&hyperv1.Valkey{})
 	if err != nil {
 		t.Fatal(err)
 	}

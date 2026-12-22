@@ -44,6 +44,9 @@ const (
 	keyCount    = 1000
 	// standaloneName is the Valkey CR run with cluster mode disabled.
 	standaloneName = "e2e-standalone"
+	// haName is the Valkey CR with a primary and replicas that its Sentinels
+	// fail over, behind HAProxy.
+	haName = "e2e-ha"
 	// rolloutName is the Valkey CR with replicas whose pods are rolled while
 	// a client keeps writing.
 	rolloutName = "e2e-rollout"
@@ -814,6 +817,8 @@ var _ = Describe("valkey-operator", Ordered, func() {
 		_, _ = kubectl("delete", "valkey", ephemeralName, "--ignore-not-found", "--wait=true")
 		_, _ = kubectl("delete", "valkey", standaloneName, "--ignore-not-found", "--wait=true")
 		_, _ = kubectl("delete", "pvc", "-l", "app.kubernetes.io/instance="+standaloneName, "--ignore-not-found")
+		_, _ = kubectl("delete", "valkey", haName, "--ignore-not-found", "--wait=true")
+		_, _ = kubectl("delete", "pvc", "-l", "app.kubernetes.io/instance="+haName, "--ignore-not-found")
 		_, _ = kubectl("delete", "valkey", tlsName, "--ignore-not-found", "--wait=true")
 		_, _ = kubectl("delete", "pvc", "-l", "app.kubernetes.io/instance="+tlsName, "--ignore-not-found")
 		// cert-manager leaves the Secrets it issued behind.
@@ -1116,6 +1121,197 @@ spec:
 		out, err = valkeyCLI(pod, string(pw), "", "dbsize")
 		Expect(err).NotTo(HaveOccurred(), out)
 		Expect(strings.TrimSpace(out)).To(Equal("100"))
+	})
+
+	It("fails a primary with replicas over through Sentinel, behind HAProxy", Label("pr", "shard3"), func() {
+		Expect(apply(fmt.Sprintf(`apiVersion: hyperspike.io/v1
+kind: Valkey
+metadata:
+  name: %s
+  namespace: default
+spec:
+  standalone: true
+  replicas: 2
+  volumePermissions: true
+  prometheus: true
+  sentinel:
+    downAfterMilliseconds: 5000
+`, haName))).To(Succeed())
+		waitForReady(haName, 3)
+		Eventually(func(g Gomega) {
+			out, err := kubectl("get", "sts", haName+"-sentinel", "-o", "jsonpath={.status.readyReplicas}")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(out).To(Equal("3"))
+			out, err = kubectl("get", "deploy", haName+"-haproxy", "-o", "jsonpath={.status.readyReplicas}")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(out).To(Equal("2"))
+		}, 5*time.Minute, 5*time.Second).Should(Succeed())
+		expectNodeStatus(haName, 1, 2, true)
+		pw := crPassword(haName)
+
+		// Every command runs in a server's pod, which has valkey-cli, and
+		// reaches the Valkey through its Services, as a client would.
+		via := func(host string, port int, args ...string) (string, error) {
+			pod := readyPod(haName)
+			return valkeyCLI(pod, pw, "", append([]string{"-h", host, "-p", strconv.Itoa(port)}, args...)...)
+		}
+		named := func() string {
+			out, err := via(haName+"-sentinel", 26379, "SENTINEL", "get-master-addr-by-name", "mymaster")
+			Expect(err).NotTo(HaveOccurred(), out)
+			host, _, _ := strings.Cut(strings.TrimSpace(out), ".")
+			return host
+		}
+		primary := func() string {
+			nodes, err := getNodeStatus(haName)
+			Expect(err).NotTo(HaveOccurred())
+			for _, n := range nodes {
+				if n.Role == "primary" {
+					return n.Name
+				}
+			}
+			return ""
+		}
+		write := func(prefix string) {
+			var b strings.Builder
+			for i := 1; i <= 100; i++ {
+				fmt.Fprintf(&b, "SET %s:%d %d\n", prefix, i, i)
+			}
+			Eventually(func(g Gomega) {
+				out, err := valkeyCLI(readyPod(haName), pw, b.String(), "-h", haName)
+				g.Expect(err).NotTo(HaveOccurred(), out)
+				g.Expect(out).NotTo(ContainSubstring("READONLY"))
+				g.Expect(strings.Count(out, "OK")).To(Equal(100), out)
+			}, 2*time.Minute, 2*time.Second).Should(Succeed())
+		}
+		expectKeys := func(prefixes ...string) {
+			Eventually(func(g Gomega) {
+				out, err := via(haName, 6379, "DBSIZE")
+				g.Expect(err).NotTo(HaveOccurred(), out)
+				g.Expect(strings.TrimSpace(out)).To(Equal(strconv.Itoa(100 * len(prefixes))))
+				for _, p := range prefixes {
+					out, err = via(haName, 6379, "GET", p+":100")
+					g.Expect(err).NotTo(HaveOccurred(), out)
+					g.Expect(strings.TrimSpace(out)).To(Equal("100"))
+				}
+			}, 2*time.Minute, 2*time.Second).Should(Succeed())
+		}
+		waitForFailover := func(from string) string {
+			var to string
+			Eventually(func(g Gomega) {
+				to = named()
+				g.Expect(to).NotTo(Equal(from))
+				g.Expect(to).To(HavePrefix(haName + "-"))
+			}, 3*time.Minute, 2*time.Second).Should(Succeed())
+			// A failover the Sentinels make while the pods all stay up
+			// raises no Kubernetes event, so it reaches status.nodes only at
+			// the operator's next look: the periodic one is nodeStatusRefresh
+			// (5m) away, so poke the Valkey for one.
+			Eventually(func() string {
+				_, err := kubectl("annotate", "valkey", haName, "--overwrite",
+					fmt.Sprintf("e2e.hyperspike.io/poke=%d", time.Now().UnixNano()))
+				Expect(err).NotTo(HaveOccurred())
+				return primary()
+			}, 2*time.Minute, 5*time.Second).Should(Equal(to))
+			waitForReady(haName, 3)
+			expectNodeStatus(haName, 1, 2, true)
+			Expect(primary()).To(Equal(to))
+			return to
+		}
+
+		By("serving reads and writes through HAProxy, and the primary through Sentinel")
+		first := primary()
+		Expect(named()).To(Equal(first))
+		write("a")
+		expectKeys("a")
+		out, err := via(haName, 6379, "ROLE")
+		Expect(err).NotTo(HaveOccurred(), out)
+		Expect(out).To(HavePrefix("master"))
+
+		By("delivering a PUBLISH to a subscriber, both through HAProxy")
+		sub := exec.Command("kubectl", "exec", readyPod(haName), "-c", "valkey", "--",
+			"timeout", "20", "valkey-cli", "-a", pw, "--no-auth-warning", "-h", haName, "SUBSCRIBE", "e2e-channel") // #nosec G204
+		var subOut strings.Builder
+		sub.Stdout = &subOut
+		Expect(sub.Start()).To(Succeed())
+		Eventually(func(g Gomega) {
+			out, err := via(haName, 6379, "PUBLISH", "e2e-channel", "hello")
+			g.Expect(err).NotTo(HaveOccurred(), out)
+			g.Expect(strings.TrimSpace(out)).To(Equal("1"))
+		}, 15*time.Second, time.Second).Should(Succeed())
+		_ = sub.Wait()
+		Expect(subOut.String()).To(ContainSubstring("hello"))
+
+		By("failing the primary over when its pod is deleted")
+		_, err = kubectl("delete", "pod", first, "--wait=false")
+		Expect(err).NotTo(HaveOccurred())
+		second := waitForFailover(first)
+		write("b")
+		expectKeys("a", "b")
+
+		By("failing the primary over when its server crashes, and holding it back until a replica took over")
+		out, _ = valkeyCLI(second, pw, "", "SHUTDOWN", "NOSAVE")
+		Expect(out).NotTo(ContainSubstring("ERR"))
+		third := waitForFailover(second)
+		Expect(third).NotTo(Equal(second))
+		logs, err := kubectl("logs", second, "-c", "valkey")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(logs).To(ContainSubstring("starting as a replica of " + third))
+		write("c")
+		expectKeys("a", "b", "c")
+
+		By("reading from a replica through the replicas Service, which refuses writes")
+		Eventually(func(g Gomega) {
+			out, err := via(haName+"-replicas", 6379, "ROLE")
+			g.Expect(err).NotTo(HaveOccurred(), out)
+			g.Expect(out).To(HavePrefix("slave"))
+			out, err = via(haName+"-replicas", 6379, "GET", "c:100")
+			g.Expect(err).NotTo(HaveOccurred(), out)
+			g.Expect(strings.TrimSpace(out)).To(Equal("100"))
+		}, time.Minute, 2*time.Second).Should(Succeed())
+		out, _ = via(haName+"-replicas", 6379, "SET", "x", "y")
+		Expect(out).To(ContainSubstring("READONLY"))
+
+		By("serving the Sentinels' and HAProxy's metrics")
+		metrics := func(component, want string) {
+			Eventually(func(g Gomega) {
+				ip, err := kubectl("get", "pods", "-l", "app.kubernetes.io/instance="+haName+",app.kubernetes.io/component="+component,
+					"-o", "jsonpath={.items[0].status.podIP}")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(ip).NotTo(BeEmpty())
+				out, err := kubectl("exec", readyPod(haName), "-c", "valkey", "--", "wget", "-qO-", "http://"+ip+":9121/metrics")
+				g.Expect(err).NotTo(HaveOccurred(), out)
+				g.Expect(out).To(ContainSubstring(want))
+			}, time.Minute, 5*time.Second).Should(Succeed())
+		}
+		metrics("valkey-sentinel", "redis_sentinel_masters 1")
+		metrics("valkey-sentinel", `redis_sentinel_master_status{master_address="`+third+".")
+		metrics("valkey-haproxy", "haproxy_backend_active_servers")
+
+		By("waking from hibernation with the primary it had, not the first pod")
+		before := primary()
+		if before == haName+"-0" {
+			out, err := via(haName+"-sentinel", 26379, "SENTINEL", "FAILOVER", "mymaster")
+			Expect(err).NotTo(HaveOccurred(), out)
+			before = waitForFailover(before)
+		}
+		_, err = kubectl("annotate", "valkey", haName, "hyperspike.io/hibernation=on", "--overwrite")
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func(g Gomega) {
+			cond, err := kubectl("get", "valkey", haName, "-o", `jsonpath={.status.conditions[?(@.type=="Hibernated")].status}`)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(cond).To(Equal("True"))
+		}, 5*time.Minute, 5*time.Second).Should(Succeed())
+		recorded, err := kubectl("get", "configmap", haName+"-sentinel-state", "-o", "jsonpath={.data.primary}")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(recorded).To(HavePrefix(before + "."))
+		_, err = kubectl("annotate", "valkey", haName, "hyperspike.io/hibernation-")
+		Expect(err).NotTo(HaveOccurred())
+		waitForReady(haName, 3)
+		expectNodeStatus(haName, 1, 2, true)
+		Expect(primary()).To(Equal(before))
+		Expect(named()).To(Equal(before))
+		expectKeys("a", "b", "c")
+		Expect(eventReasons(haName)).NotTo(ContainSubstring("SentinelReset"))
 	})
 
 	It("rolls a cluster with replicas without failing writes", Label("pr", "shard2"), func() {

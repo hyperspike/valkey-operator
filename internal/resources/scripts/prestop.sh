@@ -56,6 +56,49 @@ if [ "$VALKEY_TLS_ENABLED" = "yes" ] && [ -n "$VALKEY_TLS_PORT_NUMBER" ]; then
   PORT=$VALKEY_TLS_PORT_NUMBER
 fi
 
+# A server of a Valkey with sentinel: a primary with a replica in sync asks
+# the Sentinels to fail it over (SENTINEL FAILOVER, which picks the replica
+# and has this server replicate from it), and waits until it is a replica.
+if [ "$VALKEY_SENTINEL" = "yes" ]; then
+  # shellcheck disable=SC1091 # sentinel.env is the operator's.
+  [ -r /scripts/sentinel.env ] && . /scripts/sentinel.env
+  repl=$(cli localhost "$PORT" INFO replication | tr -d '\r') || exit 0
+  echo "$repl" | grep -q '^role:master' || exit 0
+  echo "$repl" | grep -q '^slave[0-9]*:.*state=online' || exit 0
+  failed_over=no
+  for s in $VALKEY_SENTINEL_HOSTS; do
+    set -- -h "$s" -p "${VALKEY_SENTINEL_PORT:-26379}" SENTINEL FAILOVER "$VALKEY_SENTINEL_MASTER"
+    if [ -n "$VALKEY_SENTINEL_USER" ]; then set -- --user "$VALKEY_SENTINEL_USER" "$@"; fi
+    if [ "$VALKEY_TLS_ENABLED" = "yes" ]; then
+      set -- --tls --cacert "$VALKEY_TLS_CA_FILE" --cert "$VALKEY_TLS_CERT_FILE" --key "$VALKEY_TLS_KEY_FILE" "$@"
+    fi
+    # With anonymousAuth there is no password: an empty REDISCLI_AUTH
+    # would send AUTH "", which a Sentinel without one refuses.
+    out=$(
+      unset REDISCLI_AUTH
+      if [ -n "$VALKEY_SENTINEL_PASSWORD" ]; then export REDISCLI_AUTH="$VALKEY_SENTINEL_PASSWORD"; fi
+      timeout -s 15 5 valkey-cli "$@" 2>&1 | tr -d '\r'
+    )
+    # INPROG: a failover is under way already.
+    if [ "$out" = "OK" ] || echo "$out" | grep -q INPROG; then
+      echo "asked $s to fail this primary over"
+      failed_over=yes
+      break
+    fi
+    echo "$s: $out"
+  done
+  [ "$failed_over" = yes ] || exit 0
+  while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+    if [ "$(cli localhost "$PORT" ROLE | head -n 1 | tr -d '\r')" = "slave" ]; then
+      echo "now a replica"
+      exit 0
+    fi
+    sleep 1
+  done
+  echo "the failover did not complete within ${WAIT}s"
+  exit 0
+fi
+
 cli localhost "$PORT" INFO cluster | tr -d '\r' | grep -q '^cluster_enabled:1' || exit 0
 
 repl=$(cli localhost "$PORT" INFO replication | tr -d '\r') || exit 0

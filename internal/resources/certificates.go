@@ -58,6 +58,13 @@ func Certificate(valkey *hyperv1.Valkey, domains ...string) *certv1.Certificate 
 			},
 		},
 	}
+	if Sentinel(valkey) {
+		s, h, r := SentinelName(valkey), SentinelHeadlessName(valkey), ReplicasServiceName(valkey)
+		cert.Spec.DNSNames = append(cert.Spec.DNSNames,
+			s, s+"."+valkey.Namespace+".svc", s+"."+valkey.Namespace+".svc."+domain,
+			r, r+"."+valkey.Namespace+".svc", r+"."+valkey.Namespace+".svc."+domain,
+			"*."+h+"."+valkey.Namespace+".svc", "*."+h+"."+valkey.Namespace+".svc."+domain)
+	}
 	cert.Spec.DNSNames = append(cert.Spec.DNSNames, domains...)
 	return cert
 }

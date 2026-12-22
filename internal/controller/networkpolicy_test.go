@@ -384,3 +384,57 @@ func TestReconcileNetworkPolicyStaleStatus(t *testing.T) {
 		t.Fatal("deleted a NetworkPolicy the Valkey doesn't control")
 	}
 }
+
+// TestSentinelPolicies: with sentinel, every type of policy also protects
+// the Sentinels and HAProxy, and opens their ports to who reaches them.
+func TestSentinelPolicies(t *testing.T) {
+	ports := func(ps []networkingv1.NetworkPolicyPort) []int32 {
+		out := make([]int32, 0, len(ps))
+		for _, p := range ps {
+			out = append(out, p.Port.IntVal)
+		}
+		return out
+	}
+	vk := netpolValkey(hyperv1.NetworkPolicyKubernetes)
+	plain := kubernetesPolicySpec(vk, desiredPolicyRules(vk, nil, "op"))
+	vk.Spec.Standalone = true
+	vk.Spec.Sentinel = &hyperv1.SentinelSpec{}
+	vk.Spec.ServiceMonitor = true
+	spec := kubernetesPolicySpec(vk, desiredPolicyRules(vk, nil, "op"))
+
+	if got := plain.PodSelector.MatchExpressions[0].Values; !cmp.Equal(got, []string{resources.Valkey, resources.ValkeySurge}) {
+		t.Fatalf("a Valkey without sentinel protects %v", got)
+	}
+	want := []string{resources.Valkey, resources.ValkeySurge, resources.ValkeySentinel, resources.ValkeyHAProxy}
+	if got := spec.PodSelector.MatchExpressions[0].Values; !cmp.Equal(got, want) {
+		t.Fatalf("protects %v, want %v", got, want)
+	}
+	for i, want := range [][]int32{
+		{6379, 16379, 26379}, // own pods
+		{6379, 26379},        // the operator
+		{6379, 6380, 26379},  // clients
+		{9121},               // metrics
+	} {
+		if got := ports(spec.Ingress[i].Ports); !cmp.Equal(got, want) {
+			t.Errorf("rule %d opens %v, want %v", i, got, want)
+		}
+	}
+	if got := ports(plain.Ingress[2].Ports); !cmp.Equal(got, []int32{6379}) {
+		t.Errorf("a Valkey without sentinel opens %v to clients", got)
+	}
+
+	calico := calicoPolicySpecFor(vk, desiredPolicyRules(vk, nil, "op"))
+	if !strings.Contains(calico.Selector, "'"+resources.ValkeyHAProxy+"'") {
+		t.Errorf("Calico selector %q leaves HAProxy out", calico.Selector)
+	}
+	if got := calico.Ingress[2].Destination.Ports; !cmp.Equal(got, []int64{6379, 6380, 26379}) {
+		t.Errorf("Calico opens %v to clients", got)
+	}
+	cilium := ciliumPolicySpecFor(vk, desiredPolicyRules(vk, nil, "op"))
+	if got := cilium.EndpointSelector.MatchExpressions[0].Values; !cmp.Equal(got, want) {
+		t.Errorf("Cilium protects %v", got)
+	}
+	if got := cilium.Ingress[0].ToPorts[0].Ports; len(got) != 3 || got[2].Port != "26379" {
+		t.Errorf("Cilium opens %v to the Valkey's own pods", got)
+	}
+}

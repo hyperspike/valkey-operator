@@ -22,3 +22,6 @@ Delete` (except with `workloadModel: PerNode`, where scaling a node's
 StatefulSet to 0 leaves its claim), or with persistence mode `none`.
 A surge rollout under way finishes first, so no shard is left on a surge
 pod's emptyDir.
+
+A Valkey with [`sentinel`](sentinel.md#hibernation) stops its Sentinels
+before its servers, and wakes with the primary it had.

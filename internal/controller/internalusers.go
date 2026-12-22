@@ -36,10 +36,15 @@ import (
 //
 // The probes and the preStop hook still use the default user.
 
-// newInternalPasswords generates the internal users' passwords.
-func newInternalPasswords() (resources.InternalPasswords, error) {
+// newInternalPasswords generates the internal users' passwords, _sentinel's
+// with them for a Valkey with sentinel.
+func newInternalPasswords(valkey *hyperv1.Valkey) (resources.InternalPasswords, error) {
 	var p resources.InternalPasswords
-	for _, pw := range []*string{&p.Operator, &p.Replication, &p.Exporter} {
+	pws := []*string{&p.Operator, &p.Replication, &p.Exporter}
+	if resources.Sentinel(valkey) {
+		pws = append(pws, &p.Sentinel)
+	}
+	for _, pw := range pws {
 		var err error
 		if *pw, err = randString(32); err != nil {
 			return p, err

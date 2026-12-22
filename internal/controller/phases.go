@@ -76,6 +76,7 @@ func (r *ValkeyReconciler) phases() []phase {
 		{"security", r.securityPhase},
 		{"services", r.servicesPhase},
 		{"workload", r.workloadPhase},
+		{"sentinel", r.sentinelPhase},
 		{"topology", r.topologyPhase},
 		{"rollout", r.rolloutPhase},
 		{"persistence", r.persistencePhase},

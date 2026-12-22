@@ -1932,6 +1932,8 @@ spec:
 
                   Note: This field currently creates extra primary nodes.
                   Follow  https://github.com/hyperspike/valkey-operator/issues/186 for details
+
+                  With sentinel, it is the number of replicas of the one primary.
                 format: int32
                 type: integer
               resources:
@@ -2037,6 +2039,208 @@ spec:
                       whose clients can't reach the temporary pods.
                     type: boolean
                 type: object
+              sentinel:
+                description: |-
+                  Sentinel runs a standalone primary with replicas replicas, Valkey
+                  Sentinel to fail it over, and HAProxy in front of it, for clients
+                  that don't speak the cluster protocol. The Valkey's Service then
+                  reaches HAProxy, which sends every connection to the current
+                  primary, and <name>-sentinel serves the Sentinel protocol on port
+                  26379. It needs standalone: true, and can only be set at creation.
+                properties:
+                  downAfterMilliseconds:
+                    default: 10000
+                    description: |-
+                      DownAfterMilliseconds is how long the primary may not answer before a
+                      Sentinel finds it down. Changing it rolls the Sentinels.
+                    format: int32
+                    minimum: 1000
+                    type: integer
+                  failoverTimeout:
+                    default: 180000
+                    description: |-
+                      FailoverTimeout is how long, in milliseconds, a failover may take
+                      before another is tried. Changing it rolls the Sentinels.
+                    format: int32
+                    minimum: 1000
+                    type: integer
+                  haproxy:
+                    description: HAProxy configures the proxy in front of the primary.
+                    properties:
+                      image:
+                        default: haproxy:3.4.10-alpine
+                        description: Image to use for HAProxy.
+                        type: string
+                      replicas:
+                        default: 2
+                        description: Replicas is the number of HAProxy pods.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      resources:
+                        description: |-
+                          Resources of the HAProxy container. Defaults to 50m CPU and 64Mi
+                          memory requested, 256Mi limit.
+                        properties:
+                          claims:
+                            description: |-
+                              Claims lists the names of resources, defined in spec.resourceClaims,
+                              that are used by this container.
+
+                              This field depends on the
+                              DynamicResourceAllocation feature gate.
+
+                              This field is immutable. It can only be set for containers.
+                            items:
+                              description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                              properties:
+                                name:
+                                  description: |-
+                                    Name must match the name of one entry in pod.spec.resourceClaims of
+                                    the Pod where this field is used. It makes that resource available
+                                    inside a container.
+                                  type: string
+                                request:
+                                  description: |-
+                                    Request is the name chosen for a request in the referenced claim.
+                                    If empty, everything from the claim is made available, otherwise
+                                    only the result of this request.
+                                  type: string
+                              required:
+                              - name
+                              type: object
+                            type: array
+                            x-kubernetes-list-map-keys:
+                            - name
+                            x-kubernetes-list-type: map
+                          limits:
+                            additionalProperties:
+                              anyOf:
+                              - type: integer
+                              - type: string
+                              pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                              x-kubernetes-int-or-string: true
+                            description: |-
+                              Limits describes the maximum amount of compute resources allowed.
+                              More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                            type: object
+                          requests:
+                            additionalProperties:
+                              anyOf:
+                              - type: integer
+                              - type: string
+                              pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                              x-kubernetes-int-or-string: true
+                            description: |-
+                              Requests describes the minimum amount of compute resources required.
+                              If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                              otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                              More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                            type: object
+                        type: object
+                    type: object
+                  image:
+                    description: |-
+                      Image runs the Sentinels. Defaults to the Valkey's image, which has
+                      valkey-server, and so Sentinel, in it.
+                    type: string
+                  masterName:
+                    default: mymaster
+                    description: |-
+                      MasterName is the name the Sentinels monitor the primary by, which
+                      Sentinel clients ask for (Argo CD's --sentinelmaster). It cannot be
+                      changed.
+                    maxLength: 63
+                    minLength: 1
+                    pattern: ^[A-Za-z0-9._-]+$
+                    type: string
+                    x-kubernetes-validations:
+                    - message: masterName cannot be changed
+                      rule: self == oldSelf
+                  quorum:
+                    description: |-
+                      Quorum is how many Sentinels must find the primary down before a
+                      failover is attempted. Defaults to a majority of replicas. Changing
+                      it rolls the Sentinels.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  replicas:
+                    default: 3
+                    description: |-
+                      Replicas is the number of Sentinels. A failover needs a majority of
+                      them to agree, so run an odd number, on as many Kubernetes nodes.
+                      Changing it adds or removes Sentinels, and rolls them when it moves
+                      the default quorum.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  resources:
+                    description: |-
+                      Resources of the Sentinel container. Defaults to 50m CPU and 64Mi
+                      memory requested, 128Mi limit.
+                    properties:
+                      claims:
+                        description: |-
+                          Claims lists the names of resources, defined in spec.resourceClaims,
+                          that are used by this container.
+
+                          This field depends on the
+                          DynamicResourceAllocation feature gate.
+
+                          This field is immutable. It can only be set for containers.
+                        items:
+                          description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                          properties:
+                            name:
+                              description: |-
+                                Name must match the name of one entry in pod.spec.resourceClaims of
+                                the Pod where this field is used. It makes that resource available
+                                inside a container.
+                              type: string
+                            request:
+                              description: |-
+                                Request is the name chosen for a request in the referenced claim.
+                                If empty, everything from the claim is made available, otherwise
+                                only the result of this request.
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                      limits:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: |-
+                          Limits describes the maximum amount of compute resources allowed.
+                          More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                        type: object
+                      requests:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: |-
+                          Requests describes the minimum amount of compute resources required.
+                          If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                          otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                          More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                        type: object
+                    type: object
+                type: object
+                x-kubernetes-validations:
+                - message: quorum cannot be more than the Sentinels' replicas
+                  rule: '!has(self.quorum) || self.quorum <= (has(self.replicas) ?
+                    self.replicas : 3)'
               serviceMonitor:
                 default: false
                 description: |-
@@ -2082,8 +2286,8 @@ spec:
                   (cluster-enabled no) instead of a Valkey Cluster. The operator deploys
                   one pod and skips the cluster bootstrap (CLUSTER MEET, slot assignment,
                   rebalancing and cluster-announce-ip). nodes is ignored (it still shows
-                  in kubectl get, as it defaults to 3) and replicas must be 0. It cannot
-                  be changed after creation.
+                  in kubectl get, as it defaults to 3) and replicas must be 0, unless
+                  sentinel is set. It cannot be changed after creation.
                 type: boolean
               storage:
                 description: |-
@@ -2856,9 +3060,25 @@ spec:
             - message: 'emptyDir cannot be added or removed after creation: the StatefulSet''s
                 volumes are immutable'
               rule: has(self.emptyDir) == has(oldSelf.emptyDir)
-            - message: replicas must be 0 when standalone is true
+            - message: replicas must be 0 when standalone is true, unless sentinel
+                is set
               rule: '!has(self.standalone) || !self.standalone || !has(self.replicas)
-                || self.replicas == 0'
+                || self.replicas == 0 || has(self.sentinel)'
+            - message: 'sentinel needs standalone: true'
+              rule: '!has(self.sentinel) || (has(self.standalone) && self.standalone)'
+            - message: sentinel cannot be added or removed after creation
+              rule: has(self.sentinel) == has(oldSelf.sentinel)
+            - message: 'externalAccess does not apply with sentinel yet: clients reach
+                the primary through the Valkey''s Service'
+              rule: '!has(self.sentinel) || !has(self.externalAccess) || !has(self.externalAccess.enabled)
+                || !self.externalAccess.enabled'
+            - message: workloadModel PerNode does not apply with sentinel yet
+              rule: '!has(self.sentinel) || !has(self.workloadModel) || self.workloadModel
+                != ''PerNode'''
+            - message: 'tlsClientAuth mode Required does not work with sentinel yet:
+                HAProxy''s health checks present no client certificate; use Optional'
+              rule: '!has(self.sentinel) || !has(self.tlsClientAuth) || self.tlsClientAuth.mode
+                != ''Required'''
             - message: standalone cannot be changed after creation
               rule: (has(self.standalone) && self.standalone) == (has(oldSelf.standalone)
                 && oldSelf.standalone)
@@ -3334,6 +3554,10 @@ spec:
             nodes'' StatefulSets are <name>-<i>'
           rule: '!has(self.spec) || !has(self.spec.workloadModel) || self.spec.workloadModel
             != ''PerNode'' || size(self.metadata.name) <= 47'
+        - message: 'the name of a Valkey with sentinel can have at most 43 characters:
+            its Sentinels'' StatefulSet is <name>-sentinel'
+          rule: '!has(self.spec) || !has(self.spec.sentinel) || size(self.metadata.name)
+            <= 43'
     served: true
     storage: true
     subresources:

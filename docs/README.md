@@ -19,6 +19,7 @@ cluster or a single server.
 - [Network policies](network-policies.md): who can connect, with Kubernetes, Calico or Cilium policies
 - [Service meshes](service-mesh.md): running in Istio, in sidecar or ambient mode
 - [Scheduling](scheduling.md): spreading pods over nodes and zones
+- [Sentinel and HAProxy](sentinel.md): a standalone primary with replicas, failed over by Sentinel, for clients without cluster support
 
 ## Running a cluster
 

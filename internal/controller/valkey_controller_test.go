@@ -475,6 +475,32 @@ var _ = Describe("Valkey Controller", func() {
 			Entry("standalone with replicas", "vk-val-6", hyperspikeiov1.ValkeySpec{
 				Standalone: true, Replicas: 1,
 			}, "replicas must be 0 when standalone is true"),
+			Entry("sentinel with replicas", "vk-val-s1", hyperspikeiov1.ValkeySpec{
+				Standalone: true, Replicas: 2, Sentinel: &hyperspikeiov1.SentinelSpec{},
+			}, ""),
+			Entry("sentinel without standalone", "vk-val-s2", hyperspikeiov1.ValkeySpec{
+				Replicas: 2, Sentinel: &hyperspikeiov1.SentinelSpec{},
+			}, "sentinel needs standalone: true"),
+			Entry("sentinel quorum over its replicas", "vk-val-s3", hyperspikeiov1.ValkeySpec{
+				Standalone: true, Sentinel: &hyperspikeiov1.SentinelSpec{Replicas: ptr.To[int32](3), Quorum: ptr.To[int32](4)},
+			}, "quorum cannot be more than the Sentinels' replicas"),
+			Entry("sentinel with external access", "vk-val-s4", hyperspikeiov1.ValkeySpec{
+				Standalone: true, Sentinel: &hyperspikeiov1.SentinelSpec{},
+				ExternalAccess: &hyperspikeiov1.ExternalAccess{Enabled: true, Type: "Proxy"},
+			}, "externalAccess does not apply with sentinel"),
+			Entry("sentinel with PerNode", "vk-val-s5", hyperspikeiov1.ValkeySpec{
+				Standalone: true, Sentinel: &hyperspikeiov1.SentinelSpec{}, WorkloadModel: hyperspikeiov1.WorkloadPerNode,
+			}, "workloadModel PerNode does not apply with sentinel"),
+			Entry("sentinel with tlsClientAuth Required", "vk-val-s6", hyperspikeiov1.ValkeySpec{
+				Standalone: true, Sentinel: &hyperspikeiov1.SentinelSpec{},
+				TLS: true, TLSClientAuth: &hyperspikeiov1.TLSClientAuthSpec{Mode: "Required"},
+			}, "tlsClientAuth mode Required does not work with sentinel"),
+			Entry("sentinel with a bad master name", "vk-val-s7", hyperspikeiov1.ValkeySpec{
+				Standalone: true, Sentinel: &hyperspikeiov1.SentinelSpec{MasterName: "my master"},
+			}, "spec.sentinel.masterName"),
+			Entry("sentinel with a long name", "vk-val-s8-a-name-that-is-longer-than-forty-three", hyperspikeiov1.ValkeySpec{
+				Standalone: true, Sentinel: &hyperspikeiov1.SentinelSpec{},
+			}, "at most 43 characters"),
 			Entry("issuerRef", "vk-val-7", hyperspikeiov1.ValkeySpec{
 				IssuerRef: &hyperspikeiov1.IssuerRef{Name: "ca", Kind: "Issuer"},
 			}, ""),
@@ -617,6 +643,34 @@ var _ = Describe("Valkey Controller", func() {
 			err = k8sClient.Update(ctx, valkey)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("emptyDir cannot be added or removed"))
+		})
+
+		It("refuses to add or remove sentinel, or rename its master, after creation", func() {
+			nn := createValkey("vk-sentinel-switch", hyperspikeiov1.ValkeySpec{Standalone: true})
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			valkey.Spec.Sentinel = &hyperspikeiov1.SentinelSpec{}
+			err := k8sClient.Update(ctx, valkey)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("sentinel cannot be added or removed"))
+
+			nn = createValkey("vk-sentinel-switch-2", hyperspikeiov1.ValkeySpec{
+				Standalone: true, Replicas: 1, Sentinel: &hyperspikeiov1.SentinelSpec{},
+			})
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			Expect(valkey.Spec.Sentinel.MasterName).To(Equal("mymaster"))
+			Expect(ptr.Deref(valkey.Spec.Sentinel.Replicas, 0)).To(Equal(int32(3)))
+			valkey.Spec.Sentinel.MasterName = "other"
+			err = k8sClient.Update(ctx, valkey)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("masterName cannot be changed"))
+
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			valkey.Spec.Sentinel = nil
+			valkey.Spec.Replicas = 0
+			err = k8sClient.Update(ctx, valkey)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("sentinel cannot be added or removed"))
 		})
 	})
 
