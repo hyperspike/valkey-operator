@@ -48,7 +48,10 @@ const (
 	// fail over, behind HAProxy.
 	haName = "e2e-ha"
 	// rolloutName is the Valkey CR with replicas whose pods are rolled while
-	// a client keeps writing.
+	// a client keeps writing. Its primaryPlacement is Any: its specs check
+	// that a stopped primary comes back as a replica, and spreading the
+	// primaries over CI's two workers would promote it again (#550). The
+	// e2e-spread Valkey covers spreading.
 	rolloutName = "e2e-rollout"
 	// ephemeralName is the Valkey CR with replicas on emptyDir, whose
 	// replaced pods come back empty and resync from their shard.
@@ -376,6 +379,59 @@ func replies(out string) []string {
 		}
 	}
 	return lines
+}
+
+// dumpOnFailure writes what a failed spec needs to tell a handover that never
+// happened from one undone later to the GinkgoWriter, which the report shows
+// only for a failed spec: each pod's host, CLUSTER NODES and INFO
+// replication, the Valkey's and its pods' events, and the operator's logs
+// since the spec started. For DeferCleanup, which runs it after the spec.
+func dumpOnFailure(name string, pods int) {
+	if !CurrentSpecReport().Failed() {
+		return
+	}
+	w := GinkgoWriter
+	section := func(title, out string, err error) {
+		_, _ = fmt.Fprintf(w, "\n===== %s =====\n%s\n", title, strings.TrimRight(out, "\n"))
+		if err != nil {
+			_, _ = fmt.Fprintf(w, "(error: %v)\n", err)
+		}
+	}
+	out, err := kubectl("get", "pods", "-l", "app.kubernetes.io/instance="+name, "-o", "wide")
+	section("pods of "+name, out, err)
+	pw, err := kubectl("get", "secret", name, "-o", "jsonpath={.data.password}")
+	if err == nil {
+		b, derr := base64.StdEncoding.DecodeString(pw)
+		pw, err = string(b), derr
+	}
+	if err != nil {
+		section("password of "+name, "", err)
+	} else {
+		for i := range pods {
+			pod := fmt.Sprintf("%s-%d", name, i)
+			out, err := valkeyCLI(pod, pw, "", "cluster", "nodes")
+			section(pod+": CLUSTER NODES", out, err)
+			out, err = valkeyCLI(pod, pw, "", "info", "replication")
+			section(pod+": INFO replication", out, err)
+		}
+	}
+	out, err = kubectl("get", "valkey", name, "-o", "jsonpath={.status.nodes}")
+	section(name+": status.nodes", out, err)
+	out, err = kubectl("get", "events", "--sort-by=.lastTimestamp", "-o",
+		`jsonpath={range .items[*]}{.lastTimestamp} {.involvedObject.name} {.type} {.reason}: {.message}{"\n"}{end}`)
+	if err == nil {
+		var lines []string
+		for _, l := range utils.GetNonEmptyLines(out) {
+			if f := strings.Fields(l); len(f) > 1 && (f[1] == name || strings.HasPrefix(f[1], name+"-")) {
+				lines = append(lines, l)
+			}
+		}
+		out = strings.Join(lines, "\n")
+	}
+	section("events of "+name+" and its pods", out, err)
+	out, err = kubectl("logs", "-n", namespace, "deploy/valkey-operator-controller-manager",
+		"--since-time="+CurrentSpecReport().StartTime.UTC().Format(time.RFC3339), "--tail=3000")
+	section("operator logs since the spec started", out, err)
 }
 
 // eventReasons lists the reasons of the events recorded for the named object.
@@ -1315,6 +1371,7 @@ spec:
 	})
 
 	It("rolls a cluster with replicas without failing writes", Label("pr", "shard2"), func() {
+		DeferCleanup(dumpOnFailure, rolloutName, 6)
 		manifest := fmt.Sprintf(`apiVersion: hyperspike.io/v1
 kind: Valkey
 metadata:
@@ -1325,6 +1382,7 @@ spec:
   replicas: 1
   volumePermissions: true
   prometheus: true
+  primaryPlacement: Any
 `, rolloutName)
 		apply := exec.Command("kubectl", "apply", "-f", "-")
 		apply.Stdin = strings.NewReader(manifest)
@@ -1498,6 +1556,7 @@ spec:
 	})
 
 	It("hands a primary's slots over when its node is drained", func() {
+		DeferCleanup(dumpOnFailure, rolloutName, 6)
 		pw := crPassword(rolloutName)
 		primary := primaryPod(rolloutName, pw, 6)
 		host, err := kubectl("get", "pod", primary, "-o", "jsonpath={.spec.nodeName}")
