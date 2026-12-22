@@ -59,7 +59,7 @@ leave alone.
 The fields split into two kinds:
 
 * **The contract**, which must be identical in every member: the member
-  list, the home and its epoch, the shard count, auth, TLS on or off, the
+  list, the home and its epoch, the shard count, auth, TLS (required), the
   network mode and the clusterset domain. This goes in a new `ValkeyGlobal`
   (`api/v1/valkeyglobal_types.go`, short name `vkg`). The same object is
   applied in every member cluster, and GitOps keeps the copies in sync.
@@ -83,7 +83,7 @@ spec:
   shards: 3              # default 3
   network: ClusterMesh   # default; the only value in v1
   clusterSetDomain: clusterset.local   # default
-  tls: true
+  tls: true              # default and required: the plaintext bus is unauthenticated
   servicePassword: {name: cache-auth, key: password}   # or anonymousAuth: true
 status:                  # this cluster's view, written by its own operator
   member: east
@@ -125,6 +125,7 @@ member-from-hostname parsing need no extra configuration.
 * `homeEpoch` never decreases, and changing `home` requires a higher
   `homeEpoch`. That makes promotion an explicit, ordered act, and lets a
   member coming back with a stale copy tell that it was superseded.
+* `tls` must be true (the default). See "Securing the cluster bus".
 * `network` and `clusterSetDomain` are immutable. The domain is part of
   every node's announced hostname.
 * Members can be added.
@@ -132,7 +133,9 @@ member-from-hostname parsing need no extra configuration.
 **Checked at runtime** (the operator can't see across clusters at admission):
 the member `Valkey` against the `ValkeyGlobal` (`MemberMismatch`): its
 member must be listed, and its `nodes`, `tls`, `anonymousAuth` and
-`servicePassword` (Secret name and key) must equal the global's. External
+`servicePassword` (Secret name and key) must equal the global's. A
+`ValkeyGlobal` with `tls: false`, stored before the CRD refused it, is a
+mismatch too. External
 access is refused. The Valkey version is checked too (`UnsupportedVersion`),
 and so is a newer home announced elsewhere (`SplitHome`, see "Fencing"). Until a mismatch
 is fixed, the reconcile creates nothing and leaves `Ready` false, with a
@@ -181,6 +184,29 @@ the seeds. Valkey's gossip and replication connect to the announced IP. The
 announced hostname only affects what clients are redirected to. So "is the
 announced IP routable from the other cluster" is the deciding question.
 
+### Securing the cluster bus
+
+Valkey's cluster bus has no authentication of its own. In plaintext it trusts
+every message on 16379: a host that reaches the port can `MEET` its way in,
+claim slots with a higher config epoch (the nodes that lose them drop their
+keys), trigger failovers and redirect clients to itself. The service password
+does not cover the bus. A global cluster carries the bus across cluster
+boundaries, and with `network: LoadBalancer` onto load balancers, so the
+operator requires `tls: true` on the `ValkeyGlobal` (CEL) and on every member
+(`MemberMismatch`).
+
+With TLS (`tls-cluster yes`), Valkey asks every node on the bus for a
+certificate and checks it against the CA. That makes the CA the trust
+boundary:
+
+* The members' issuers must chain to one CA that signs certificates only for
+  this global Valkey's nodes. A shared or public CA (an ACME issuer, a
+  company-wide CA) would let anyone holding a certificate from it join.
+* Still restrict the network: with `network: LoadBalancer`, make the load
+  balancers internal and limit their sources with the cloud's settings in
+  `spec.loadBalancer.annotations`; with ClusterMesh, allow 6379/16379 only
+  from the `Valkey`'s pods in the member clusters (see below).
+
 ### `network: clusterMesh` (Cilium ClusterMesh), primary target
 
 ClusterMesh routes pod IPs between clusters natively (non-overlapping PodCIDRs
@@ -221,7 +247,10 @@ refuses:
 
 * **Every pod** (replicas too) gets its own LoadBalancer Service,
   `<name>-global-<i>`, selecting it by `statefulset.kubernetes.io/pod-name`
-  with the client and bus ports (`upsertGlobalLBServices`). The Services
+  with the client and bus ports (`upsertGlobalLBServices`). On most clouds
+  an unannotated LoadBalancer is public: use `spec.loadBalancer.annotations`
+  to make it internal and to limit its sources. TLS is required either way,
+  see "Securing the cluster bus". The Services
   publish not-ready addresses: a node is only Ready once the cluster is,
   which it can't be before the other members reach it.
   `spec.loadBalancer.annotations` goes on each, for the cloud's settings

@@ -195,10 +195,16 @@ spec:
                 minimum: 1
                 type: integer
               tls:
-                default: false
+                default: true
                 description: |-
-                  TLS must match every member's spec.tls. With TLS the members' issuers
-                  must chain to the same CA.
+                  TLS must be true and match every member's spec.tls. The cluster bus
+                  (port 16379) has no authentication of its own: without TLS any host
+                  that reaches it can join the cluster, take slots and drop keys, and a
+                  global cluster exposes the bus to other clusters (and, with network
+                  LoadBalancer, to whatever reaches the load balancers). With TLS, Valkey
+                  requires a certificate from every node on the bus, so the members'
+                  issuers must chain to the same CA, and that CA must sign certificates
+                  only for these Valkeys: anyone holding one it signed can join.
                 type: boolean
             required:
             - home
@@ -207,6 +213,10 @@ spec:
             x-kubernetes-validations:
             - message: home must be one of the members
               rule: self.members.exists(m, m.name == self.home)
+            - message: 'tls is required: the plaintext cluster bus authenticates nothing,
+                so any host that reaches port 16379 could join the cluster and take
+                its slots'
+              rule: self.tls
             - message: 'set servicePassword, or anonymousAuth: true; a generated password
                 would differ per member'
               rule: has(self.servicePassword) != (has(self.anonymousAuth) && self.anonymousAuth)

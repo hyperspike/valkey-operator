@@ -214,6 +214,12 @@ func globalMismatch(valkey *hyperv1.Valkey, global *hyperv1.ValkeyGlobal) string
 	if valkey.Spec.Shards != global.Spec.Shards {
 		return fmt.Sprintf("spec.nodes is %d, ValkeyGlobal %s has shards %d", valkey.Spec.Shards, global.Name, global.Spec.Shards)
 	}
+	// The plaintext cluster bus authenticates nothing: whoever reaches
+	// 16379 can join. The CRD requires tls; this holds a ValkeyGlobal
+	// stored before it did.
+	if !global.Spec.TLS {
+		return fmt.Sprintf("ValkeyGlobal %s has tls false: a global cluster requires tls, since the plaintext cluster bus lets anyone who reaches port 16379 join", global.Name)
+	}
 	if valkey.Spec.TLS != global.Spec.TLS {
 		return fmt.Sprintf("spec.tls is %t, ValkeyGlobal %s has tls %t", valkey.Spec.TLS, global.Name, global.Spec.TLS)
 	}

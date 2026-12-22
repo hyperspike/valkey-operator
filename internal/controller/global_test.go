@@ -28,6 +28,7 @@ func testGlobal(member string) (*hyperv1.Valkey, *hyperv1.ValkeyGlobal, *globalC
 		Spec: hyperv1.ValkeySpec{
 			Shards:          3,
 			ServicePassword: pw.DeepCopy(),
+			TLS:             true,
 			Global:          &hyperv1.GlobalMembership{Member: member},
 		},
 	}
@@ -41,6 +42,7 @@ func testGlobal(member string) (*hyperv1.Valkey, *hyperv1.ValkeyGlobal, *globalC
 			Network:          hyperv1.GlobalNetworkClusterMesh,
 			ClusterSetDomain: "clusterset.local",
 			ServicePassword:  pw,
+			TLS:              true,
 		},
 	}
 	return vk, g, &globalContext{spec: g.Spec, member: member}
@@ -88,7 +90,7 @@ func TestGlobalMismatch(t *testing.T) {
 	}{
 		"member":   {func(v *hyperv1.Valkey) { v.Spec.Global.Member = "north" }, "not in"},
 		"nodes":    {func(v *hyperv1.Valkey) { v.Spec.Shards = 4 }, "spec.nodes"},
-		"tls":      {func(v *hyperv1.Valkey) { v.Spec.TLS = true }, "spec.tls"},
+		"tls":      {func(v *hyperv1.Valkey) { v.Spec.TLS = false }, "spec.tls"},
 		"anon":     {func(v *hyperv1.Valkey) { v.Spec.AnonymousAuth = true }, "anonymousAuth"},
 		"password": {func(v *hyperv1.Valkey) { v.Spec.ServicePassword.Name = "other" }, "servicePassword"},
 		"nopass":   {func(v *hyperv1.Valkey) { v.Spec.ServicePassword = nil }, "servicePassword"},
@@ -104,9 +106,25 @@ func TestGlobalMismatch(t *testing.T) {
 	}
 }
 
+// A plaintext global is refused even when member and global agree on it:
+// the cluster bus would accept any node that reaches it.
+func TestGlobalClusterBusRequiresTLS(t *testing.T) {
+	for _, network := range []hyperv1.GlobalNetwork{hyperv1.GlobalNetworkClusterMesh, hyperv1.GlobalNetworkLoadBalancer} {
+		vk, g, _ := testGlobal("east")
+		vk.Spec.TLS, g.Spec.TLS = false, false
+		g.Spec.Network = network
+		if network == hyperv1.GlobalNetworkLoadBalancer {
+			g.Spec.Members[0].Seeds = []string{"10.0.0.1:6379"}
+			g.Spec.Members[1].Seeds = []string{"10.0.1.1:6379"}
+		}
+		if why := globalMismatch(vk, g); !strings.Contains(why, "requires tls") {
+			t.Errorf("%s: plaintext global accepted: %q", network, why)
+		}
+	}
+}
+
 func TestValkeyCommandForGlobal(t *testing.T) {
 	vk, _, g := testGlobal("west")
-	vk.Spec.TLS = true // would otherwise announce the cluster-local name
 	cmd := strings.Join(resources.Command(vk, g.view(vk)), " ")
 	want := "--cluster-announce-hostname $(POD_NAME).west.cache-headless.cache.svc.clusterset.local"
 	if !strings.Contains(cmd, want) || strings.Count(cmd, "--cluster-announce-hostname") != 1 {
