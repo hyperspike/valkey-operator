@@ -54,6 +54,49 @@ func TestProxyEnvoyConfig(t *testing.T) {
 	}
 }
 
+// TestProxyEnvoyAdminLoopback checks Envoy's unauthenticated admin API is
+// unreachable from the pod network, and that the upstream password sits in a
+// typed message, which /config_dump redacts, not a google.protobuf.Struct.
+func TestProxyEnvoyAdminLoopback(t *testing.T) {
+	for _, anonymous := range []bool{false, true} {
+		vk := &hyperv1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk", Namespace: "default"},
+			Spec: hyperv1.ValkeySpec{Shards: 3, AnonymousAuth: anonymous}}
+		cfg := envoyConfig(vk, "pw", "upstream-pw")
+		var parsed struct {
+			Admin struct {
+				Address struct {
+					SocketAddress struct {
+						Address string `json:"address"`
+					} `json:"socket_address"`
+				} `json:"address"`
+			} `json:"admin"`
+			StaticResources struct {
+				Clusters []struct {
+					Options map[string]map[string]any `json:"typed_extension_protocol_options"`
+				} `json:"clusters"`
+			} `json:"static_resources"`
+		}
+		if err := yaml.Unmarshal([]byte(cfg), &parsed); err != nil {
+			t.Fatalf("envoy config does not parse: %v\n%s", err, cfg)
+		}
+		if addr := parsed.Admin.Address.SocketAddress.Address; addr != "127.0.0.1" {
+			t.Errorf("anonymous=%v: envoy admin listens on %q, want 127.0.0.1", anonymous, addr)
+		}
+		for _, c := range parsed.StaticResources.Clusters {
+			opts := c.Options["envoy.filters.network.redis_proxy"]
+			if got, want := opts["@type"], "type.googleapis.com/envoy.extensions.filters.network.redis_proxy.v3.RedisProtocolOptions"; got != want {
+				t.Errorf("anonymous=%v: redis protocol options are %v, want %s", anonymous, got, want)
+			}
+			if _, ok := opts["auth_password"]; ok == anonymous {
+				t.Errorf("anonymous=%v: auth_password present=%v", anonymous, ok)
+			}
+		}
+		if strings.Contains(cfg, "upstream-pw") == anonymous {
+			t.Errorf("anonymous=%v: upstream password in config=%v", anonymous, !anonymous)
+		}
+	}
+}
+
 // TestProxyEnvoyEndpoints checks the proxy reaches each shard's pod by its
 // name, in either workload model.
 func TestProxyEnvoyEndpoints(t *testing.T) {
