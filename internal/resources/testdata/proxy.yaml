@@ -2,8 +2,8 @@
 # ConfigMap
 data:
   ping_liveness_local.sh: (882 bytes)
-  ping_readiness_local.sh: (3393 bytes)
-  prestop.sh: (9812 bytes)
+  ping_readiness_local.sh: (3631 bytes)
+  prestop.sh: (11432 bytes)
   start.sh: (11629 bytes)
   valkey.conf: |
     bind * -::*

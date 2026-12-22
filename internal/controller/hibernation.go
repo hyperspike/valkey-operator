@@ -132,6 +132,9 @@ func (r *ValkeyReconciler) reconcileHibernation(ctx context.Context, valkey *hyp
 	if err := w.hibernate(ctx, st); err != nil {
 		return true, err
 	}
+	if err := r.hibernateSentinel(ctx, valkey); err != nil {
+		return true, err
+	}
 	if st.scale != 0 {
 		r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Hibernating", "Hibernate", "%s",
 			fmt.Sprintf("Stopping %d pods; their volumes are kept", st.scale))

@@ -118,6 +118,16 @@ func ConfigMap(valkey *hyperv1.Valkey, p PersistenceConf) (*corev1.ConfigMap, er
 			StartScript:               string(start),
 		},
 	}
+	if Sentinel(valkey) {
+		for _, name := range sentinelScripts {
+			script, err := scripts.ReadFile("scripts/" + name)
+			if err != nil {
+				return nil, err
+			}
+			cm.Data[name] = string(script)
+		}
+		cm.Data[SentinelEnvKey] = SentinelEnv(valkey)
+	}
 	if valkey.Spec.TLS {
 		pingReadinessLocal, err = scripts.ReadFile("scripts/ping_readiness_local_tls.sh")
 		if err != nil {

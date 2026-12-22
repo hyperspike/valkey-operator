@@ -84,6 +84,10 @@ spec:
 The operator runs one pod and skips the cluster bootstrap; `nodes` is ignored
 and `replicas` must be 0. `standalone` can't be changed after creation.
 
+For replicas and failover without the cluster protocol, add
+[`sentinel`](sentinel.md): Valkey Sentinel fails the primary over, and HAProxy
+behind the Valkey's Service sends clients to it.
+
 ## Next steps
 
 - Choose how data is saved: [Storage and persistence](storage.md)

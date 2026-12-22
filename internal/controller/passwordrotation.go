@@ -84,6 +84,7 @@ func (r *ValkeyReconciler) readAuthConf(ctx context.Context, valkey *hyperv1.Val
 			Operator:    string(secret.Data[resources.AuthConfOperatorKey]),
 			Replication: string(secret.Data[resources.AuthConfReplicationKey]),
 			Exporter:    string(secret.Data[resources.AuthConfExporterKey]),
+			Sentinel:    string(secret.Data[resources.AuthConfSentinelKey]),
 		},
 	}, nil
 }
@@ -127,7 +128,7 @@ func (r *ValkeyReconciler) reconcileAuth(ctx context.Context, valkey *hyperv1.Va
 	// The internal users come first: once they run, a rotation leaves
 	// replication alone.
 	if resources.InternalUsers(valkey) && !st.internal.Set() {
-		internal, err := newInternalPasswords()
+		internal, err := newInternalPasswords(valkey)
 		if err != nil {
 			return false, err
 		}
@@ -141,6 +142,25 @@ func (r *ValkeyReconciler) reconcileAuth(ctx context.Context, valkey *hyperv1.Va
 			}
 			r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "InternalUsers", "Configure", "%s",
 				"Every pod runs the _operator, _replication and _exporter users")
+		}
+	}
+	// A Valkey with sentinel whose internal users came before _sentinel's
+	// password gets it the same way.
+	if resources.Sentinel(valkey) && resources.InternalUsers(valkey) && st.internal.Set() && st.internal.Sentinel == "" {
+		pw, err := randString(32)
+		if err != nil {
+			return false, err
+		}
+		internal := st.internal
+		internal.Sentinel = pw
+		if err := r.addInternalUsers(ctx, valkey, internal, password, st.password, st.previous); err != nil {
+			return r.rotationWaits(ctx, err)
+		}
+		st.internal = internal
+		if st.found && st.password != "" {
+			if err := r.upsertAuthConf(ctx, valkey, st); err != nil {
+				return false, err
+			}
 		}
 	}
 	switch {

@@ -195,10 +195,15 @@ func (s *Snapshot) Unreplicated(shards int) string {
 		case !n.Connected:
 			return fmt.Sprintf("%s unreachable: %v", n.Name, n.Err)
 		case s.Standalone:
-			if n.Role != RolePrimary {
+			// The replicas of a Valkey with sentinel.
+			switch {
+			case n.Role == RolePrimary:
+				primaries++
+			case n.Role != RoleReplica:
 				return fmt.Sprintf("%s reports role %q", n.Name, n.Role)
+			case !n.Synced:
+				return n.Name + " is not in sync with its primary"
 			}
-			primaries++
 		case n.OwnsSlots():
 			primaries++
 		case n.IsPrimary():

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -124,9 +125,16 @@ func nodeStatuses(snap *cluster.Snapshot) []hyperv1.NodeStatus {
 		return nil
 	}
 	podByID := make(map[string]string, len(snap.Nodes))
+	// A standalone replica names its primary by address: a Valkey with
+	// sentinel's by its pod's DNS name, <pod>.<name>-headless...
+	podByHost := make(map[string]string, len(snap.Nodes))
 	for _, n := range snap.Nodes {
 		if n.ID != "" {
 			podByID[n.ID] = n.Name
+		}
+		podByHost[n.Name] = n.Name
+		if n.IP != "" {
+			podByHost[n.IP] = n.Name
 		}
 	}
 
@@ -151,6 +159,16 @@ func nodeStatuses(snap *cluster.Snapshot) []hyperv1.NodeStatus {
 					s.Primary = p
 				} else {
 					s.Primary = n.Primary
+				}
+				if snap.Standalone && n.PrimaryHost != "" {
+					pod, _, _ := strings.Cut(n.PrimaryHost, ".")
+					if p, ok := podByHost[pod]; ok {
+						s.Primary = p
+					} else if p, ok := podByHost[n.PrimaryHost]; ok {
+						s.Primary = p
+					} else {
+						s.Primary = n.PrimaryHost
+					}
 				}
 			} else {
 				s.Role = nodeRolePrimary

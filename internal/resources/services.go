@@ -39,8 +39,13 @@ const (
 	appProtocolHTTP = "http"
 )
 
-// ClientService is the Service clients connect to.
+// ClientService is the Service clients connect to. With sentinel it reaches
+// HAProxy, which sends each connection on to the primary.
 func ClientService(valkey *hyperv1.Valkey) *corev1.Service {
+	selector := SelectorLabels(valkey)
+	if Sentinel(valkey) {
+		selector = ComponentSelector(valkey, ValkeyHAProxy)
+	}
 	return &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      valkey.Name,
@@ -59,7 +64,7 @@ func ClientService(valkey *hyperv1.Valkey) *corev1.Service {
 					NodePort:    0,
 				},
 			},
-			Selector: SelectorLabels(valkey),
+			Selector: selector,
 		},
 	}
 }

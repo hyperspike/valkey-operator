@@ -86,6 +86,10 @@ type Node struct {
 	Synced bool
 	// Loading is true while the server loads its data.
 	Loading bool
+	// PrimaryHost is the address a replica replicates from, as INFO
+	// replication's master_host gives it: for a server of a Valkey with
+	// sentinel, its primary's DNS name.
+	PrimaryHost string
 
 	// State, SlotsAssigned and KnownNodes are from the node's CLUSTER INFO.
 	State         string
@@ -131,6 +135,7 @@ func (n *Node) readInfo(info string) {
 	n.Role = f["role"]
 	n.Synced = f["role"] == RoleReplica && f["master_link_status"] == "up" && f["master_sync_in_progress"] == "0"
 	n.Loading = f["loading"] == "1"
+	n.PrimaryHost = f["master_host"]
 }
 
 // readClusterInfo fills in what the node's CLUSTER INFO reports.

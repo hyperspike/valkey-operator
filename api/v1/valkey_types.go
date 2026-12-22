@@ -31,7 +31,12 @@ import (
 // +kubebuilder:validation:XValidation:rule="!has(self.storage) || !has(self.emptyDir)",message="storage and emptyDir are mutually exclusive"
 // +kubebuilder:validation:XValidation:rule="!has(self.emptyDir) || !has(self.persistentVolumeClaimRetentionPolicy)",message="persistentVolumeClaimRetentionPolicy does not apply with emptyDir"
 // +kubebuilder:validation:XValidation:rule="has(self.emptyDir) == has(oldSelf.emptyDir)",message="emptyDir cannot be added or removed after creation: the StatefulSet's volumes are immutable"
-// +kubebuilder:validation:XValidation:rule="!has(self.standalone) || !self.standalone || !has(self.replicas) || self.replicas == 0",message="replicas must be 0 when standalone is true"
+// +kubebuilder:validation:XValidation:rule="!has(self.standalone) || !self.standalone || !has(self.replicas) || self.replicas == 0 || has(self.sentinel)",message="replicas must be 0 when standalone is true, unless sentinel is set"
+// +kubebuilder:validation:XValidation:rule="!has(self.sentinel) || (has(self.standalone) && self.standalone)",message="sentinel needs standalone: true"
+// +kubebuilder:validation:XValidation:rule="has(self.sentinel) == has(oldSelf.sentinel)",message="sentinel cannot be added or removed after creation"
+// +kubebuilder:validation:XValidation:rule="!has(self.sentinel) || !has(self.externalAccess) || !has(self.externalAccess.enabled) || !self.externalAccess.enabled",message="externalAccess does not apply with sentinel yet: clients reach the primary through the Valkey's Service"
+// +kubebuilder:validation:XValidation:rule="!has(self.sentinel) || !has(self.workloadModel) || self.workloadModel != 'PerNode'",message="workloadModel PerNode does not apply with sentinel yet"
+// +kubebuilder:validation:XValidation:rule="!has(self.sentinel) || !has(self.tlsClientAuth) || self.tlsClientAuth.mode != 'Required'",message="tlsClientAuth mode Required does not work with sentinel yet: HAProxy's health checks present no client certificate; use Optional"
 // +kubebuilder:validation:XValidation:rule="(has(self.standalone) && self.standalone) == (has(oldSelf.standalone) && oldSelf.standalone)",message="standalone cannot be changed after creation"
 // +kubebuilder:validation:XValidation:rule="!has(self.issuerRef) || !has(self.certIssuer)",message="issuerRef replaces certIssuer: set only one of them"
 // +kubebuilder:validation:XValidation:rule="has(self.global) == has(oldSelf.global)",message="global cannot be added or removed after creation"
@@ -68,6 +73,8 @@ type ValkeySpec struct {
 	// Note: This field currently creates extra primary nodes.
 	// Follow  https://github.com/hyperspike/valkey-operator/issues/186 for details
 	//
+	// With sentinel, it is the number of replicas of the one primary.
+	//
 	// +kubebuilder:default:=0
 	// +optional
 	Replicas int32 `json:"replicas,omitempty"`
@@ -76,11 +83,20 @@ type ValkeySpec struct {
 	// (cluster-enabled no) instead of a Valkey Cluster. The operator deploys
 	// one pod and skips the cluster bootstrap (CLUSTER MEET, slot assignment,
 	// rebalancing and cluster-announce-ip). nodes is ignored (it still shows
-	// in kubectl get, as it defaults to 3) and replicas must be 0. It cannot
-	// be changed after creation.
+	// in kubectl get, as it defaults to 3) and replicas must be 0, unless
+	// sentinel is set. It cannot be changed after creation.
 	// +kubebuilder:default:=false
 	// +optional
 	Standalone bool `json:"standalone,omitempty"`
+
+	// Sentinel runs a standalone primary with replicas replicas, Valkey
+	// Sentinel to fail it over, and HAProxy in front of it, for clients
+	// that don't speak the cluster protocol. The Valkey's Service then
+	// reaches HAProxy, which sends every connection to the current
+	// primary, and <name>-sentinel serves the Sentinel protocol on port
+	// 26379. It needs standalone: true, and can only be set at creation.
+	// +optional
+	Sentinel *SentinelSpec `json:"sentinel,omitempty"`
 
 	// Turn on an init container to set permissions on the persistent volume.
 	// The init container runs as root, so it can't run under the "restricted"
@@ -354,6 +370,83 @@ type ValkeySpec struct {
 	// +kubebuilder:default:=false
 	// +optional
 	PlatformManagedSecurityContext bool `json:"platformManagedSecurityContext,omitempty"`
+}
+
+// SentinelSpec configures the Sentinels that fail a standalone primary over,
+// and the HAProxy that sends clients to it.
+// +kubebuilder:validation:XValidation:rule="!has(self.quorum) || self.quorum <= (has(self.replicas) ? self.replicas : 3)",message="quorum cannot be more than the Sentinels' replicas"
+type SentinelSpec struct {
+	// Replicas is the number of Sentinels. A failover needs a majority of
+	// them to agree, so run an odd number, on as many Kubernetes nodes.
+	// Changing it rolls the Sentinels.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:default:=3
+	// +optional
+	Replicas *int32 `json:"replicas,omitempty"`
+
+	// Quorum is how many Sentinels must find the primary down before a
+	// failover is attempted. Defaults to a majority of replicas.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	Quorum *int32 `json:"quorum,omitempty"`
+
+	// MasterName is the name the Sentinels monitor the primary by, which
+	// Sentinel clients ask for (Argo CD's --sentinelmaster). It cannot be
+	// changed.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]+$`
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="masterName cannot be changed"
+	// +kubebuilder:default:=mymaster
+	// +optional
+	MasterName string `json:"masterName,omitempty"`
+
+	// DownAfterMilliseconds is how long the primary may not answer before a
+	// Sentinel finds it down. Changing it rolls the Sentinels.
+	// +kubebuilder:validation:Minimum=1000
+	// +kubebuilder:default:=10000
+	// +optional
+	DownAfterMilliseconds *int32 `json:"downAfterMilliseconds,omitempty"`
+
+	// FailoverTimeout is how long, in milliseconds, a failover may take
+	// before another is tried. Changing it rolls the Sentinels.
+	// +kubebuilder:validation:Minimum=1000
+	// +kubebuilder:default:=180000
+	// +optional
+	FailoverTimeout *int32 `json:"failoverTimeout,omitempty"`
+
+	// Image runs the Sentinels. Defaults to the Valkey's image, which has
+	// valkey-server, and so Sentinel, in it.
+	// +optional
+	Image string `json:"image,omitempty"`
+
+	// Resources of the Sentinel container. Defaults to 50m CPU and 64Mi
+	// memory requested, 128Mi limit.
+	// +optional
+	Resources *corev1.ResourceRequirements `json:"resources,omitempty"`
+
+	// HAProxy configures the proxy in front of the primary.
+	// +optional
+	HAProxy *HAProxySpec `json:"haproxy,omitempty"`
+}
+
+// HAProxySpec configures the HAProxy pods that send clients to the primary.
+type HAProxySpec struct {
+	// Replicas is the number of HAProxy pods.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:default:=2
+	// +optional
+	Replicas *int32 `json:"replicas,omitempty"`
+
+	// Image to use for HAProxy.
+	// +kubebuilder:default:="haproxy:3.4.10-alpine"
+	// +optional
+	Image string `json:"image,omitempty"`
+
+	// Resources of the HAProxy container. Defaults to 50m CPU and 64Mi
+	// memory requested, 256Mi limit.
+	// +optional
+	Resources *corev1.ResourceRequirements `json:"resources,omitempty"`
 }
 
 // GlobalMembership makes a Valkey one member of a global Valkey: the
@@ -1010,6 +1103,8 @@ type PersistenceSnapshotStatus struct {
 // StatefulSet's name has at most 52. A PerNode node's is <name>-<i>: 47
 // leaves room for 9999 nodes.
 // +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.workloadModel) || self.spec.workloadModel != 'PerNode' || size(self.metadata.name) <= 47",message="the name of a PerNode Valkey can have at most 47 characters: its nodes' StatefulSets are <name>-<i>"
+// The Sentinels' StatefulSet is <name>-sentinel: 43 leaves it 52.
+// +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.sentinel) || size(self.metadata.name) <= 43",message="the name of a Valkey with sentinel can have at most 43 characters: its Sentinels' StatefulSet is <name>-sentinel"
 
 // Valkey is the Schema for the valkeys API
 // +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=`.status.conditions[?(@.type=="Ready")].status`

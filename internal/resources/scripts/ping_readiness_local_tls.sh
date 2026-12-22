@@ -28,7 +28,8 @@ if [ "$response" != "PONG" ]; then
 	exit 1
 fi
 nodes=$(echo $VALKEY_NODES | wc -w)
-if [ ! -f "$VALKEY_STATUS_FILE" ] && [ "$nodes" != "1" ]; then
+# A Valkey with sentinel runs no cluster (VALKEY_SENTINEL).
+if [ ! -f "$VALKEY_STATUS_FILE" ] && [ "$nodes" != "1" ] && [ "$VALKEY_SENTINEL" != "yes" ]; then
 	rc=0
 	response=$(
 		timeout -s 15 $1 \
@@ -83,13 +84,16 @@ if [ "$nodes" != "1" ]; then
   if [ ! -f "$VALKEY_SYNC_FILE" ] || [ "$(cat "$VALKEY_SYNC_FILE")" != "$run_id" ]; then
     case "$(echo "$info" | sed -n 's/^role://p')" in
       master)
-        # CLUSTER NODES fields 9 and on are the slots a node owns, plus
-        # [slot->-node] / [slot-<-node] entries for slots in migration, which
-        # are not counted: an empty primary importing slots holds no data yet.
-        slots=$(timeout -s 15 $1 valkey-cli -h localhost -p $VALKEY_TLS_PORT_NUMBER --tls --cacert $VALKEY_TLS_CA_FILE --cert $VALKEY_TLS_CERT_FILE --key $VALKEY_TLS_KEY_FILE CLUSTER NODES | tr -d '\r' | awk '/myself/ { n = 0; for (i = 9; i <= NF; i++) if ($i !~ /^\[/) n++; print n }') || true
-        if [ "${slots:-0}" -le 0 ]; then
-          echo "primary owns no slots"
-          exit 1
+        # A standalone primary owns no slots: it serves every key.
+        if [ "$VALKEY_SENTINEL" != "yes" ]; then
+          # CLUSTER NODES fields 9 and on are the slots a node owns, plus
+          # [slot->-node] / [slot-<-node] entries for slots in migration, which
+          # are not counted: an empty primary importing slots holds no data yet.
+          slots=$(timeout -s 15 $1 valkey-cli -h localhost -p $VALKEY_TLS_PORT_NUMBER --tls --cacert $VALKEY_TLS_CA_FILE --cert $VALKEY_TLS_CERT_FILE --key $VALKEY_TLS_KEY_FILE CLUSTER NODES | tr -d '\r' | awk '/myself/ { n = 0; for (i = 9; i <= NF; i++) if ($i !~ /^\[/) n++; print n }') || true
+          if [ "${slots:-0}" -le 0 ]; then
+            echo "primary owns no slots"
+            exit 1
+          fi
         fi
         ;;
       slave)

@@ -145,7 +145,7 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 									Value: envYes,
 								},
 								{
-									Name:  "VALKEY_TLS_ENABLED",
+									Name:  envTLSEnabled,
 									Value: tls,
 								},
 								{
@@ -212,7 +212,7 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 							Resources: getResourceRequirements(valkey),
 							VolumeMounts: []corev1.VolumeMount{
 								{
-									Name:      "scripts",
+									Name:      scriptsVolumeName,
 									MountPath: "/scripts",
 								},
 								{
@@ -241,7 +241,7 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 								},
 								{
 									Name:      emptyDirVolumeName,
-									MountPath: "/tmp",
+									MountPath: tmpMountPath,
 									SubPath:   "tmp-dir",
 								},
 							},
@@ -249,7 +249,7 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 					},
 					Volumes: []corev1.Volume{
 						{
-							Name: "scripts",
+							Name: scriptsVolumeName,
 							VolumeSource: corev1.VolumeSource{
 								ConfigMap: &corev1.ConfigMapVolumeSource{
 									LocalObjectReference: corev1.LocalObjectReference{
@@ -334,7 +334,7 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 					},
 					{
 						Name:      emptyDirVolumeName,
-						MountPath: "/tmp",
+						MountPath: tmpMountPath,
 						SubPath:   "tmp-dir",
 					},
 				},
@@ -404,6 +404,9 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 			authPasswordEnv(valkey, "REDISCLI_AUTH"),
 			authPasswordEnv(valkey, "VALKEY_PASSWORD"))
 	}
+	if Sentinel(valkey) {
+		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env, sentinelAuthEnv(valkey)...)
+	}
 	if valkey.Spec.ExternalAccess != nil && valkey.Spec.ExternalAccess.Enabled {
 		sts.Spec.Template.Spec.Containers[0].Env = append(sts.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{
 			Name:  "VALKEY_EXTERNAL_ACCESS",
@@ -431,6 +434,11 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 // Modules with an image are loaded at the end of it (see moduleOptions).
 func Command(valkey *hyperv1.Valkey, global *Global) []string {
 	cmd := LegacyCommand(valkey, global)
+	if Sentinel(valkey) {
+		// replication.sh starts the server as the replica of the primary
+		// the Sentinels name, or as that primary.
+		return append([]string{"sh", "-c", replicationWrapper, ReplicationScript}, cmd...)
+	}
 	if valkey.Spec.Standalone {
 		return cmd
 	}
@@ -444,6 +452,13 @@ func Command(valkey *hyperv1.Valkey, global *Global) []string {
 	}
 	return append([]string{"sh", "-c", startWrapper, StartScript}, cmd...)
 }
+
+// ReplicationScript is the scripts ConfigMap's key for replication.sh, which
+// the servers of a Valkey with sentinel start through.
+const (
+	ReplicationScript  = "replication.sh"
+	replicationWrapper = `exec sh /scripts/` + ReplicationScript + ` "$@"`
+)
 
 // StartScript is the scripts ConfigMap's key for start.sh, which the nodes of
 // a cluster run valkey-server through, and StartScriptPath where they find it.
@@ -525,6 +540,11 @@ func PodIPEnv() corev1.EnvVar {
 // hostname, or its LoadBalancer IP, instead. The external LoadBalancer
 // access sets cluster-announce-ip again at runtime.
 func announceIPOptions(valkey *hyperv1.Valkey) []string {
+	if Sentinel(valkey) {
+		// The Sentinels know every server by its stable name: they keep
+		// the addresses they learn, and a pod comes back with a new IP.
+		return []string{replicaAnnounceIPFlag, "$(POD_NAME)." + valkey.Name + "-headless" + svcSuffix(valkey)}
+	}
 	if valkey.Spec.Standalone {
 		return []string{replicaAnnounceIPFlag, podIPRef}
 	}

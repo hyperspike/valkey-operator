@@ -1,0 +1,966 @@
+---
+# ConfigMap
+data:
+  ping_liveness_local.sh: (987 bytes)
+  ping_readiness_local.sh: (4007 bytes)
+  prestop.sh: (11432 bytes)
+  replication.sh: (4786 bytes)
+  sentinel.env: (649 bytes)
+  sentinel.sh: (2942 bytes)
+  sentinel_ping.sh: (664 bytes)
+  start.sh: (11629 bytes)
+  valkey.conf: |
+    bind * -::*
+    protected-mode yes
+    tcp-backlog 511
+    timeout 0
+    tcp-keepalive 300
+    port 0
+    tls-auth-clients no
+    tls-replication yes
+    tls-port 6379
+    tls-cert-file /etc/valkey/certs/tls.crt
+    tls-key-file /etc/valkey/certs/tls.key
+    tls-ca-cert-file /etc/valkey/certs/ca.crt
+    tls-auto-reload-interval 60
+    daemonize no
+    pidfile /tmp/valkey_6379.pid
+    loglevel notice
+    logfile ""
+    databases 16
+    always-show-logo yes
+    set-proc-title yes
+    proc-title-template "{title} {listen-addr} {server-mode}"
+    save 900 1
+    stop-writes-on-bgsave-error yes
+    rdbcompression yes
+    rdbchecksum yes
+    dbfilename dump.rdb
+    rdb-del-sync-files no
+    dir /data
+    replica-serve-stale-data yes
+    replica-read-only yes
+    repl-diskless-sync no
+    repl-diskless-sync-delay 5
+    repl-diskless-sync-max-replicas 0
+    repl-diskless-load disabled
+    repl-disable-tcp-nodelay no
+    replica-priority 100
+    acllog-max-len 128
+    lazyfree-lazy-eviction no
+    lazyfree-lazy-expire no
+    lazyfree-lazy-server-del no
+    replica-lazy-flush no
+    lazyfree-lazy-user-del no
+    lazyfree-lazy-user-flush no
+    oom-score-adj no
+    oom-score-adj-values 0 200 800
+    disable-thp yes
+    appendonly no
+    appendfilename "appendonly.aof"
+    appenddirname "appendonlydir"
+    appendfsync everysec
+    no-appendfsync-on-rewrite no
+    auto-aof-rewrite-percentage 100
+    auto-aof-rewrite-min-size 64mb
+    aof-load-truncated yes
+    aof-use-rdb-preamble yes
+    aof-timestamp-enabled no
+    lua-time-limit 5000
+    cluster-enabled no
+    slowlog-log-slower-than 10000
+    slowlog-max-len 128
+    latency-monitor-threshold 0
+    notify-keyspace-events ""
+    hash-max-listpack-entries 512
+    hash-max-listpack-value 64
+    list-max-listpack-size -2
+    list-compress-depth 0
+    set-max-intset-entries 512
+    zset-max-listpack-entries 128
+    zset-max-listpack-value 64
+    hll-sparse-max-bytes 3000
+    stream-node-max-bytes 4096
+    stream-node-max-entries 100
+    activerehashing yes
+    client-output-buffer-limit normal 0 0 0
+    client-output-buffer-limit replica 256mb 64mb 60
+    client-output-buffer-limit pubsub 32mb 8mb 60
+    hz 10
+    dynamic-hz yes
+    aof-rewrite-incremental-fsync yes
+    rdb-save-incremental-fsync yes
+    jemalloc-bg-thread yes
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk
+  namespace: ns
+---
+# ServiceAccount
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk
+  namespace: ns
+---
+# Service
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk
+  namespace: ns
+spec:
+  ports:
+  - appProtocol: tcp
+    name: tcp-valkey
+    port: 6379
+    protocol: TCP
+    targetPort: tcp-valkey
+  selector:
+    app.kubernetes.io/component: valkey-haproxy
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+  type: ClusterIP
+status:
+  loadBalancer: {}
+---
+# Service
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk-headless
+  namespace: ns
+spec:
+  clusterIP: None
+  ports:
+  - appProtocol: tcp
+    name: tcp-valkey
+    port: 6379
+    protocol: TCP
+    targetPort: tcp-valkey
+  - appProtocol: tcp
+    name: tcp-valkey-bus
+    port: 16379
+    protocol: TCP
+    targetPort: tcp-valkey-bus
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+  type: ClusterIP
+status:
+  loadBalancer: {}
+---
+# PodDisruptionBudget
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk
+  namespace: ns
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: valkey
+      app.kubernetes.io/instance: vk
+      app.kubernetes.io/name: valkey
+status:
+  currentHealthy: 0
+  desiredHealthy: 0
+  disruptionsAllowed: 0
+  expectedPods: 0
+---
+# StatefulSet
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk
+  namespace: ns
+spec:
+  podManagementPolicy: Parallel
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: valkey
+      app.kubernetes.io/instance: vk
+      app.kubernetes.io/name: valkey
+  serviceName: vk-headless
+  template:
+    metadata:
+      annotations:
+        note: b
+      labels:
+        app.kubernetes.io/component: valkey
+        app.kubernetes.io/instance: vk
+        app.kubernetes.io/name: valkey
+        team: a
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - podAffinityTerm:
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/component: valkey
+                  app.kubernetes.io/instance: vk
+                  app.kubernetes.io/name: valkey
+              topologyKey: kubernetes.io/hostname
+            weight: 1
+      automountServiceAccountToken: false
+      containers:
+      - command:
+        - sh
+        - -c
+        - exec sh /scripts/replication.sh "$@"
+        - replication.sh
+        - valkey-server
+        - /valkey/etc/valkey.conf
+        - --include
+        - /valkey/auth/auth.conf
+        - --replica-announce-ip
+        - $(POD_NAME).vk-headless.ns.svc.cluster.local
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              apiVersion: v1
+              fieldPath: metadata.name
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              apiVersion: v1
+              fieldPath: status.podIP
+        - name: VALKEY_NODES
+          value: vk-0.vk-headless vk-1.vk-headless vk-2.vk-headless
+        - name: VALKEY_CLUSTER_PREFERRED_ENDPOINT_TYPE
+          value: hostname
+        - name: VALKEY_AOF_ENABLED
+          value: "yes"
+        - name: VALKEY_TLS_ENABLED
+          value: "yes"
+        - name: VALKEY_PORT_NUMBER
+          value: "6379"
+        - name: VALKEY_PRESTOP_FAILOVER_WAIT
+          value: "30"
+        - name: VALKEY_TLS_AUTH_CLIENTS
+          value: "no"
+        - name: VALKEY_TLS_PORT_NUMBER
+          value: "6379"
+        - name: VALKEY_TLS_CERT_FILE
+          value: /etc/valkey/certs/tls.crt
+        - name: VALKEY_TLS_KEY_FILE
+          value: /etc/valkey/certs/tls.key
+        - name: VALKEY_TLS_CA_FILE
+          value: /etc/valkey/certs/ca.crt
+        - name: REDISCLI_AUTH
+          valueFrom:
+            secretKeyRef:
+              key: password
+              name: vk.auth-conf
+        - name: VALKEY_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              key: password
+              name: vk.auth-conf
+        - name: VALKEY_SENTINEL
+          value: "yes"
+        - name: VALKEY_SENTINEL_USER
+          value: _sentinel
+        - name: VALKEY_SENTINEL_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              key: sentinel-password
+              name: vk.auth-conf
+        image: valkey:default
+        imagePullPolicy: IfNotPresent
+        lifecycle:
+          preStop:
+            exec:
+              command:
+              - sh
+              - -c
+              - /scripts/prestop.sh
+        livenessProbe:
+          exec:
+            command:
+            - sh
+            - -c
+            - /scripts/ping_liveness_local.sh 5
+          failureThreshold: 5
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 6
+        name: valkey
+        ports:
+        - containerPort: 6379
+          name: tcp-valkey
+        - containerPort: 16379
+          name: tcp-valkey-bus
+        readinessProbe:
+          exec:
+            command:
+            - sh
+            - -c
+            - /scripts/ping_readiness_local.sh 1
+          failureThreshold: 5
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: 150m
+            ephemeral-storage: 2Gi
+            memory: 192Mi
+          requests:
+            cpu: 100m
+            ephemeral-storage: 50Mi
+            memory: 128Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          privileged: false
+          readOnlyRootFilesystem: true
+          runAsGroup: 1001
+          runAsNonRoot: true
+          runAsUser: 1001
+          seLinuxOptions: {}
+          seccompProfile:
+            type: RuntimeDefault
+        volumeMounts:
+        - mountPath: /scripts
+          name: scripts
+        - mountPath: /data
+          name: valkey-data
+        - mountPath: /valkey/etc
+          name: empty-dir
+          subPath: app-conf-dir
+        - mountPath: /valkey/etc/valkey.conf
+          name: valkey-conf
+          subPath: valkey.conf
+        - mountPath: /valkey/tmp
+          name: empty-dir
+          subPath: app-tmp-dir
+        - mountPath: /var/logs/valkey
+          name: empty-dir
+          subPath: app-logs-dir
+        - mountPath: /tmp
+          name: empty-dir
+          subPath: tmp-dir
+        - mountPath: /etc/valkey/certs
+          name: valkey-tls
+        - mountPath: /valkey/auth
+          name: valkey-auth
+          readOnly: true
+      enableServiceLinks: false
+      securityContext:
+        fsGroup: 1001
+        fsGroupChangePolicy: Always
+        runAsGroup: 1001
+        runAsUser: 1001
+      serviceAccountName: vk
+      terminationGracePeriodSeconds: 60
+      volumes:
+      - configMap:
+          defaultMode: 493
+          name: vk
+        name: scripts
+      - configMap:
+          name: vk
+        name: valkey-conf
+      - emptyDir: {}
+        name: empty-dir
+      - name: valkey-tls
+        secret:
+          secretName: vk-tls
+      - name: valkey-auth
+        secret:
+          secretName: vk.auth-conf
+  updateStrategy: {}
+  volumeClaimTemplates:
+  - metadata:
+      labels:
+        app.kubernetes.io/component: valkey
+        app.kubernetes.io/instance: vk
+        app.kubernetes.io/name: valkey
+        team: a
+      name: valkey-data
+    spec:
+      accessModes:
+      - ReadWriteOnce
+      resources:
+        requests:
+          storage: 8Gi
+    status: {}
+status:
+  availableReplicas: 0
+  replicas: 0
+---
+# Secret
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk
+  namespace: ns
+stringData:
+  password: pw
+---
+# Certificate
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk
+  namespace: ns
+spec:
+  commonName: vk.ns.svc
+  dnsNames:
+  - localhost
+  - vk
+  - vk.ns.svc
+  - vk.ns.svc.cluster.local
+  - vk-headless
+  - vk-headless.ns.svc
+  - vk-headless.ns.svc.cluster.local
+  - '*.vk-headless.ns.svc'
+  - '*.vk-headless.ns.svc.cluster.local'
+  - '*.vk-surge-headless.ns.svc'
+  - '*.vk-surge-headless.ns.svc.cluster.local'
+  - vk-sentinel
+  - vk-sentinel.ns.svc
+  - vk-sentinel.ns.svc.cluster.local
+  - '*.vk-sentinel-headless.ns.svc'
+  - '*.vk-sentinel-headless.ns.svc.cluster.local'
+  ipAddresses:
+  - 127.0.0.1
+  issuerRef:
+    name: ca
+  secretName: vk-tls
+status: {}
+---
+# Service
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey-sentinel
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk-sentinel
+  namespace: ns
+spec:
+  ports:
+  - appProtocol: tcp
+    name: tcp-sentinel
+    port: 26379
+    protocol: TCP
+    targetPort: tcp-sentinel
+  selector:
+    app.kubernetes.io/component: valkey-sentinel
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+  type: ClusterIP
+status:
+  loadBalancer: {}
+---
+# Service
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey-sentinel
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk-sentinel-headless
+  namespace: ns
+spec:
+  clusterIP: None
+  ports:
+  - appProtocol: tcp
+    name: tcp-sentinel
+    port: 26379
+    protocol: TCP
+    targetPort: tcp-sentinel
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/component: valkey-sentinel
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+  type: ClusterIP
+status:
+  loadBalancer: {}
+---
+# Secret
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey-sentinel
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk-sentinel
+  namespace: ns
+stringData:
+  monitor.conf: |
+    sentinel auth-user mymaster _sentinel
+    sentinel auth-pass mymaster "sentinel-pw"
+    sentinel down-after-milliseconds mymaster 10000
+    sentinel failover-timeout mymaster 180000
+    sentinel parallel-syncs mymaster 1
+  sentinel.conf: |
+    bind * -::*
+    protected-mode no
+    dir /data
+    port 0
+    tls-port 26379
+    tls-cert-file /etc/valkey/certs/tls.crt
+    tls-key-file /etc/valkey/certs/tls.key
+    tls-ca-cert-file /etc/valkey/certs/ca.crt
+    tls-auth-clients no
+    tls-replication yes
+    tls-auto-reload-interval 60
+    sentinel resolve-hostnames yes
+    sentinel announce-hostnames yes
+    sentinel announce-port 26379
+    requirepass "pw"
+    user _sentinel on #b6037ea2bed11b6e95481611822c0ba38acb38a5b8879d3cd4991d2ed659d26d ~* &* +@all
+    sentinel sentinel-user _sentinel
+    sentinel sentinel-pass "sentinel-pw"
+type: Opaque
+---
+# StatefulSet
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey-sentinel
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk-sentinel
+  namespace: ns
+spec:
+  podManagementPolicy: Parallel
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: valkey-sentinel
+      app.kubernetes.io/instance: vk
+      app.kubernetes.io/name: valkey
+  serviceName: vk-sentinel-headless
+  template:
+    metadata:
+      annotations:
+        hyperspike.io/sentinel-config-hash: b5aad08ee890c99d
+      labels:
+        app.kubernetes.io/component: valkey-sentinel
+        app.kubernetes.io/instance: vk
+        app.kubernetes.io/name: valkey
+        team: a
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - podAffinityTerm:
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/component: valkey-sentinel
+                  app.kubernetes.io/instance: vk
+                  app.kubernetes.io/name: valkey
+              topologyKey: kubernetes.io/hostname
+            weight: 1
+      automountServiceAccountToken: false
+      containers:
+      - command:
+        - sh
+        - /scripts/sentinel.sh
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              apiVersion: v1
+              fieldPath: metadata.name
+        - name: SENTINEL_ID_SALT
+        - name: VALKEY_SENTINEL
+          value: "yes"
+        - name: VALKEY_SENTINEL_USER
+          value: _sentinel
+        - name: VALKEY_SENTINEL_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              key: sentinel-password
+              name: vk.auth-conf
+        - name: VALKEY_TLS_ENABLED
+          value: "yes"
+        - name: VALKEY_TLS_CERT_FILE
+          value: /etc/valkey/certs/tls.crt
+        - name: VALKEY_TLS_KEY_FILE
+          value: /etc/valkey/certs/tls.key
+        - name: VALKEY_TLS_CA_FILE
+          value: /etc/valkey/certs/ca.crt
+        image: valkey:default
+        imagePullPolicy: IfNotPresent
+        livenessProbe:
+          exec:
+            command:
+            - sh
+            - -c
+            - /scripts/sentinel_ping.sh 3
+          failureThreshold: 5
+          initialDelaySeconds: 15
+          periodSeconds: 5
+          timeoutSeconds: 5
+        name: sentinel
+        ports:
+        - containerPort: 26379
+          name: tcp-sentinel
+          protocol: TCP
+        readinessProbe:
+          exec:
+            command:
+            - sh
+            - -c
+            - /scripts/sentinel_ping.sh 3
+          failureThreshold: 5
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 5
+        resources:
+          limits:
+            memory: 128Mi
+          requests:
+            cpu: 50m
+            memory: 64Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          privileged: false
+          readOnlyRootFilesystem: true
+          runAsGroup: 1001
+          runAsNonRoot: true
+          runAsUser: 1001
+          seLinuxOptions: {}
+          seccompProfile:
+            type: RuntimeDefault
+        volumeMounts:
+        - mountPath: /scripts
+          name: scripts
+        - mountPath: /sentinel/conf
+          name: sentinel-conf
+          readOnly: true
+        - mountPath: /data
+          name: empty-dir
+          subPath: data
+        - mountPath: /tmp
+          name: empty-dir
+          subPath: tmp
+        - mountPath: /etc/valkey/certs
+          name: valkey-tls
+          readOnly: true
+      enableServiceLinks: false
+      securityContext:
+        fsGroup: 1001
+        runAsGroup: 1001
+        runAsUser: 1001
+      serviceAccountName: vk
+      volumes:
+      - configMap:
+          defaultMode: 493
+          name: vk
+        name: scripts
+      - name: sentinel-conf
+        secret:
+          secretName: vk-sentinel
+      - emptyDir: {}
+        name: empty-dir
+      - name: valkey-tls
+        secret:
+          secretName: vk-tls
+  updateStrategy: {}
+status:
+  availableReplicas: 0
+  replicas: 0
+---
+# PodDisruptionBudget
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey-sentinel
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk-sentinel
+  namespace: ns
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: valkey-sentinel
+      app.kubernetes.io/instance: vk
+      app.kubernetes.io/name: valkey
+status:
+  currentHealthy: 0
+  desiredHealthy: 0
+  disruptionsAllowed: 0
+  expectedPods: 0
+---
+# Secret
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey-haproxy
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk-haproxy
+  namespace: ns
+stringData:
+  haproxy.cfg: |
+    global
+      log stdout format raw local0 notice
+      maxconn 8192
+
+    defaults
+      mode tcp
+      log global
+      option tcplog
+      option clitcpka
+      option srvtcpka
+      timeout connect 4s
+      # Clients may sit idle on a connection, a subscription above all.
+      timeout client 30m
+      timeout server 30m
+      timeout check 2s
+
+    resolvers k8s
+      parse-resolv-conf
+      resolve_retries 3
+      timeout resolve 1s
+      timeout retry 1s
+      hold other 10s
+      hold refused 10s
+      hold nx 10s
+      hold timeout 10s
+      hold valid 10s
+      hold obsolete 10s
+      accepted_payload_size 8192
+
+    frontend health
+      mode http
+      bind :8888
+      timeout client 5s
+      monitor-uri /healthz
+      acl no_primary nbsrv(primary) lt 1
+      monitor fail if no_primary
+
+    frontend valkey
+      bind :6379
+      default_backend primary
+
+    backend primary
+      option tcp-check
+      tcp-check connect
+      tcp-check send "AUTH _sentinel sentinel-pw\r\n"
+      tcp-check expect string +OK
+      tcp-check send "PING\r\n"
+      tcp-check expect string +PONG
+      tcp-check send "INFO replication\r\n"
+      tcp-check expect string role:master
+      tcp-check send "QUIT\r\n"
+      tcp-check expect string +OK
+      default-server check inter 1s fall 1 rise 1 resolvers k8s init-addr none on-marked-down shutdown-sessions check-ssl verify required ca-file /etc/valkey/certs/ca.crt
+      use-server S0 if { srv_is_up(S0) } { nbsrv(named_0) ge 2 }
+      use-server S1 if { srv_is_up(S1) } { nbsrv(named_1) ge 2 }
+      use-server S2 if { srv_is_up(S2) } { nbsrv(named_2) ge 2 }
+      server S0 vk-0.vk-headless.ns.svc.cluster.local:6379
+      server S1 vk-1.vk-headless.ns.svc.cluster.local:6379
+      server S2 vk-2.vk-headless.ns.svc.cluster.local:6379
+
+    backend named_0
+      option tcp-check
+      tcp-check connect
+      tcp-check send "AUTH _sentinel sentinel-pw\r\n"
+      tcp-check expect string +OK
+      tcp-check send "SENTINEL get-master-addr-by-name mymaster\r\n"
+      tcp-check expect string vk-0.vk-headless.ns.svc.cluster.local
+      tcp-check send "QUIT\r\n"
+      default-server check inter 3s fall 1 rise 1 resolvers k8s init-addr none check-ssl verify required ca-file /etc/valkey/certs/ca.crt
+      server N0 vk-sentinel-0.vk-sentinel-headless.ns.svc.cluster.local:26379
+      server N1 vk-sentinel-1.vk-sentinel-headless.ns.svc.cluster.local:26379
+      server N2 vk-sentinel-2.vk-sentinel-headless.ns.svc.cluster.local:26379
+
+    backend named_1
+      option tcp-check
+      tcp-check connect
+      tcp-check send "AUTH _sentinel sentinel-pw\r\n"
+      tcp-check expect string +OK
+      tcp-check send "SENTINEL get-master-addr-by-name mymaster\r\n"
+      tcp-check expect string vk-1.vk-headless.ns.svc.cluster.local
+      tcp-check send "QUIT\r\n"
+      default-server check inter 3s fall 1 rise 1 resolvers k8s init-addr none check-ssl verify required ca-file /etc/valkey/certs/ca.crt
+      server N0 vk-sentinel-0.vk-sentinel-headless.ns.svc.cluster.local:26379
+      server N1 vk-sentinel-1.vk-sentinel-headless.ns.svc.cluster.local:26379
+      server N2 vk-sentinel-2.vk-sentinel-headless.ns.svc.cluster.local:26379
+
+    backend named_2
+      option tcp-check
+      tcp-check connect
+      tcp-check send "AUTH _sentinel sentinel-pw\r\n"
+      tcp-check expect string +OK
+      tcp-check send "SENTINEL get-master-addr-by-name mymaster\r\n"
+      tcp-check expect string vk-2.vk-headless.ns.svc.cluster.local
+      tcp-check send "QUIT\r\n"
+      default-server check inter 3s fall 1 rise 1 resolvers k8s init-addr none check-ssl verify required ca-file /etc/valkey/certs/ca.crt
+      server N0 vk-sentinel-0.vk-sentinel-headless.ns.svc.cluster.local:26379
+      server N1 vk-sentinel-1.vk-sentinel-headless.ns.svc.cluster.local:26379
+      server N2 vk-sentinel-2.vk-sentinel-headless.ns.svc.cluster.local:26379
+type: Opaque
+---
+# Deployment
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey-haproxy
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk-haproxy
+  namespace: ns
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: valkey-haproxy
+      app.kubernetes.io/instance: vk
+      app.kubernetes.io/name: valkey
+  strategy: {}
+  template:
+    metadata:
+      annotations:
+        hyperspike.io/haproxy-config-hash: f77095f7121b8f36
+      labels:
+        app.kubernetes.io/component: valkey-haproxy
+        app.kubernetes.io/instance: vk
+        app.kubernetes.io/name: valkey
+        team: a
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - podAffinityTerm:
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/component: valkey-haproxy
+                  app.kubernetes.io/instance: vk
+                  app.kubernetes.io/name: valkey
+              topologyKey: kubernetes.io/hostname
+            weight: 1
+      automountServiceAccountToken: false
+      containers:
+      - command:
+        - haproxy
+        - -db
+        - -f
+        - /usr/local/etc/haproxy/haproxy.cfg
+        image: haproxy:3.4.10-alpine
+        imagePullPolicy: IfNotPresent
+        livenessProbe:
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          tcpSocket:
+            port: http-health
+        name: haproxy
+        ports:
+        - containerPort: 6379
+          name: tcp-valkey
+          protocol: TCP
+        - containerPort: 8888
+          name: http-health
+          protocol: TCP
+        readinessProbe:
+          failureThreshold: 2
+          httpGet:
+            path: /healthz
+            port: http-health
+          periodSeconds: 2
+        resources:
+          limits:
+            memory: 256Mi
+          requests:
+            cpu: 50m
+            memory: 64Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          privileged: false
+          readOnlyRootFilesystem: true
+          runAsGroup: 99
+          runAsNonRoot: true
+          runAsUser: 99
+          seLinuxOptions: {}
+          seccompProfile:
+            type: RuntimeDefault
+        volumeMounts:
+        - mountPath: /usr/local/etc/haproxy
+          name: haproxy-conf
+          readOnly: true
+        - mountPath: /etc/valkey/certs
+          name: valkey-tls
+          readOnly: true
+      enableServiceLinks: false
+      securityContext:
+        fsGroup: 99
+      volumes:
+      - name: haproxy-conf
+        secret:
+          secretName: vk-haproxy
+      - name: valkey-tls
+        secret:
+          secretName: vk-tls
+status: {}
+---
+# PodDisruptionBudget
+metadata:
+  labels:
+    app.kubernetes.io/component: valkey-haproxy
+    app.kubernetes.io/instance: vk
+    app.kubernetes.io/name: valkey
+    team: a
+  name: vk-haproxy
+  namespace: ns
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: valkey-haproxy
+      app.kubernetes.io/instance: vk
+      app.kubernetes.io/name: valkey
+status:
+  currentHealthy: 0
+  desiredHealthy: 0
+  disruptionsAllowed: 0
+  expectedPods: 0
