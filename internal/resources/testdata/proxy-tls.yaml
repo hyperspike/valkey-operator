@@ -565,10 +565,9 @@ stringData:
               cluster_refresh_timeout: 4s
         typed_extension_protocol_options:
           envoy.filters.network.redis_proxy:
-            "@type": type.googleapis.com/google.protobuf.Struct
-            value:
-              auth_password:
-                inline_string: "old-pw"
+            "@type": type.googleapis.com/envoy.extensions.filters.network.redis_proxy.v3.RedisProtocolOptions
+            auth_password:
+              inline_string: "old-pw"
         transport_socket:
           name: envoy.transport_sockets.tls
           typed_config:
@@ -580,10 +579,13 @@ stringData:
               validation_context:
                 trusted_ca:
                   filename: "/etc/valkey/certs/ca.crt"
+    # The admin API is unauthenticated and can dump this config, drain the
+    # listeners or shut Envoy down: it stays on loopback, out of the pod network,
+    # where kubectl port-forward still reaches it.
     admin:
       address:
         socket_address:
-          address: 0.0.0.0
+          address: 127.0.0.1
           port_value: 8001
   server-ca.yaml: |
     resources:

@@ -98,12 +98,16 @@ func envoyConfig(valkey *hyperv1.Valkey, password, upstream string) string {
             trusted_ca:
               filename: "` + tlsCertsMountPath + `/ca.crt"`
 	}
+	// The upstream password goes in the typed RedisProtocolOptions, not a
+	// google.protobuf.Struct: Envoy redacts fields marked sensitive from
+	// /config_dump only in typed messages, a Struct carries no annotations.
 	upstreamPassword := ""
 	downstreamPassword := ""
 	if !valkey.Spec.AnonymousAuth {
 		downstreamPassword = `          downstream_auth_passwords:
           - inline_string: "` + password + `"`
-		upstreamPassword = `            inline_string: "` + upstream + `"`
+		upstreamPassword = `        auth_password:
+          inline_string: "` + upstream + `"`
 	}
 	// envoy.clusters.redis discovers the topology with CLUSTER SLOTS, which a
 	// standalone server rejects; it is reached as a plain DNS upstream instead.
@@ -161,15 +165,16 @@ static_resources:
 ` + upstreamCluster + `
     typed_extension_protocol_options:
       envoy.filters.network.redis_proxy:
-        "@type": type.googleapis.com/google.protobuf.Struct
-        value:
-          auth_password:
+        "@type": type.googleapis.com/envoy.extensions.filters.network.redis_proxy.v3.RedisProtocolOptions
 ` + upstreamPassword + `
 ` + tlsClient + `
+# The admin API is unauthenticated and can dump this config, drain the
+# listeners or shut Envoy down: it stays on loopback, out of the pod network,
+# where kubectl port-forward still reaches it.
 admin:
   address:
     socket_address:
-      address: 0.0.0.0
+      address: 127.0.0.1
       port_value: 8001
 `
 }
