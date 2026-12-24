@@ -82,8 +82,17 @@ type Node struct {
 	// primary or when unknown.
 	ReplOffset int64
 	// Synced is true for a replica with a live, fully synced link to its
-	// primary (master_link_status up, no sync in progress).
+	// primary (master_link_status up, no sync in progress), and LinkUp for
+	// one with a live link at all.
 	Synced bool
+	LinkUp bool
+	// LinkDownFor is how many seconds a replica's link to its primary has
+	// been down (master_link_down_since_seconds), -1 when it has had no
+	// link since the server started, or when the link is up.
+	LinkDownFor int64
+	// PrimaryOffset is the replication offset a primary has reached
+	// (master_repl_offset), 0 for a replica or when unknown.
+	PrimaryOffset int64
 	// Loading is true while the server loads its data.
 	Loading bool
 	// PrimaryHost is the address a replica replicates from, as INFO
@@ -133,7 +142,15 @@ func (n *Node) readInfo(info string) {
 	n.MajorVersion = parseMajorVersion(f["valkey_version"])
 	n.ReplOffset, _ = strconv.ParseInt(f["slave_repl_offset"], 10, 64)
 	n.Role = f["role"]
-	n.Synced = f["role"] == RoleReplica && f["master_link_status"] == "up" && f["master_sync_in_progress"] == "0"
+	n.LinkUp = f["role"] == RoleReplica && f["master_link_status"] == "up"
+	n.Synced = n.LinkUp && f["master_sync_in_progress"] == "0"
+	n.LinkDownFor = -1
+	if v, err := strconv.ParseInt(f["master_link_down_since_seconds"], 10, 64); err == nil && !n.LinkUp {
+		n.LinkDownFor = v
+	}
+	if n.Role == RolePrimary {
+		n.PrimaryOffset, _ = strconv.ParseInt(f["master_repl_offset"], 10, 64)
+	}
 	n.Loading = f["loading"] == "1"
 	n.PrimaryHost = f["master_host"]
 }

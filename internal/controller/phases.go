@@ -421,6 +421,11 @@ func (r *ValkeyReconciler) topologyPhase(ctx context.Context, s *scope) (ctrl.Re
 			return r.waitUnready(ctx, s.valkey, err)
 		}
 	}
+	if resources.OperatorFailover(s.valkey) {
+		if err := r.superviseFailover(ctx, s.valkey); err != nil {
+			return r.waitUnready(ctx, s.valkey, err)
+		}
+	}
 	if err := r.checkHealth(ctx, s.valkey); err != nil {
 		return r.waitUnready(ctx, s.valkey, err)
 	}

@@ -56,6 +56,32 @@ if [ "$VALKEY_TLS_ENABLED" = "yes" ] && [ -n "$VALKEY_TLS_PORT_NUMBER" ]; then
   PORT=$VALKEY_TLS_PORT_NUMBER
 fi
 
+# A server of a standalone Valkey the operator fails over: a primary with a
+# replica in sync waits for the operator, which sees its pod terminating,
+# to hand it over to that replica (FAILOVER TO, which pauses writes until the
+# replica has them all) and make it a replica. It stops waiting once no
+# replica is in sync (they are stopping too: the Valkey hibernates, which
+# the operator hands over nothing for) or at the deadline.
+if [ "$VALKEY_FAILOVER" = "operator" ]; then
+  waited=no
+  while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+    repl=$(cli localhost "$PORT" INFO replication | tr -d '\r') || exit 0
+    echo "$repl" | grep -q '^role:master' || {
+      [ "$waited" = no ] || echo "now a replica"
+      exit 0
+    }
+    echo "$repl" | grep -q '^slave[0-9]*:.*state=online' || {
+      [ "$waited" = no ] || echo "no replica is in sync any more"
+      exit 0
+    }
+    [ "$waited" = yes ] || echo "waiting for the operator to hand this primary over"
+    waited=yes
+    sleep 1
+  done
+  echo "the operator did not hand this primary over within ${WAIT}s"
+  exit 0
+fi
+
 # A server of a Valkey with sentinel: a primary with a replica in sync asks
 # the Sentinels to fail it over (SENTINEL FAILOVER, which picks the replica
 # and has this server replicate from it), and waits until it is a replica.

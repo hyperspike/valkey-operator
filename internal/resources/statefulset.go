@@ -404,9 +404,14 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 			authPasswordEnv(valkey, "REDISCLI_AUTH"),
 			authPasswordEnv(valkey, "VALKEY_PASSWORD"))
 	}
-	if Sentinel(valkey) {
+	if Replicated(valkey) {
 		c := &sts.Spec.Template.Spec.Containers[0]
-		c.Env = append(c.Env, sentinelAuthEnv(valkey)...)
+		if Sentinel(valkey) {
+			c.Env = append(c.Env, sentinelAuthEnv(valkey)...)
+		} else {
+			// The scripts' cue that the operator fails the primary over.
+			c.Env = append(c.Env, corev1.EnvVar{Name: "VALKEY_FAILOVER", Value: "operator"})
+		}
 		c.VolumeMounts = append(c.VolumeMounts, sentinelStateMount())
 		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, sentinelStateVolume(valkey))
 	}
@@ -437,9 +442,9 @@ func StatefulSet(valkey *hyperv1.Valkey, o StatefulSetOptions) *appsv1.StatefulS
 // Modules with an image are loaded at the end of it (see moduleOptions).
 func Command(valkey *hyperv1.Valkey, global *Global) []string {
 	cmd := LegacyCommand(valkey, global)
-	if Sentinel(valkey) {
+	if Replicated(valkey) {
 		// replication.sh starts the server as the replica of the primary
-		// the Sentinels name, or as that primary.
+		// the Sentinels name, or the one there is, or as that primary.
 		return append([]string{"sh", "-c", replicationWrapper, ReplicationScript}, cmd...)
 	}
 	if valkey.Spec.Standalone {
@@ -543,9 +548,9 @@ func PodIPEnv() corev1.EnvVar {
 // hostname, or its LoadBalancer IP, instead. The external LoadBalancer
 // access sets cluster-announce-ip again at runtime.
 func announceIPOptions(valkey *hyperv1.Valkey) []string {
-	if Sentinel(valkey) {
-		// The Sentinels know every server by its stable name: they keep
-		// the addresses they learn, and a pod comes back with a new IP.
+	if Replicated(valkey) {
+		// The Sentinels and the operator know every server by its stable
+		// name: a pod comes back with a new IP.
 		return []string{replicaAnnounceIPFlag, "$(POD_NAME)." + valkey.Name + "-headless" + svcSuffix(valkey)}
 	}
 	if valkey.Spec.Standalone {

@@ -267,14 +267,14 @@ func planBackup(valkey *hyperv1.Valkey) ([]hyperv1.BackupShard, []string, error)
 	}
 	nodes := valkey.Status.Nodes
 	if valkey.Spec.Standalone {
-		// With sentinel, a synced replica if there is one, as for a shard.
+		// With replicas, a synced replica if there is one, as for a shard.
 		for _, n := range nodes {
 			if n.Reachable && n.Role == nodeRoleReplica && n.Synced {
 				return []hyperv1.BackupShard{{Index: 0, Pod: n.Name}}, []string{n.Name}, nil
 			}
 		}
 		for _, n := range nodes {
-			if resources.Sentinel(valkey) && n.Role != nodeRolePrimary {
+			if resources.Replicated(valkey) && n.Role != nodeRolePrimary {
 				continue
 			}
 			if n.Reachable {

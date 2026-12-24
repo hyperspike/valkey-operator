@@ -27,6 +27,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"hyperspike.io/valkey-operator/internal/cluster"
 )
@@ -464,6 +465,16 @@ func (c *conn) Takeover(context.Context) error {
 		return nil
 	})
 }
+
+// errStandalone is what the simulated cluster's nodes answer the commands
+// of a standalone server: they run cluster mode.
+var errStandalone = cluster.Refusal("ERR the simulated nodes run cluster mode")
+
+func (c *conn) ReplicaOf(context.Context, string, int) error { return errStandalone }
+
+func (c *conn) FailoverTo(context.Context, string, int, time.Duration) error { return errStandalone }
+
+func (c *conn) KillClients(context.Context) error { return errStandalone }
 
 func (c *conn) Reset(context.Context) error {
 	return c.do("reset", func() error {

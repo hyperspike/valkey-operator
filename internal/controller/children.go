@@ -68,8 +68,16 @@ func (r *ValkeyReconciler) applyChild(ctx context.Context, valkey *hyperv1.Valke
 }
 
 func (r *ValkeyReconciler) upsertService(ctx context.Context, valkey *hyperv1.Valkey) error {
-	_, err := r.applyChild(ctx, valkey, resources.ClientService(valkey))
-	return err
+	if _, err := r.applyChild(ctx, valkey, resources.ClientService(valkey)); err != nil {
+		return err
+	}
+	if resources.OperatorFailover(valkey) {
+		// With sentinel, upsertSentinel writes <name>-replicas, to HAProxy.
+		if _, err := r.applyChild(ctx, valkey, resources.ServerReplicasService(valkey)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *ValkeyReconciler) upsertServiceHeadless(ctx context.Context, valkey *hyperv1.Valkey) error {

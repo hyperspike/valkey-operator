@@ -111,7 +111,12 @@ func SentinelHeadlessName(valkey *hyperv1.Valkey) string { return valkey.Name + 
 func HAProxyName(valkey *hyperv1.Valkey) string { return valkey.Name + "-haproxy" }
 
 // SentinelStateName names the ConfigMap with the last known primary.
-func SentinelStateName(valkey *hyperv1.Valkey) string { return valkey.Name + "-sentinel-state" }
+func SentinelStateName(valkey *hyperv1.Valkey) string {
+	if !Sentinel(valkey) {
+		return valkey.Name + "-primary-state"
+	}
+	return valkey.Name + "-sentinel-state"
+}
 
 // ReplicasServiceName names the Service read-only clients connect to.
 func ReplicasServiceName(valkey *hyperv1.Valkey) string { return valkey.Name + "-replicas" }
@@ -570,15 +575,22 @@ func sentinelStateMount() corev1.VolumeMount {
 }
 
 // SentinelStateConfigMap records primary, a ServerHost, as the server last
-// known to be the primary. The operator updates it while the Valkey is
-// healthy and before it hibernates; replication.sh and sentinel.sh read it
-// when they start, and only when no Sentinel names a primary.
+// known to be the primary, for any Replicated Valkey. The operator updates
+// it while the Valkey is healthy, before it hibernates and, without
+// sentinel, whenever it fails the primary over; replication.sh and
+// sentinel.sh read it when they start, and only when no Sentinel names a
+// primary (without sentinel, none ever does) and no other server says it is
+// the primary.
 func SentinelStateConfigMap(valkey *hyperv1.Valkey, primary string) *corev1.ConfigMap {
+	labels := Labels(valkey)
+	if Sentinel(valkey) {
+		labels = componentLabels(valkey, ValkeySentinel)
+	}
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      SentinelStateName(valkey),
 			Namespace: valkey.Namespace,
-			Labels:    componentLabels(valkey, ValkeySentinel),
+			Labels:    labels,
 		},
 		Data: map[string]string{SentinelStateKey: primary},
 	}

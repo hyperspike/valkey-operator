@@ -47,6 +47,12 @@ const (
 	// failoverSpread: primaries shared a Kubernetes node or zone (see
 	// spec.primaryPlacement).
 	failoverSpread = "spread"
+	// failoverLost: no server of a standalone Valkey with replicas was the
+	// primary for resources.FailoverAfter, and the operator promoted one.
+	failoverLost = "lost_primary"
+	// failoverStopping: the primary's pod of a standalone Valkey with
+	// replicas is stopping (deleted, evicted, or scaled away).
+	failoverStopping = "stopping_primary"
 )
 
 var (

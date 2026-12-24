@@ -72,12 +72,9 @@ func ShardCount(valkey *hyperv1.Valkey) int32 {
 	return valkey.Spec.Shards
 }
 
-// ReplicaCount is the number of replicas per shard; 0 for standalone, but
-// with sentinel, whose primary has replicas.
+// ReplicaCount is the number of replicas per shard; for standalone, of the
+// one primary.
 func ReplicaCount(valkey *hyperv1.Valkey) int32 {
-	if valkey.Spec.Standalone && valkey.Spec.Sentinel == nil {
-		return 0
-	}
 	return valkey.Spec.Replicas
 }
 

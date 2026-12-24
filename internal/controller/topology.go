@@ -826,8 +826,14 @@ func (r *ValkeyReconciler) checkHealth(ctx context.Context, valkey *hyperv1.Valk
 		known = -1
 	}
 	reason := snap.Unhealthy(pods, known)
-	if reason == "" && resources.Sentinel(valkey) {
+	switch {
+	case reason != "":
+	case resources.Sentinel(valkey):
 		if reason, err = r.sentinelUnhealthy(ctx, valkey, snap); err != nil {
+			return err
+		}
+	case resources.OperatorFailover(valkey):
+		if reason, err = r.failoverUnhealthy(ctx, valkey, snap); err != nil {
 			return err
 		}
 	}

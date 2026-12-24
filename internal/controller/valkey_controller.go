@@ -56,6 +56,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -115,6 +116,9 @@ type ValkeyReconciler struct {
 	zones zoneCache
 	// failovers times the planned failovers of rollouts (see handOffPrimary).
 	failovers failoverTracker
+	// lostPrimaries times how long the primaries of OperatorFailover
+	// Valkeys have been missing (see superviseFailover).
+	lostPrimaries lostPrimaries
 	// spreads times the failover spreadPrimaries started last, and holds
 	// back the replicas whose promotion did not land.
 	spreads spreadTracker
@@ -164,7 +168,7 @@ type zoneEntry struct {
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;patch;delete
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="apps",resources=statefulsets;deployments,verbs=get;list;watch;create;update;patch;delete
@@ -700,6 +704,19 @@ func CacheByObject() map[client.Object]cache.ByObject {
 	return by
 }
 
+// podStopping passes the update that marks a pod with a role for deletion.
+var podStopping = predicate.Funcs{
+	CreateFunc:  func(event.CreateEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		if e.ObjectNew.GetLabels()[resources.RoleLabel] == "" {
+			return false
+		}
+		return e.ObjectOld.GetDeletionTimestamp() == nil && e.ObjectNew.GetDeletionTimestamp() != nil
+	},
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *ValkeyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// Create, Update and Patch name the same field manager as Apply does,
@@ -743,6 +760,19 @@ func (r *ValkeyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			func(_ context.Context, obj client.Object) []reconcile.Request {
 				return []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(obj)}}
 			}), builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		// The primary's pod of a standalone Valkey with replicas starting
+		// to stop: its preStop hook waits for the operator to hand it over
+		// (see superviseFailover). Only the pods the operator has given a
+		// role, which no other Valkey's have, and only that moment: a pod
+		// that becomes Ready or goes away already changes its StatefulSet.
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(
+			func(_ context.Context, obj client.Object) []reconcile.Request {
+				name := obj.GetLabels()["app.kubernetes.io/instance"]
+				if name == "" {
+					return nil
+				}
+				return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: name}}}
+			}), builder.WithPredicates(podStopping)).
 		// A ValkeyUser is a line of the Valkey's ACL file (see acl.go).
 		Watches(&hyperv1.ValkeyUser{}, handler.EnqueueRequestsFromMapFunc(
 			func(_ context.Context, obj client.Object) []reconcile.Request {

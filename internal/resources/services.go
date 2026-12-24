@@ -40,11 +40,15 @@ const (
 )
 
 // ClientService is the Service clients connect to. With sentinel it reaches
-// HAProxy, which sends each connection on to the primary.
+// HAProxy, which sends each connection on to the primary; with the
+// operator's failover, the server the operator labelled the primary.
 func ClientService(valkey *hyperv1.Valkey) *corev1.Service {
 	selector := SelectorLabels(valkey)
-	if Sentinel(valkey) {
+	switch {
+	case Sentinel(valkey):
 		selector = ComponentSelector(valkey, ValkeyHAProxy)
+	case OperatorFailover(valkey):
+		selector = PrimarySelector(valkey)
 	}
 	return &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{

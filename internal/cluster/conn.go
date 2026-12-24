@@ -20,7 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
 	valkeyClient "github.com/valkey-io/valkey-go"
 )
@@ -59,6 +61,20 @@ type Conn interface {
 	Takeover(ctx context.Context) error
 	// Reset detaches a replica from its primary (CLUSTER RESET).
 	Reset(ctx context.Context) error
+
+	// The commands of a standalone server with replicas:
+	//
+	// ReplicaOf makes the server a replica of host:port (REPLICAOF), or a
+	// primary when host is "" (REPLICAOF NO ONE).
+	ReplicaOf(ctx context.Context, host string, port int) error
+	// FailoverTo hands a primary over to its replica at host:port
+	// (FAILOVER TO): it pauses writes until the replica has them all, then
+	// promotes it and becomes its replica, or gives up after timeout.
+	FailoverTo(ctx context.Context, host string, port int, timeout time.Duration) error
+	// KillClients disconnects the server's clients, normal and pub/sub,
+	// but the operator's own connection: after a failover, so that they
+	// reconnect through the Service to the new primary.
+	KillClients(ctx context.Context) error
 
 	// AddSlots gives the node slots no one owns. ErrNotReady means the node
 	// still maps them to another.
@@ -215,6 +231,28 @@ func (c *clientConn) Failover(ctx context.Context) error {
 
 func (c *clientConn) Takeover(ctx context.Context) error {
 	return c.write(ctx, c.B().ClusterFailover().Takeover().Build())
+}
+
+func (c *clientConn) ReplicaOf(ctx context.Context, host string, port int) error {
+	if host == "" {
+		return c.write(ctx, c.B().Arbitrary("REPLICAOF").Args("NO", "ONE").Build())
+	}
+	return c.write(ctx, c.B().Arbitrary("REPLICAOF").Args(host, strconv.Itoa(port)).Build())
+}
+
+func (c *clientConn) FailoverTo(ctx context.Context, host string, port int, timeout time.Duration) error {
+	return c.write(ctx, c.B().Arbitrary("FAILOVER").Args("TO", host, strconv.Itoa(port),
+		"TIMEOUT", strconv.FormatInt(timeout.Milliseconds(), 10)).Build())
+}
+
+// KillClients doesn't count as a change: no role moves.
+func (c *clientConn) KillClients(ctx context.Context) error {
+	for _, typ := range []string{"normal", "pubsub"} {
+		if err := c.Do(ctx, c.B().Arbitrary("CLIENT", "KILL").Args("TYPE", typ, "SKIPME", "yes").Build()).Error(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *clientConn) Reset(ctx context.Context) error {

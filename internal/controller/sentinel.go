@@ -413,20 +413,11 @@ func sentinelPrimary(snap *cluster.Snapshot) (*cluster.Node, string) {
 // to). A Sentinel that knows more Sentinels or replicas than there are is
 // reset, one per reconcile.
 func (r *ValkeyReconciler) sentinelUnhealthy(ctx context.Context, valkey *hyperv1.Valkey, snap *cluster.Snapshot) (string, error) {
-	primary, reason := sentinelPrimary(snap)
+	primary, reason := replicationUnhealthy(valkey, snap)
 	if reason != "" {
 		return reason, nil
 	}
 	host := resources.ServerHost(valkey, primary.Index)
-	for _, n := range snap.Nodes {
-		switch {
-		case n == primary:
-		case n.PrimaryHost != host:
-			return fmt.Sprintf("%s replicates from %q, not from the primary %s", n.Name, n.PrimaryHost, primary.Name), nil
-		case !n.Synced:
-			return n.Name + " is not in sync with the primary " + primary.Name, nil
-		}
-	}
 
 	views, err := r.observeSentinels(ctx, valkey)
 	if err != nil {

@@ -474,7 +474,13 @@ var _ = Describe("Valkey Controller", func() {
 			Entry("standalone", "vk-val-5", hyperspikeiov1.ValkeySpec{Standalone: true}, ""),
 			Entry("standalone with replicas", "vk-val-6", hyperspikeiov1.ValkeySpec{
 				Standalone: true, Replicas: 1,
-			}, "replicas must be 0 when standalone is true"),
+			}, ""),
+			Entry("standalone with replicas and external access", "vk-val-6b", hyperspikeiov1.ValkeySpec{
+				Standalone: true, Replicas: 1, ExternalAccess: &hyperspikeiov1.ExternalAccess{Enabled: true},
+			}, "externalAccess does not apply to a standalone Valkey with replicas yet"),
+			Entry("standalone with replicas, PerNode", "vk-val-6c", hyperspikeiov1.ValkeySpec{
+				Standalone: true, Replicas: 1, WorkloadModel: hyperspikeiov1.WorkloadPerNode,
+			}, "workloadModel PerNode does not apply to a standalone Valkey with replicas yet"),
 			Entry("sentinel with replicas", "vk-val-s1", hyperspikeiov1.ValkeySpec{
 				Standalone: true, Replicas: 2, Sentinel: &hyperspikeiov1.SentinelSpec{},
 			}, ""),
@@ -643,6 +649,26 @@ var _ = Describe("Valkey Controller", func() {
 			err = k8sClient.Update(ctx, valkey)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("emptyDir cannot be added or removed"))
+		})
+
+		It("refuses to give a standalone Valkey replicas, or take them all away, after creation", func() {
+			nn := createValkey("vk-standalone-replicas", hyperspikeiov1.ValkeySpec{Standalone: true})
+			valkey := &hyperspikeiov1.Valkey{}
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			valkey.Spec.Replicas = 1
+			err := k8sClient.Update(ctx, valkey)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("cannot go between 0 replicas and some"))
+
+			nn = createValkey("vk-standalone-replicas-2", hyperspikeiov1.ValkeySpec{Standalone: true, Replicas: 1})
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			valkey.Spec.Replicas = 2
+			Expect(k8sClient.Update(ctx, valkey)).To(Succeed())
+			Expect(k8sClient.Get(ctx, nn, valkey)).To(Succeed())
+			valkey.Spec.Replicas = 0
+			err = k8sClient.Update(ctx, valkey)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("cannot go between 0 replicas and some"))
 		})
 
 		It("refuses to add or remove sentinel, or rename its master, after creation", func() {

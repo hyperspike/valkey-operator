@@ -66,6 +66,8 @@ func goldenCases() map[string]goldenCase {
 		"global": {global: &Global{LocalDomain: "east.vk-headless.ns.svc.clusterset.local"},
 			domains: []string{"*.east.vk-headless.ns.svc.clusterset.local", "*.west.vk-headless.ns.svc.clusterset.local"},
 			spec:    hyperv1.ValkeySpec{Shards: 3, TLS: true, Global: &hyperv1.GlobalMembership{Member: "east"}}},
+		// The operator's failover: one primary and two replicas.
+		"standalone-replicas": {spec: hyperv1.ValkeySpec{Standalone: true, Replicas: 2, TLS: true, IssuerRef: &hyperv1.IssuerRef{Name: "ca"}}},
 		"sentinel": {spec: hyperv1.ValkeySpec{Standalone: true, Replicas: 2, TLS: true, IssuerRef: &hyperv1.IssuerRef{Name: "ca"},
 			ServiceMonitor: true, Sentinel: &hyperv1.SentinelSpec{Replicas: ptr.To[int32](3)}}},
 		"global-loadbalancer": {global: &Global{LocalDomain: "east.vk-headless.ns.svc.clusterset.local", LoadBalancer: true},
@@ -155,6 +157,9 @@ func objects(t *testing.T, vk *hyperv1.Valkey, c goldenCase) []any {
 	}
 	if c.surge {
 		out = append(out, SurgeService(vk), SurgeStatefulSet(vk, &sts.Spec.Template, 3))
+	}
+	if OperatorFailover(vk) {
+		out = append(out, ServerReplicasService(vk), SentinelStateConfigMap(vk, ServerHost(vk, 1)))
 	}
 	if Sentinel(vk) {
 		conf := SentinelConfigSecret(vk, "pw", "", "sentinel-pw", "exporter-pw")

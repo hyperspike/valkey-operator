@@ -31,7 +31,9 @@ import (
 // +kubebuilder:validation:XValidation:rule="!has(self.storage) || !has(self.emptyDir)",message="storage and emptyDir are mutually exclusive"
 // +kubebuilder:validation:XValidation:rule="!has(self.emptyDir) || !has(self.persistentVolumeClaimRetentionPolicy)",message="persistentVolumeClaimRetentionPolicy does not apply with emptyDir"
 // +kubebuilder:validation:XValidation:rule="has(self.emptyDir) == has(oldSelf.emptyDir)",message="emptyDir cannot be added or removed after creation: the StatefulSet's volumes are immutable"
-// +kubebuilder:validation:XValidation:rule="!has(self.standalone) || !self.standalone || !has(self.replicas) || self.replicas == 0 || has(self.sentinel)",message="replicas must be 0 when standalone is true, unless sentinel is set"
+// +kubebuilder:validation:XValidation:rule="!has(self.standalone) || !self.standalone || has(self.sentinel) || ((has(self.replicas) && self.replicas > 0) == (has(oldSelf.replicas) && oldSelf.replicas > 0))",message="a standalone Valkey cannot go between 0 replicas and some after creation: replicas change how its servers start"
+// +kubebuilder:validation:XValidation:rule="!has(self.standalone) || !self.standalone || has(self.sentinel) || !has(self.replicas) || self.replicas == 0 || !has(self.externalAccess) || !has(self.externalAccess.enabled) || !self.externalAccess.enabled",message="externalAccess does not apply to a standalone Valkey with replicas yet: clients reach the primary through the Valkey's Service"
+// +kubebuilder:validation:XValidation:rule="!has(self.standalone) || !self.standalone || has(self.sentinel) || !has(self.replicas) || self.replicas == 0 || !has(self.workloadModel) || self.workloadModel != 'PerNode'",message="workloadModel PerNode does not apply to a standalone Valkey with replicas yet"
 // +kubebuilder:validation:XValidation:rule="!has(self.sentinel) || (has(self.standalone) && self.standalone)",message="sentinel needs standalone: true"
 // +kubebuilder:validation:XValidation:rule="has(self.sentinel) == has(oldSelf.sentinel)",message="sentinel cannot be added or removed after creation"
 // +kubebuilder:validation:XValidation:rule="!has(self.sentinel) || !has(self.externalAccess) || !has(self.externalAccess.enabled) || !self.externalAccess.enabled",message="externalAccess does not apply with sentinel yet: clients reach the primary through the Valkey's Service"
@@ -73,7 +75,8 @@ type ValkeySpec struct {
 	// Note: This field currently creates extra primary nodes.
 	// Follow  https://github.com/hyperspike/valkey-operator/issues/186 for details
 	//
-	// With sentinel, it is the number of replicas of the one primary.
+	// With standalone, it is the number of replicas of the one primary,
+	// which the operator fails over (or, with sentinel, the Sentinels do).
 	//
 	// +kubebuilder:default:=0
 	// +optional
@@ -83,8 +86,16 @@ type ValkeySpec struct {
 	// (cluster-enabled no) instead of a Valkey Cluster. The operator deploys
 	// one pod and skips the cluster bootstrap (CLUSTER MEET, slot assignment,
 	// rebalancing and cluster-announce-ip). nodes is ignored (it still shows
-	// in kubectl get, as it defaults to 3) and replicas must be 0, unless
-	// sentinel is set. It cannot be changed after creation.
+	// in kubectl get, as it defaults to 3). It cannot be changed after
+	// creation.
+	//
+	// With replicas, the server runs as one primary and replicas replicas
+	// of it, and the operator fails it over: it promotes the most
+	// up-to-date replica when the primary is lost, and hands the primary
+	// over to a replica in sync before its pod is replaced or deleted. The
+	// Valkey's Service reaches the primary, and <name>-replicas the
+	// replicas. Whether a standalone Valkey has replicas at all can only
+	// be chosen at creation; how many can be changed.
 	// +kubebuilder:default:=false
 	// +optional
 	Standalone bool `json:"standalone,omitempty"`
