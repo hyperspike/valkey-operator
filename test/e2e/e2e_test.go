@@ -1211,9 +1211,12 @@ spec:
 			pod := readyPod(haName)
 			return valkeyCLI(pod, pw, "", append([]string{"-h", host, "-p", strconv.Itoa(port)}, args...)...)
 		}
-		named := func() string {
+		// named asks the Sentinels which server they name primary. Call it
+		// inside an Eventually: the Sentinel Service can lag its pods'
+		// readiness, so a query right after they come up may be refused.
+		named := func(g Gomega) string {
 			out, err := via(haName+"-sentinel", 26379, "SENTINEL", "get-master-addr-by-name", "mymaster")
-			Expect(err).NotTo(HaveOccurred(), out)
+			g.Expect(err).NotTo(HaveOccurred(), out)
 			host, _, _ := strings.Cut(strings.TrimSpace(out), ".")
 			return host
 		}
@@ -1254,7 +1257,7 @@ spec:
 		waitForFailover := func(from string) string {
 			var to string
 			Eventually(func(g Gomega) {
-				to = named()
+				to = named(g)
 				g.Expect(to).NotTo(Equal(from))
 				g.Expect(to).To(HavePrefix(haName + "-"))
 			}, 3*time.Minute, 2*time.Second).Should(Succeed())
@@ -1276,7 +1279,7 @@ spec:
 
 		By("serving reads and writes through HAProxy, and the primary through Sentinel")
 		first := primary()
-		Expect(named()).To(Equal(first))
+		Eventually(named, time.Minute, 2*time.Second).Should(Equal(first))
 		write("a")
 		expectKeys("a")
 		out, err := via(haName, 6379, "ROLE")
@@ -1365,7 +1368,7 @@ spec:
 		waitForReady(haName, 3)
 		expectNodeStatus(haName, 1, 2, true)
 		Expect(primary()).To(Equal(before))
-		Expect(named()).To(Equal(before))
+		Eventually(named, time.Minute, 2*time.Second).Should(Equal(before))
 		expectKeys("a", "b", "c")
 		Expect(eventReasons(haName)).NotTo(ContainSubstring("SentinelReset"))
 	})

@@ -40,6 +40,11 @@ jobs:
       uses: actions/checkout@v7
     - name: Security Scan
       uses: securego/gosec@3e309094c05c469c5b2b2c6c07a8514f24a639f0 # v2.31.0
+      env:
+        # The gosec image pins GOTOOLCHAIN=local with whatever Go it was
+        # built on; let it fetch the toolchain go.mod asks for instead of
+        # failing to load packages when go.mod is ahead of the image.
+        GOTOOLCHAIN: auto
       with:
         # we let the report trigger content trigger a failure using the GitHub Security features.
         args: '-fmt sarif -out results.sarif ./...'
