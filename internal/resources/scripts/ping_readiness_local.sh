@@ -21,8 +21,9 @@ if [ "$response" != "PONG" ]; then
   exit 1
 fi
 nodes=$(echo $VALKEY_NODES | wc -w)
-# A Valkey with sentinel runs no cluster (VALKEY_SENTINEL).
-if [ ! -f "$VALKEY_STATUS_FILE" ] && [ "$nodes" != "1" ] && [ "$VALKEY_SENTINEL" != "yes" ]; then
+# A standalone Valkey with replicas runs no cluster: with sentinel
+# (VALKEY_SENTINEL) or with the operator's failover (VALKEY_FAILOVER).
+if [ ! -f "$VALKEY_STATUS_FILE" ] && [ "$nodes" != "1" ] && [ "$VALKEY_SENTINEL" != "yes" ] && [ "$VALKEY_FAILOVER" != "operator" ]; then
   rc=0
   response=$(
     timeout -s 15 $1 \
@@ -74,7 +75,7 @@ if [ "$nodes" != "1" ]; then
     case "$(echo "$info" | sed -n 's/^role://p')" in
       master)
         # A standalone primary owns no slots: it serves every key.
-        if [ "$VALKEY_SENTINEL" != "yes" ]; then
+        if [ "$VALKEY_SENTINEL" != "yes" ] && [ "$VALKEY_FAILOVER" != "operator" ]; then
           # CLUSTER NODES fields 9 and on are the slots a node owns, plus
           # [slot->-node] / [slot-<-node] entries for slots in migration, which
           # are not counted: an empty primary importing slots holds no data yet.

@@ -199,9 +199,13 @@ func TestPreStopFailoverWait(t *testing.T) {
 // VALKEY_NODES tells the probes whether the pod is a single node.
 func TestNodeNames(t *testing.T) {
 	v := &hyperspikeiov1.Valkey{ObjectMeta: metav1.ObjectMeta{Name: "vk"},
-		Spec: hyperspikeiov1.ValkeySpec{Standalone: true, Shards: 5, Replicas: 1}}
+		Spec: hyperspikeiov1.ValkeySpec{Standalone: true, Shards: 5}}
 	if got := getNodeNames(v); got != "vk-0.vk-headless" {
 		t.Errorf("standalone VALKEY_NODES = %q, want one node", got)
+	}
+	v.Spec.Replicas = 1
+	if got := getNodeNames(v); got != "vk-0.vk-headless vk-1.vk-headless" {
+		t.Errorf("standalone with a replica: VALKEY_NODES = %q, want two nodes", got)
 	}
 	v.Spec.Standalone = false
 	if got := strings.Fields(getNodeNames(v)); len(got) != 10 {

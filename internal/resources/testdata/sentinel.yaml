@@ -2,9 +2,9 @@
 # ConfigMap
 data:
   ping_liveness_local.sh: (987 bytes)
-  ping_readiness_local.sh: (4007 bytes)
-  prestop.sh: (11665 bytes)
-  replication.sh: (5431 bytes)
+  ping_readiness_local.sh: (4165 bytes)
+  prestop.sh: (12738 bytes)
+  replication.sh: (7126 bytes)
   sentinel.env: (649 bytes)
   sentinel.sh: (3713 bytes)
   sentinel_ping.sh: (664 bytes)

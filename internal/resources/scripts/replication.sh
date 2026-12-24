@@ -1,15 +1,17 @@
 #!/bin/sh
 # replication.sh ARGS...: runs ARGS (valkey-server and its arguments) on a
-# server of a Valkey with sentinel, as a replica of the primary the Sentinels
-# name, or as that primary.
+# server of a standalone Valkey with replicas, as a replica of the primary,
+# or as that primary. With sentinel, the primary is the one the Sentinels
+# name; without (VALKEY_SENTINEL_HOSTS is empty), the operator fails the
+# primary over, and no Sentinel ever names one.
 #
 # The server's role is not kept anywhere but in the Sentinels: a server that
 # restarts asks them which server is the primary, the one most of those that
 # answer name, and starts as its replica, or as the primary if they name this
 # server. When no Sentinel answers (on the first start, or with every Sentinel
-# down), a server that says it is a primary is taken, else the one the
-# operator last recorded as the primary (STATE: on waking from hibernation,
-# the one that had every write), else the first pod.
+# down, or without sentinel), a server that says it is a primary is taken,
+# else the one the operator last recorded as the primary (STATE: on waking
+# from hibernation, the one that had every write), else the first pod.
 #
 # A primary whose container crashed (OOM, a kill) is restarted by the kubelet
 # within seconds, before the Sentinels find it down. Started at once, it would
@@ -24,6 +26,13 @@
 # for alive, and SIGTERM ends the script, as there is no server yet to shut
 # down. A pod that is deleted gets a new /tmp: its preStop hook has had the
 # Sentinels fail it over already, when that could be done.
+#
+# Without sentinel, the operator does what the Sentinels would: a server
+# whose container ran before, that the operator recorded as the primary and
+# that no other server replaces yet, with no append-only file, waits while
+# another server lists it as its primary, until the operator, finding no
+# primary for FAILOVER_AFTER, promotes one of them. It starts as its
+# replica, or, three FAILOVER_AFTER periods and some on, as the primary.
 
 # shellcheck disable=SC1090,SC1091 # sentinel.env is the operator's.
 
@@ -123,14 +132,57 @@ if [ "$(confval appendonly no)" = yes ] && [ -d "$(confval dir /data)/$(confval 
   aof=yes
 fi
 
-if [ "$primary" = "$me" ] && [ "$by" = sentinels ] && [ "$restarted" = yes ] && [ "$aof" = no ] && [ "$(replicas)" -gt 0 ] 2>/dev/null; then
+# peer prints another server that says it is the primary, if one does.
+peer() {
+  for h in $VALKEY_SERVER_HOSTS; do
+    [ "$h" != "$me" ] || continue
+    if [ "$(cli "$h" "$port" ROLE | head -n 1)" = "master" ]; then
+      echo "$h"
+      return
+    fi
+  done
+}
+
+# following prints how many other servers name this one their primary.
+following() {
+  n=0
+  for h in $VALKEY_SERVER_HOSTS; do
+    [ "$h" != "$me" ] || continue
+    if [ "$(cli "$h" "$port" ROLE | sed -n 2p)" = "$me" ]; then
+      n=$((n + 1))
+    fi
+  done
+  echo "$n"
+}
+
+hold=no
+if [ "$primary" = "$me" ] && [ "$restarted" = yes ] && [ "$aof" = no ]; then
+  if [ -n "$VALKEY_SENTINEL_HOSTS" ]; then
+    if [ "$by" = sentinels ] && [ "$(replicas)" -gt 0 ] 2>/dev/null; then
+      hold=sentinels
+    fi
+  elif [ "$by" = record ] && [ "$(following)" -gt 0 ] 2>/dev/null; then
+    hold=operator
+  fi
+fi
+
+if [ "$hold" != no ]; then
   touch "$HOLD"
   trap 'rm -f "$HOLD"; exit 0' TERM INT
-  limit=$(( ${VALKEY_SENTINEL_DOWN_AFTER:-10000} * 3 / 1000 + 15 ))
+  if [ "$hold" = sentinels ]; then
+    limit=$(( ${VALKEY_SENTINEL_DOWN_AFTER:-10000} * 3 / 1000 + 15 ))
+    echo "replication.sh: this server was the primary and crashed; waiting up to ${limit}s for the Sentinels to promote a replica"
+  else
+    limit=$(( ${VALKEY_FAILOVER_AFTER:-10000} * 3 / 1000 + 15 ))
+    echo "replication.sh: this server was the primary and crashed; waiting up to ${limit}s for the operator to promote a replica"
+  fi
   deadline=$(( $(date +%s) + limit ))
-  echo "replication.sh: this server was the primary and crashed; waiting up to ${limit}s for the Sentinels to promote a replica"
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    p=$(named)
+    if [ "$hold" = sentinels ]; then
+      p=$(named)
+    else
+      p=$(peer)
+    fi
     if [ -n "$p" ] && [ "$p" != "$me" ]; then
       primary=$p
       break

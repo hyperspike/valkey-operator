@@ -118,15 +118,19 @@ func ConfigMap(valkey *hyperv1.Valkey, p PersistenceConf) (*corev1.ConfigMap, er
 			StartScript:               string(start),
 		},
 	}
-	if Sentinel(valkey) {
-		for _, name := range sentinelScripts {
+	if Replicated(valkey) {
+		for _, name := range ReplicationScripts(valkey) {
 			script, err := scripts.ReadFile("scripts/" + name)
 			if err != nil {
 				return nil, err
 			}
 			cm.Data[name] = string(script)
 		}
-		cm.Data[SentinelEnvKey] = SentinelEnv(valkey)
+		if Sentinel(valkey) {
+			cm.Data[SentinelEnvKey] = SentinelEnv(valkey)
+		} else {
+			cm.Data[SentinelEnvKey] = ReplicationEnv(valkey)
+		}
 	}
 	if valkey.Spec.TLS {
 		pingReadinessLocal, err = scripts.ReadFile("scripts/ping_readiness_local_tls.sh")

@@ -43,10 +43,14 @@ func TestSentinelCounts(t *testing.T) {
 	if SentinelQuorum(vk) != 4 {
 		t.Errorf("quorum = %d, want 4", SentinelQuorum(vk))
 	}
-	// A standalone server without sentinel still has no replicas.
+	// Without sentinel, the operator fails the same servers over.
 	vk.Spec.Sentinel = nil
-	if ReplicaCount(vk) != 0 || PodCount(vk) != 1 {
-		t.Errorf("standalone: replicas, pods = %d, %d; want 0, 1", ReplicaCount(vk), PodCount(vk))
+	if ReplicaCount(vk) != 2 || PodCount(vk) != 3 || !OperatorFailover(vk) || !Replicated(vk) {
+		t.Errorf("standalone: replicas, pods = %d, %d; want 2, 3", ReplicaCount(vk), PodCount(vk))
+	}
+	vk.Spec.Replicas = 0
+	if PodCount(vk) != 1 || OperatorFailover(vk) || Replicated(vk) {
+		t.Errorf("standalone without replicas: pods = %d, want 1", PodCount(vk))
 	}
 }
 

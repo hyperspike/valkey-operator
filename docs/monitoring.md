@@ -25,7 +25,7 @@ has the `namespace` and `name` of its Valkey:
 | `valkey_rollout_pods_remaining` | pods a rollout has yet to replace |
 | `valkey_reshard_in_flight` | 1 while a slot migration runs |
 | `valkey_reshard_slots_migrated_total`, `valkey_reshard_failures_total`, `valkey_reshard_duration_seconds` | slot migrations |
-| `valkey_failovers_total` | failovers the operator asked for, by `reason`: `rollout`, `placement`, `vanished_primary`, `home_promotion` or `spread` |
+| `valkey_failovers_total` | failovers the operator asked for, by `reason`: `rollout`, `placement`, `vanished_primary`, `home_promotion`, `spread`, `lost_primary` or `stopping_primary` |
 | `valkey_stream_group_errors_total` | failed checks of a [ValkeyStreamGroup](stream-consumer-groups.md), whose `namespace` and `name` it has |
 | `valkey_last_successful_reconcile_timestamp_seconds` | when a reconcile last succeeded |
 
