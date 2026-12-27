@@ -1,6 +1,6 @@
 FROM alpine:3.25.1 AS builder
 
-ARG VALKEY_VERSION=9.2.1
+ARG VALKEY_VERSION=9.2.2
 WORKDIR /home/valkey
 
 RUN apk add --no-cache --virtual .build-deps \
