@@ -13,7 +13,7 @@ on:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
-  VALKEY_VERSION: 9.2.1
+  VALKEY_VERSION: 9.2.2
   RELEASE_VERSION: ${{ github.ref_name }}
 
 jobs:
