@@ -7,7 +7,7 @@ RUN apk add --no-cache --virtual .build-deps \
 	git=2.56.1-r0 \
 	coreutils=9.11-r3 \
 	linux-headers=7.2.1-r0 \
-	musl-dev=1.2.6-r7 \
+	musl-dev=1.2.6-r9 \
 	openssl-dev=3.5.10-r0 \
 	gcc=15.2.0-r9 \
 	curl=8.24.0-r0 \
