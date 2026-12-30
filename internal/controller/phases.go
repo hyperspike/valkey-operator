@@ -302,10 +302,18 @@ func (r *ValkeyReconciler) servicesPhase(ctx context.Context, s *scope) (ctrl.Re
 			return ctrl.Result{}, err
 		}
 	}
+	// What the spec no longer asks for is taken away: external access
+	// turned off, or switched to the other kind, must stop exposing the pods.
 	switch s.externalAccess() {
 	case resources.LoadBalancer:
+		if err := r.deleteExternalAccessProxy(ctx, s.valkey); err != nil {
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{}, r.upsertExternalAccessLBSvc(ctx, s.valkey)
 	case "Proxy":
+		if err := r.pruneExternalAccessLBSvcs(ctx, s.valkey, nil); err != nil {
+			return ctrl.Result{}, err
+		}
 		if s.valkey.Spec.TLS {
 			if err := r.upsertProxyCertificate(ctx, s.valkey); err != nil {
 				return ctrl.Result{}, err
@@ -314,7 +322,10 @@ func (r *ValkeyReconciler) servicesPhase(ctx context.Context, s *scope) (ctrl.Re
 		return ctrl.Result{}, each(ctx, s.valkey, r.upsertExternalAccessProxySecret,
 			r.upsertExternalAccessProxySvc, r.upsertExternalAccessProxyDeployment)
 	}
-	return ctrl.Result{}, nil
+	if err := r.pruneExternalAccessLBSvcs(ctx, s.valkey, nil); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, r.deleteExternalAccessProxy(ctx, s.valkey)
 }
 
 // workloadPhase writes the workload, and first moves the data off the pods

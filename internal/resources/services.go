@@ -145,7 +145,7 @@ func ExternalService(valkey *hyperv1.Valkey, i int) *corev1.Service {
 		podSelector["apps.kubernetes.io/pod-index"] = fmt.Sprintf("%d", i)
 	}
 	svcLabels := Labels(valkey)
-	svcLabels["app.kubernetes.io/component"] = "valkey-external"
+	svcLabels["app.kubernetes.io/component"] = ValkeyExternal
 	svc := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      fmt.Sprintf("%s-external-%d", valkey.Name, i),

@@ -566,8 +566,7 @@ func transientNetErr(err error) bool {
 // fetchExternalIPs maps each pod to the LoadBalancer IP its Service was
 // given, or names a Service with no address yet (pending).
 func (r *ValkeyReconciler) fetchExternalIPs(ctx context.Context, valkey *hyperv1.Valkey) (map[string]string, string, error) {
-	sel := resources.SelectorLabels(valkey)
-	sel["app.kubernetes.io/component"] = "valkey-external"
+	sel := resources.ComponentSelector(valkey, resources.ValkeyExternal)
 	svcs := &corev1.ServiceList{}
 	if err := r.List(ctx, svcs, client.InNamespace(valkey.Namespace), client.MatchingLabels(sel)); err != nil {
 		return nil, "", fmt.Errorf("listing the LoadBalancer Services: %w", err)
