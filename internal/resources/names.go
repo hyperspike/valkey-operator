@@ -30,6 +30,7 @@ const (
 	Metrics           = "metrics"
 	LoadBalancer      = "LoadBalancer"
 	ValkeyProxy       = "valkey-proxy"
+	ValkeyExternal    = "valkey-external"
 	Valkey            = "valkey"
 	ValkeyPort        = 6379
 	// DefaultProxyImage is the default image for the proxy

@@ -26,8 +26,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -271,11 +273,84 @@ func (r *ValkeyReconciler) warnIssuerKind(ctx context.Context, valkey *hyperv1.V
 }
 
 func (r *ValkeyReconciler) upsertExternalAccessLBSvc(ctx context.Context, valkey *hyperv1.Valkey) error {
+	keep := map[string]bool{}
 	for i := range int(resources.ShardCount(valkey)) {
-		if _, err := r.applyChild(ctx, valkey, resources.ExternalService(valkey, i)); err != nil {
+		svc := resources.ExternalService(valkey, i)
+		keep[svc.Name] = true
+		if _, err := r.applyChild(ctx, valkey, svc); err != nil {
 			return err
 		}
 	}
+	return r.pruneExternalAccessLBSvcs(ctx, valkey, keep)
+}
+
+// pruneExternalAccessLBSvcs deletes the per-node external Services the Valkey
+// owns that are not in keep: all of them once external access is off or is
+// a Proxy, the ones past the last shard after a scale-down. Left behind, a
+// LoadBalancer goes on exposing the pods (GHSA-pmfq-qwwp-r9p7).
+func (r *ValkeyReconciler) pruneExternalAccessLBSvcs(ctx context.Context, valkey *hyperv1.Valkey, keep map[string]bool) error {
+	list := &metav1.PartialObjectMetadataList{}
+	list.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("ServiceList"))
+	if err := r.List(ctx, list, client.InNamespace(valkey.Namespace),
+		client.MatchingLabels(resources.ComponentSelector(valkey, resources.ValkeyExternal))); err != nil {
+		return err
+	}
+	for i := range list.Items {
+		svc := &list.Items[i]
+		if keep[svc.Name] || !metav1.IsControlledBy(svc, valkey) {
+			continue
+		}
+		svc.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Service"))
+		if err := r.deleteChild(ctx, valkey, svc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteExternalAccessProxy deletes the Envoy proxy the Valkey owns: its
+// Deployment, its LoadBalancer Service, its config Secret and its Certificate.
+func (r *ValkeyReconciler) deleteExternalAccessProxy(ctx context.Context, valkey *hyperv1.Valkey) error {
+	for _, gvk := range []schema.GroupVersionKind{
+		appsv1.SchemeGroupVersion.WithKind("Deployment"),
+		corev1.SchemeGroupVersion.WithKind("Service"),
+		corev1.SchemeGroupVersion.WithKind("Secret"),
+		certv1.SchemeGroupVersion.WithKind("Certificate"),
+	} {
+		obj := &metav1.PartialObjectMetadata{}
+		obj.SetGroupVersionKind(gvk)
+		err := r.Get(ctx, types.NamespacedName{Namespace: valkey.Namespace, Name: valkey.Name + "-proxy"}, obj)
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !metav1.IsControlledBy(obj, valkey) {
+			continue // someone else's object that happens to share the name
+		}
+		if err := r.deleteChild(ctx, valkey, obj); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteChild deletes obj, a child of the Valkey the spec no longer asks for,
+// and raises an event.
+func (r *ValkeyReconciler) deleteChild(ctx context.Context, valkey *hyperv1.Valkey, obj *metav1.PartialObjectMetadata) error {
+	uid := obj.GetUID()
+	err := r.Delete(ctx, obj, client.Preconditions{UID: &uid})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	kind := obj.GetObjectKind().GroupVersionKind().Kind
+	log.FromContext(ctx).Info("deleted", "kind", kind, "object", klog.KObj(obj))
+	r.Recorder.Eventf(valkey, nil, corev1.EventTypeNormal, "Deleted", "Delete", "%s",
+		fmt.Sprintf("%s %s/%s is deleted", kind, obj.GetNamespace(), obj.GetName()))
 	return nil
 }
 
